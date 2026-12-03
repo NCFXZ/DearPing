@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DearPing 图标方案</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73}
+@media (prefers-color-scheme:dark){:root{--bg:#111114;--card:#1c1c20;--fg:#f5f5f7;--muted:#a1a1a6}}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"PingFang SC","Microsoft YaHei UI","Segoe UI",sans-serif}
+main{max-width:1560px;margin:0 auto;padding:28px 16px}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:17px;margin:34px 0 14px}
+p.sub{margin:0 0 22px;color:var(--muted);font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px}
+.card{margin:0;background:var(--card);border-radius:22px;padding:22px 18px 18px;display:flex;flex-direction:column;align-items:center;gap:14px}
+.big{width:220px;height:220px;filter:drop-shadow(0 10px 18px rgba(0,0,0,.18))}
+.smalls{display:flex;gap:14px;align-items:flex-end}
+figcaption{display:flex;flex-direction:column;gap:4px;text-align:center;font-size:13px}
+figcaption span{color:var(--muted);font-size:12px;line-height:1.5}
+.dock{margin-top:22px;border-radius:22px;padding:18px;display:flex;gap:18px;justify-content:center;flex-wrap:wrap;
+  background:linear-gradient(135deg,#3a6df0,#9b5de5 55%,#f15bb5)}
+.dock img{width:96px;height:96px;filter:drop-shadow(0 6px 10px rgba(0,0,0,.25))}
+</style></head><body><main>
+<h1>DearPing · 心念 — App 图标方案</h1>
+<p class="sub">1024 画布 · 连续曲率超椭圆遮罩（n = 4.6，G3+ 曲率连续，等效圆角 ≈ 24%）· 每张卡片含 220 / 64 / 32 / 16 px</p>
+<h2>第二轮 · 简洁版</h2>
+<div class="grid">
+<figure class="card">
+  <img class="big" src="m1-pure-heart.svg" alt="纯心">
+  <div class="smalls"><img src="m1-pure-heart.svg" width="64" height="64"><img src="m1-pure-heart.svg" width="32" height="32"><img src="m1-pure-heart.svg" width="16" height="16"></div>
+  <figcaption><b>M1 · 纯心</b><span>玫瑰粉渐变 + 一颗白心，最纯粹</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="m2-bubble-heart.svg" alt="气泡心">
+  <div class="smalls"><img src="m2-bubble-heart.svg" width="64" height="64"><img src="m2-bubble-heart.svg" width="32" height="32"><img src="m2-bubble-heart.svg" width="16" height="16"></div>
+  <figcaption><b>M2 · 气泡心</b><span>白色圆气泡 + 粉心，对应“立即发送一句话”</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="m3-heart-ping.svg" alt="心跳">
+  <div class="smalls"><img src="m3-heart-ping.svg" width="64" height="64"><img src="m3-heart-ping.svg" width="32" height="32"><img src="m3-heart-ping.svg" width="16" height="16"></div>
+  <figcaption><b>M3 · 心跳</b><span>白底 + 粉心 + 一圈涟漪，像一次“ping”</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="m4-island.svg" alt="小岛">
+  <div class="smalls"><img src="m4-island.svg" width="64" height="64"><img src="m4-island.svg" width="32" height="32"><img src="m4-island.svg" width="16" height="16"></div>
+  <figcaption><b>M4 · 小岛</b><span>粉底 + 黑色灵动岛胶囊，左侧亮起一颗心</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="m5-one-line.svg" alt="一笔心">
+  <div class="smalls"><img src="m5-one-line.svg" width="64" height="64"><img src="m5-one-line.svg" width="32" height="32"><img src="m5-one-line.svg" width="16" height="16"></div>
+  <figcaption><b>M5 · 一笔心</b><span>深色底 + 一笔画的心，中间断开的那一点就是“念”</span></figcaption>
+</figure>
+</div>
+<div class="dock"><img src="m1-pure-heart.svg" alt="纯心"><img src="m2-bubble-heart.svg" alt="气泡心"><img src="m3-heart-ping.svg" alt="心跳"><img src="m4-island.svg" alt="小岛"><img src="m5-one-line.svg" alt="一笔心"></div>
+<h2>第一轮</h2>
+<div class="grid">
+<figure class="card">
+  <img class="big" src="v1-heart-bubble.svg" alt="心语气泡">
+  <div class="smalls"><img src="v1-heart-bubble.svg" width="64" height="64"><img src="v1-heart-bubble.svg" width="32" height="32"><img src="v1-heart-bubble.svg" width="16" height="16"></div>
+  <figcaption><b>V1 · 心语气泡</b><span>暖珊瑚渐变 · 白色气泡里一颗心 · 右上角 ping 波纹</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="v2-island-ping.svg" alt="灵动岛">
+  <div class="smalls"><img src="v2-island-ping.svg" width="64" height="64"><img src="v2-island-ping.svg" width="32" height="32"><img src="v2-island-ping.svg" width="16" height="16"></div>
+  <figcaption><b>V2 · 灵动岛</b><span>深夜紫背景 · 顶部弹窗胶囊 + 心形头像 · 向外扩散的提醒波纹</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="v3-heart-clock.svg" alt="心形闹钟">
+  <div class="smalls"><img src="v3-heart-clock.svg" width="64" height="64"><img src="v3-heart-clock.svg" width="32" height="32"><img src="v3-heart-clock.svg" width="16" height="16"></div>
+  <figcaption><b>V3 · 心形闹钟</b><span>日落橘粉渐变 · 心形表盘 10:10 微笑指针 · 两侧闹铃震动线</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="v4-mochi-buddy.svg" alt="团子心念">
+  <div class="smalls"><img src="v4-mochi-buddy.svg" width="64" height="64"><img src="v4-mochi-buddy.svg" width="32" height="32"><img src="v4-mochi-buddy.svg" width="16" height="16"></div>
+  <figcaption><b>V4 · 团子心念</b><span>天空蓝紫渐变 · 软萌团子角色 · 头顶心形呆毛在“发信号”</span></figcaption>
+</figure>
+<figure class="card">
+  <img class="big" src="v5-glass-hearts.svg" alt="双心玻璃">
+  <div class="smalls"><img src="v5-glass-hearts.svg" width="64" height="64"><img src="v5-glass-hearts.svg" width="32" height="32"><img src="v5-glass-hearts.svg" width="16" height="16"></div>
+  <figcaption><b>V5 · 双心玻璃</b><span>浅色极简 · 粉心在后、毛玻璃心在前 · 贴近 iOS 26 分层玻璃</span></figcaption>
+</figure>
+</div>
+<div class="dock"><img src="v1-heart-bubble.svg" alt="心语气泡"><img src="v2-island-ping.svg" alt="灵动岛"><img src="v3-heart-clock.svg" alt="心形闹钟"><img src="v4-mochi-buddy.svg" alt="团子心念"><img src="v5-glass-hearts.svg" alt="双心玻璃"></div>
+</main></body></html>

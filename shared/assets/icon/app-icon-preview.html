@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DearPing 图标精修</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--fg:#1d1d1f;--muted:#6e6e73}
+@media (prefers-color-scheme:dark){:root{--bg:#111114;--card:#1c1c20;--fg:#f5f5f7;--muted:#a1a1a6}}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"PingFang SC","Microsoft YaHei UI","Segoe UI",sans-serif}
+main{max-width:1560px;margin:0 auto;padding:28px 16px}
+h1{font-size:22px;margin:0 0 4px}
+p.sub{margin:0 0 20px;color:var(--muted);font-size:13px}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:18px}
+.card{margin:0;background:var(--card);border-radius:22px;padding:22px 18px 18px;display:flex;flex-direction:column;align-items:center;gap:12px}
+.card img.big{width:260px;height:260px;filter:drop-shadow(0 10px 18px rgba(0,0,0,.18))}
+.card b{font-size:14px}.card span{color:var(--muted);font-size:12px}
+.sizes{margin-top:18px;display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.strip{border-radius:22px;padding:20px;display:flex;align-items:flex-end;justify-content:center;gap:22px;flex-wrap:wrap}
+.strip.light{background:#f5f5f7}.strip.dark{background:#1d1d22}
+.strip img{filter:drop-shadow(0 3px 6px rgba(0,0,0,.2))}
+.dock{margin-top:18px;border-radius:22px;padding:20px;display:flex;gap:22px;justify-content:center;
+  background:linear-gradient(135deg,#3a6df0,#9b5de5 55%,#f15bb5)}
+.dock img{width:110px;height:110px;filter:drop-shadow(0 6px 10px rgba(0,0,0,.25))}
+</style></head><body><main>
+<h1>DearPing · 心念 — 双心玻璃（精修）</h1>
+<p class="sub">1024 画布 · iOS 26 风格连续曲率超椭圆遮罩（n = 4.6，G3+）· 浅色 / 深色外观</p>
+<div class="row">
+  <figure class="card"><img class="big" src="concepts/v5-glass-hearts.svg"><b>之前 · V5 概念稿</b><span>扁平渐变 + 简单模糊</span></figure>
+  <figure class="card"><img class="big" src="app-icon.svg"><b>精修 · 浅色</b><span>立体粉心 + 磨砂玻璃心（边缘折射 / 高光 / 投影）</span></figure>
+  <figure class="card"><img class="big" src="app-icon-dark.svg"><b>精修 · 深色</b><span>深色外观，粉心带柔和辉光</span></figure>
+</div>
+<div class="sizes">
+  <div class="strip light"><img src="app-icon.svg" width="128"><img src="app-icon.svg" width="64"><img src="app-icon.svg" width="48"><img src="app-icon.svg" width="32"><img src="app-icon.svg" width="16"></div>
+  <div class="strip dark"><img src="app-icon-dark.svg" width="128"><img src="app-icon-dark.svg" width="64"><img src="app-icon-dark.svg" width="48"><img src="app-icon-dark.svg" width="32"><img src="app-icon-dark.svg" width="16"></div>
+</div>
+<div class="dock"><img src="app-icon.svg"><img src="app-icon-dark.svg"></div>
+</main></body></html>

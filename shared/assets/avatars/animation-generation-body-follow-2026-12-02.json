@@ -1,0 +1,89 @@
+{
+  "date": "2026-12-02",
+  "tool": "built-in image_gen",
+  "revision": "body-follow",
+  "prompt": "Use case: identity-preserve.\nAsset type: polished image animation sprite sheet for desktop companion, NOT a UI mockup.\nEdit the supplied portrait into ONE EXACT 4 COLUMN by 3 ROW grid of 12 square image frames, canvas 4:3 aspect, ideally 2048x1536, NO gutters, labels, text or borders. Each cell is a complete square head-and-upper-chest portrait. Use identical camera, scale, lighting and opaque PURE BLACK #000000 background in all cells. Preserve the supplied person's exact facial identity, hairstyle, outfit, accessories, skin and high quality stylized CGI finish. Keep entire hairstyle visible with 5% headroom, lower chest at bottom. Relaxed friendly closed-mouth smile, no teeth.\nThis is a subtle NATURAL turn to read a message toward VIEWER RIGHT. Human movement has overlap: EYES lead, HEAD turns next, SHOULDERS/CHEST follow with small yaw 1-8 degrees. Show real three-dimensional perspective change in collar, seam, zipper or knit pattern as the torso turns; this is rendered into pictures, do not merely rotate the whole rectangle. The body turns MUCH LESS than the head. Keep neck connected and shoulders relaxed, no exaggerated leaning or tilting. Skin, hair and clothing must stay stable from frame to frame.\nFrames left-to-right, top-to-bottom, index starts zero:\nROW 1: 0 frontal head/torso facing camera, eyes open; 1 EXACT SAME pose eyes half closed in a blink, unchanged brows; 2 EXACT SAME pose eyes fully naturally closed; 3 same FRONT head/torso as 0, ONLY eyes now glance toward viewer right.\nROW 2: 4 head yaw 7 degrees right, torso yaw 0 degrees; 5 head yaw 15 degrees right, torso yaw 2 degrees right; 6 head yaw 23 degrees right, torso yaw 5 degrees right; 7 head yaw 30 degrees right, torso yaw 8 degrees right. Eyes look at message just right of camera. Distinct gentle shoulder follow-through, no hunched shoulder.\nROW 3 (RETURN sequence, NOT a nod): 8 head yaw 22 degrees right, torso STILL 8 degrees right; 9 head yaw 13 degrees right, torso yaw 6 degrees right; 10 head yaw 4 degrees right, torso yaw 2 degrees right; 11 EXACTLY same FRONT pose, eyes, expression, framing, lighting and outfit as frame 0.\nIMPORTANT: torso must subtly follow in row 2 and lag in row 3, not stay rigid. Front frame 0 and return frame 11 must match. No nodding, no large head tilts, no outfit changes, no hands, no ghosting or motion blur; crisp facial detail in every cell.",
+  "format": {
+    "sourceGrid": {
+      "columns": 4,
+      "rows": 3
+    },
+    "fps": 30,
+    "frameSize": 320,
+    "columns": 11,
+    "rows": 6,
+    "frameCount": 66,
+    "clips": {
+      "blink": {
+        "start": 0,
+        "count": 9
+      },
+      "gaze": {
+        "start": 9,
+        "count": 7
+      },
+      "turn": {
+        "start": 16,
+        "count": 25
+      },
+      "return": {
+        "start": 41,
+        "count": 25
+      }
+    },
+    "interpolation": "FFmpeg minterpolate MCI; generated torso follows head on turn and lags on independently authored return; exact shared boundary poses"
+  },
+  "characters": [
+    {
+      "id": "girl_warm",
+      "name": "温柔女孩",
+      "sheetSource": "shared/assets/avatars/source-body-follow/girl_warm.png"
+    },
+    {
+      "id": "boy_beanie",
+      "name": "冷帽男生",
+      "sheetSource": "shared/assets/avatars/source-body-follow/boy_beanie.png"
+    },
+    {
+      "id": "boy_sunny",
+      "name": "阳光男生",
+      "sheetSource": "shared/assets/avatars/source-body-follow/boy_sunny.png"
+    },
+    {
+      "id": "girl_glasses",
+      "name": "文艺女孩",
+      "sheetSource": "shared/assets/avatars/source-body-follow/girl_glasses.png"
+    },
+    {
+      "id": "girl_long",
+      "name": "长发女孩",
+      "sheetSource": "shared/assets/avatars/source-body-follow/girl_long.png"
+    },
+    {
+      "id": "girl_curly",
+      "name": "卷发女孩",
+      "sheetSource": "shared/assets/avatars/source-body-follow/girl_curly.png"
+    },
+    {
+      "id": "boy_clean",
+      "name": "清爽男生",
+      "sheetSource": "shared/assets/avatars/source-body-follow/boy_clean.png"
+    },
+    {
+      "id": "boy_scholar",
+      "name": "书卷男生",
+      "sheetSource": "shared/assets/avatars/source-body-follow/boy_scholar.png"
+    },
+    {
+      "id": "family_elder",
+      "name": "亲友长辈",
+      "sheetSource": "shared/assets/avatars/source-body-follow/family_elder.png"
+    },
+    {
+      "id": "elder_grandpa",
+      "name": "慈祥爷爷",
+      "sheetSource": "shared/assets/avatars/source-body-follow/elder_grandpa.png"
+    }
+  ],
+  "playback": "30fps Canvas 2D; crop single 320px pose before feathered head/chest breathing; 2-state system (idle and message). MP4 files review poses only; interactive page includes full breathing."
+}

@@ -1,0 +1,857 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { withDeviceLab } from "./dev/deviceLabApi";
+import type {
+  AppPreferences,
+  AppStateSnapshot,
+  NotificationRef,
+  CreateReminderInput,
+  PopupPayload,
+  RelationKind,
+  ScheduleRule,
+  SendContactRequestInput,
+  SendInstantPingInput,
+  SyncSettings,
+  SystemAppearance,
+  UpdateProfileInput,
+  UpdateReminderInput,
+  UpsertContactInput,
+} from "./types";
+
+export const EVENT_STATE_CHANGED = "dearping://state";
+export const EVENT_POPUP_TRIGGERED = "dearping://popup";
+export const EVENT_POPUP_DISMISSED = "dearping://popup-dismiss";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+const PREVIEW_AUTO_EXPAND_KEY = "dearping_preview_auto_expand";
+const PREVIEW_AUTOSTART_KEY = "dearping_preview_autostart";
+const PREVIEW_LANGUAGE_KEY = "dearping_preview_language";
+
+function readPreviewBoolean(key: string, fallback: boolean): boolean {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  return fallback;
+}
+
+function defaultAvatarForRelation(relation: RelationKind): string {
+  switch (relation) {
+    case "partner":
+      return "boy_beanie";
+    case "family":
+      return "family_elder";
+    case "friend":
+      return "bestie_star";
+    default:
+      return "girl_warm";
+  }
+}
+
+function readPreviewLanguage(): AppPreferences["language"] {
+  try {
+    const v = window.localStorage.getItem(PREVIEW_LANGUAGE_KEY);
+    if (v === "zh-CN" || v === "zh-TW" || v === "en" || v === "auto") return v;
+  } catch {
+    // ignore storage errors
+  }
+  return "auto";
+}
+
+let previewDeviceCode = "";
+const mockState: AppStateSnapshot = {
+  device_sync: { enabled: false, user_id: "preview-dev", device_name: "浏览器预览", devices: [], ready: false, joining: false, removed: false },
+  profile: {
+    device_id: "preview-dev",
+    display_name: "CR",
+    avatar_id: "girl_warm",
+    custom_avatar_url: null,
+    friend_code: "DPF-8K2M-Q7XA-4HNP",
+  },
+  contacts: [
+    {
+      id: "self",
+      name: "CR",
+      relation: "self_user",
+      avatar_id: "girl_warm",
+      custom_avatar_url: null,
+      pairing_secret: "",
+      is_self: true,
+      remote_dnd_enabled: false,
+      avatar_synced: true,
+    },
+    {
+      id: "partner-default",
+      name: "老公",
+      relation: "partner",
+      avatar_id: "boy_beanie",
+      custom_avatar_url: null,
+      pairing_secret: "",
+      is_self: false,
+      remote_dnd_enabled: true,
+      avatar_synced: true,
+    },
+    {
+      id: "family-mom",
+      name: "妈妈",
+      relation: "family",
+      avatar_id: "family_elder",
+      custom_avatar_url: null,
+      pairing_secret: "DP-MOM-2026-HOME",
+      is_self: false,
+      remote_dnd_enabled: false,
+      avatar_synced: true,
+    },
+    {
+      id: "friend-yu",
+      name: "小宇",
+      relation: "friend",
+      avatar_id: "bestie_star",
+      custom_avatar_url: null,
+      pairing_secret: "DP-FRD-2026-YUYU",
+      is_self: false,
+      remote_dnd_enabled: false,
+      avatar_synced: true,
+    },
+  ],
+  reminders: [],
+  instant_pings: [],
+  history: [],
+  sync_settings: {
+    enabled: true,
+    broker_host: "broker.emqx.io",
+    broker_port: 8883,
+    use_tls: true,
+    username: null,
+    password: null,
+  },
+  sync_status: {
+    state: "idle",
+    paired_rooms: 0,
+  },
+  autostart_enabled: readPreviewBoolean(PREVIEW_AUTOSTART_KEY, true),
+  preferences: {
+    theme_mode: "system",
+    language: readPreviewLanguage(),
+    dnd_enabled: false,
+    auto_expand_popup: readPreviewBoolean(PREVIEW_AUTO_EXPAND_KEY, true),
+    hide_popup_when_screen_sharing: true,
+    auto_download_updates: true,
+  },
+  app_version: "1.0.0",
+  update_status: {
+    state: "idle",
+    current_version: "1.0.0",
+    latest_version: null,
+    release_notes: null,
+    release_url: "https://github.com/NCFXZ/DearPing/releases/latest",
+    asset_name: null,
+    asset_download_url: null,
+    downloaded_path: null,
+    downloaded_bytes: 0,
+    total_bytes: null,
+    last_checked_ms: null,
+    error: null,
+  },
+  active_popup: null,
+  timezone_label: "中国标准时间",
+  // 网页预览：一条待处理的好友请求，用于查看红点与请求卡片
+  contact_requests: [
+    {
+      id: "preview-request-1",
+      sender_name: "阿杰",
+      sender_avatar_id: "boy_sunny",
+      sender_custom_avatar_url: null,
+      relation: "friend",
+      received_at_ms: Date.now() - 5 * 60 * 1000,
+    },
+  ],
+};
+
+function previewFriendCode(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const pick = () => Array.from({ length: 4 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+  return `DPF-${pick()}-${pick()}-${pick()}`;
+}
+
+/** 与 core 的 normalize_friend_code 一致：忽略大小写、空格与连字符 */
+function normalizePreviewFriendCode(raw: string): string | null {
+  const compact = raw.replace(/[\s-]/g, "").toUpperCase();
+  if (!compact.startsWith("DPF")) return null;
+  const body = compact.slice(3);
+  if (!/^[A-HJ-NP-Z2-9]{12}$/.test(body)) return null;
+  return `DPF-${body.slice(0, 4)}-${body.slice(4, 8)}-${body.slice(8)}`;
+}
+
+const previewStateListeners = new Set<(state: AppStateSnapshot) => void>();
+const previewPopupTriggerListeners = new Set<(payload: PopupPayload) => void>();
+const previewPopupQueue: PopupPayload[] = [];
+
+/** 与后端 scheduler::format_trigger_label 同格式：今天 / 明天 / M月D日 + HH:mm（界面层再本地化） */
+function previewOnceTriggerLabel(date: string, time: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const target = new Date(y, (m || 1) - 1, d || 1);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const days = Math.round((target.getTime() - today.getTime()) / 86_400_000);
+  if (days === 0) return `今天 ${time}`;
+  if (days === 1) return `明天 ${time}`;
+  return `${target.getMonth() + 1}月${target.getDate()}日 ${time}`;
+}
+
+function emitPreviewState(): AppStateSnapshot {
+  const snap = structuredClone(mockState);
+  previewStateListeners.forEach((cb) => cb(snap));
+  return snap;
+}
+
+function buildPreviewPopupFromHash(): PopupPayload {
+  const hash = typeof window !== "undefined" ? window.location.hash : "";
+  const now = Date.now();
+  const autoExpand = readPreviewBoolean(PREVIEW_AUTO_EXPAND_KEY, true);
+
+  // 好友请求 / 已同意通知（与发送端 contact_request / contact_accepted 一致）
+  if (hash.includes("demo=request") || hash.includes("demo=accepted")) {
+    const request = hash.includes("demo=request");
+    const sender = mockState.contact_requests[0];
+    return {
+      id: request ? sender?.id ?? "preview-request-1" : "demo-accepted",
+      source_kind: request ? "contact_request" : "contact_accepted",
+      header_label: "好友请求",
+      message: "",
+      avatar_id: sender?.sender_avatar_id ?? "boy_sunny",
+      sender_name: sender?.sender_name ?? "阿杰",
+      created_at_ms: now,
+      is_snooze_followup: false,
+      auto_expand: autoExpand,
+      is_preview: true,
+      queued_remaining: 0,
+      relation: sender?.relation ?? "friend",
+    };
+  }
+
+  if (hash.includes("demo=long")) {
+    return {
+      id: "demo-long",
+      source_kind: "instant_ping",
+      header_label: "来自 老公",
+      message:
+        "今天降温很厉害，出门记得把围巾戴上，晚上加班别太晚，我已经把你最喜欢的玉米排骨汤炖好了，回来就能趁热喝呀！还有别忘了带钥匙和充电器，到楼下提前给我发消息我下楼接你~",
+      avatar_id: "boy_beanie",
+      sender_name: "老公",
+      created_at_ms: now - 12 * 60_000,
+      is_snooze_followup: false,
+      auto_expand: true,
+      is_preview: true,
+      queued_remaining: 0,
+    };
+  }
+
+  if (hash.includes("demo=queue")) {
+    previewPopupQueue.length = 0;
+    previewPopupQueue.push(
+      {
+        id: "demo-q-2",
+        source_kind: "instant_ping",
+        header_label: "来自 老公",
+        message: "起床了吗？我把早餐留在餐桌上了，热两分钟就能吃。",
+        avatar_id: "boy_beanie",
+        sender_name: "老公",
+        created_at_ms: now - 2 * 3_600_000,
+        is_snooze_followup: false,
+        auto_expand: true,
+        is_preview: true,
+        queued_remaining: 1,
+      },
+      {
+        id: "demo-q-3",
+        source_kind: "instant_ping",
+        header_label: "来自 妈妈",
+        message: "周末回家吃饭呀，做了你爱吃的红烧肉！",
+        avatar_id: "family_elder",
+        sender_name: "妈妈",
+        created_at_ms: now - 15_000,
+        is_snooze_followup: false,
+        auto_expand: true,
+        is_preview: true,
+        queued_remaining: 0,
+      }
+    );
+    return {
+      id: "demo-q-1",
+      source_kind: "instant_ping",
+      header_label: "来自 老公",
+      message: "昨晚看你开了请勿打扰就没打扰你，早点休息晚安啦~",
+      avatar_id: "boy_beanie",
+      sender_name: "老公",
+      created_at_ms: now - 24 * 3_600_000,
+      is_snooze_followup: false,
+      auto_expand: true,
+      is_preview: true,
+      queued_remaining: 2,
+    };
+  }
+
+  return {
+    id: "demo",
+    source_kind: "instant_ping",
+    header_label: "来自 老公",
+    message: "记得喝水!!!",
+    avatar_id: "boy_beanie",
+    sender_name: "老公",
+    created_at_ms: now - 2 * 60_000,
+    is_snooze_followup: false,
+    auto_expand: autoExpand,
+    is_preview: true,
+    queued_remaining: 0,
+  };
+}
+
+if (typeof window !== "undefined" && !isTauriRuntime()) {
+  (
+    window as unknown as {
+      __dearpingPreviewSetUpdateState?: (
+        patch: Partial<AppStateSnapshot["update_status"]>
+      ) => void;
+    }
+  ).__dearpingPreviewSetUpdateState = (patch) => {
+    mockState.update_status = { ...mockState.update_status, ...patch };
+    emitPreviewState();
+  };
+}
+
+const baseApi = {
+  async createMyDeviceCode(deviceName: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const hex = Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+      const code = previewDeviceCode ||= `DP-MY-${hex.match(/.{4}/g)!.join("-")}`;
+      mockState.device_sync = { ...mockState.device_sync, enabled: true, device_name: deviceName.trim(), ready: true,
+        devices: [{ id: mockState.profile.device_id, name: deviceName.trim(), updated_at_ms: Date.now() }] };
+      emitPreviewState(); return code;
+    }
+    return invoke<string>("create_my_device_code", { deviceName });
+  },
+  async joinMyDevices(code: string, deviceName: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) throw "device_preview_link";
+    return invoke<AppStateSnapshot>("join_my_devices", { code, deviceName });
+  },
+  async renameMyDevice(deviceName: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.device_sync.device_name = deviceName.trim();
+      mockState.device_sync.devices = mockState.device_sync.devices.map(d => d.id === mockState.profile.device_id ? { ...d, name: deviceName.trim() } : d);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("rename_my_device", { deviceName });
+  },
+  async removeMyDevice(deviceId: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      if (deviceId === mockState.profile.device_id) throw "cannot_remove_current_device";
+      mockState.device_sync.devices = mockState.device_sync.devices.filter(d => d.id !== deviceId);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("remove_my_device", { deviceId });
+  },
+  async getSystemAppearance(): Promise<SystemAppearance> {
+    if (!isTauriRuntime()) {
+      return {
+        window_backdrop: "acrylic",
+        reduce_transparency: false,
+        native_window_frame: false,
+      };
+    }
+    return invoke<SystemAppearance>("get_system_appearance");
+  },
+
+  async getAppState(): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const hash = typeof window !== "undefined" ? window.location.hash : "";
+      if (hash.includes("update-demo=downloading")) {
+        mockState.update_status = {
+          ...mockState.update_status,
+          state: "downloading",
+          latest_version: "0.2.0",
+          downloaded_bytes: 6400,
+          total_bytes: 10000,
+          error: null,
+        };
+      } else if (hash.includes("update-demo=ready")) {
+        mockState.update_status = {
+          ...mockState.update_status,
+          state: "ready_to_install",
+          latest_version: "0.2.0",
+          downloaded_bytes: 10000,
+          total_bytes: 10000,
+          error: null,
+        };
+      } else if (hash.includes("update-demo=error")) {
+        mockState.update_status = {
+          ...mockState.update_status,
+          state: "error",
+          error: "Network timeout",
+        };
+      } else if (hash === "" || hash === "#") {
+        if (mockState.update_status.state !== "up_to_date" && mockState.update_status.state !== "checking") {
+          mockState.update_status = {
+            ...mockState.update_status,
+            state: "idle",
+            error: null,
+          };
+        }
+      }
+      return structuredClone(mockState);
+    }
+    return invoke<AppStateSnapshot>("get_app_state");
+  },
+
+  async getActivePopup(): Promise<PopupPayload | null> {
+    if (!isTauriRuntime()) {
+      return mockState.active_popup ?? buildPreviewPopupFromHash();
+    }
+    return invoke<PopupPayload | null>("get_active_popup");
+  },
+
+  async createReminder(input: CreateReminderInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const contact =
+        mockState.contacts.find((c) => c.id === input.target_contact_id) ??
+        mockState.contacts[0];
+      const now = Date.now();
+      mockState.reminders.unshift({
+        id: `preview-rem-${now}`,
+        title: input.title.trim(),
+        sender_device_id: mockState.profile.device_id,
+        sender_name: mockState.profile.display_name,
+        sender_avatar_id: mockState.profile.avatar_id,
+        sender_custom_avatar_url: mockState.profile.custom_avatar_url,
+        target_contact_id: contact.id,
+        target_name: contact.name,
+        direction: contact.is_self ? "self_only" : "outgoing",
+        schedule: input.schedule,
+        enabled: true,
+        created_at_ms: now,
+        updated_at_ms: now,
+        next_trigger_label:
+          input.schedule.type === "daily"
+            ? `今天 ${input.schedule.times[0] ?? "11:00"}`
+            : previewOnceTriggerLabel(input.schedule.date, input.schedule.time),
+      });
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("create_reminder", { input });
+  },
+
+  async updateReminder(input: UpdateReminderInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const rem = mockState.reminders.find((r) => r.id === input.id);
+      if (!rem) throw "提醒不存在";
+      if (rem.direction === "incoming") throw "对方设置的提醒不能修改";
+      const contact =
+        mockState.contacts.find((c) => c.id === input.target_contact_id) ??
+        mockState.contacts[0];
+      const schedule: ScheduleRule =
+        input.schedule.type === "daily"
+          ? {
+              type: "daily",
+              times: Array.from(new Set(input.schedule.times)).sort(),
+            }
+          : input.schedule;
+      Object.assign(rem, {
+        title: input.title.trim(),
+        target_contact_id: contact.id,
+        target_name: contact.name,
+        direction: contact.is_self ? "self_only" : "outgoing",
+        schedule,
+        updated_at_ms: Date.now(),
+        last_fired_slot: null,
+        snoozed_until_ms: null,
+        next_trigger_label:
+          schedule.type === "daily"
+            ? `今天 ${schedule.times[0] ?? "11:00"}`
+            : previewOnceTriggerLabel(schedule.date, schedule.time),
+      });
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("update_reminder", { input });
+  },
+
+  async toggleReminder(reminderId: string, enabled: boolean): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const rem = mockState.reminders.find((r) => r.id === reminderId);
+      if (rem) rem.enabled = enabled;
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("toggle_reminder", { reminderId, enabled });
+  },
+
+  async deleteReminder(reminderId: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.reminders = mockState.reminders.filter((r) => r.id !== reminderId);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("delete_reminder", { reminderId });
+  },
+
+  async deleteHistory(id: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.history = mockState.history.filter(entry => entry.id !== id);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("delete_history", { id });
+  },
+
+  async sendInstantPing(input: SendInstantPingInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const contact =
+        mockState.contacts.find((c) => c.id === input.target_contact_id) ??
+        mockState.contacts[0];
+      const now = Date.now();
+      mockState.instant_pings.unshift({
+        id: `preview-ping-${now}`,
+        content: input.content.trim(),
+        sender_device_id: mockState.profile.device_id,
+        sender_name: mockState.profile.display_name,
+        sender_avatar_id: mockState.profile.avatar_id,
+        sender_custom_avatar_url: mockState.profile.custom_avatar_url,
+        target_contact_id: contact.id,
+        target_name: contact.name,
+        direction: contact.is_self ? "self_only" : "outgoing",
+        created_at_ms: now,
+      });
+      // 与 Rust 端一致：发出即时消息时写入一条「已发送」记录（ref_id = 消息 id）
+      mockState.history.unshift({
+        id: `preview-hist-${now}`,
+        ref_id: `preview-ping-${now}`,
+        title: input.content.trim(),
+        peer_name: contact.name,
+        direction: contact.is_self ? "self_only" : "outgoing",
+        kind: "instant",
+        status: "sent",
+        timestamp_ms: now,
+        detail: `立即发送给 ${contact.name}`,
+      });
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("send_instant_ping", { input });
+  },
+
+  async updateProfile(input: UpdateProfileInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.profile.display_name = input.display_name.trim();
+      mockState.profile.avatar_id = input.avatar_id;
+      mockState.profile.custom_avatar_url = input.custom_avatar_url ?? null;
+      const selfContact = mockState.contacts.find((c) => c.is_self);
+      if (selfContact) {
+        selfContact.name = mockState.profile.display_name;
+        selfContact.avatar_id = input.avatar_id;
+        selfContact.custom_avatar_url = input.custom_avatar_url ?? null;
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("update_profile", { input });
+  },
+
+  async upsertContact(input: UpsertContactInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      if (input.id) {
+        const existing = mockState.contacts.find((c) => c.id === input.id);
+        if (existing) {
+          existing.name = input.name.trim();
+          existing.relation = input.relation;
+          existing.pairing_secret = input.pairing_secret.trim();
+        }
+      } else {
+        mockState.contacts.push({
+          id: `preview-contact-${Date.now()}`,
+          name: input.name.trim(),
+          relation: input.relation,
+          avatar_id: input.avatar_id || defaultAvatarForRelation(input.relation),
+          custom_avatar_url: null,
+          pairing_secret: input.pairing_secret.trim(),
+          is_self: false,
+          remote_dnd_enabled: false,
+          avatar_synced: false,
+        });
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("upsert_contact", { input });
+  },
+
+  async deleteContact(contactId: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.contacts = mockState.contacts.filter(
+        (c) => c.is_self || c.id !== contactId
+      );
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("delete_contact", { contactId });
+  },
+
+  async sendContactRequest(input: SendContactRequestInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const code = normalizePreviewFriendCode(input.friend_code);
+      if (!code) throw "invalid_friend_code";
+      if (code === mockState.profile.friend_code) throw "own_friend_code";
+      const pending = { request_id: `preview-out-${Date.now()}`, friend_code: code, sent_at_ms: Date.now() };
+      const existing = input.contact_id ? mockState.contacts.find((c) => c.id === input.contact_id) : undefined;
+      if (existing) {
+        existing.name = input.name.trim();
+        existing.relation = input.relation;
+        existing.pairing_secret ||= `DP-REQ-PREVIEW-${Date.now()}`;
+        existing.pending_request = pending;
+        existing.avatar_synced = false;
+      } else {
+        mockState.contacts.push({
+          id: `preview-contact-${Date.now()}`,
+          name: input.name.trim(),
+          relation: input.relation,
+          avatar_id: defaultAvatarForRelation(input.relation),
+          custom_avatar_url: null,
+          pairing_secret: `DP-REQ-PREVIEW-${Date.now()}`,
+          is_self: false,
+          remote_dnd_enabled: false,
+          avatar_synced: false,
+          pending_request: pending,
+        });
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("send_contact_request", { input });
+  },
+
+  async acceptContactRequest(requestId: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const req = mockState.contact_requests.find((r) => r.id === requestId);
+      if (!req) throw "friend_request_not_found";
+      mockState.contact_requests = mockState.contact_requests.filter((r) => r.id !== requestId);
+      mockState.contacts.push({
+        id: `preview-contact-${Date.now()}`,
+        name: req.sender_name,
+        relation: req.relation,
+        avatar_id: req.sender_avatar_id,
+        custom_avatar_url: req.sender_custom_avatar_url ?? null,
+        pairing_secret: `DP-REQ-PREVIEW-${Date.now()}`,
+        is_self: false,
+        remote_dnd_enabled: false,
+        avatar_synced: true,
+      });
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("accept_contact_request", { requestId });
+  },
+
+  async ignoreContactRequest(requestId: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.contact_requests = mockState.contact_requests.filter((r) => r.id !== requestId);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("ignore_contact_request", { requestId });
+  },
+
+  async resetFriendCode(): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.profile.friend_code = previewFriendCode();
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("reset_friend_code");
+  },
+
+  async generatePairingCode(): Promise<string> {
+    if (!isTauriRuntime()) return "DP-DEMO-2026-LOVE";
+    return invoke<string>("generate_pairing_code");
+  },
+
+  async updateSyncSettings(settings: SyncSettings): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.sync_settings = structuredClone(settings);
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("update_sync_settings", { settings });
+  },
+
+  async setAutostartEnabled(enabled: boolean): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.autostart_enabled = enabled;
+      try {
+        window.localStorage.setItem(PREVIEW_AUTOSTART_KEY, String(enabled));
+      } catch {
+        // ignore storage errors
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("set_autostart_enabled", { enabled });
+  },
+
+  async updatePreferences(preferences: AppPreferences): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.preferences = structuredClone(preferences);
+      const selfContact = mockState.contacts.find((c) => c.is_self);
+      if (selfContact) {
+        selfContact.remote_dnd_enabled = preferences.dnd_enabled;
+      }
+      try {
+        window.localStorage.setItem(
+          PREVIEW_AUTO_EXPAND_KEY,
+          String(preferences.auto_expand_popup)
+        );
+        window.localStorage.setItem(PREVIEW_LANGUAGE_KEY, preferences.language);
+      } catch {
+        // ignore storage errors
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("update_preferences", { preferences });
+  },
+
+  async patchPreferences(patch: Partial<AppPreferences>): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) return baseApi.updatePreferences({ ...mockState.preferences, ...patch });
+    return invoke<AppStateSnapshot>("patch_preferences", { patch });
+  },
+
+  async checkForUpdates(): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.update_status = {
+        ...mockState.update_status,
+        state: "checking",
+        error: null,
+      };
+      const checkingSnap = emitPreviewState();
+      window.setTimeout(() => {
+        mockState.update_status = {
+          ...mockState.update_status,
+          state: "up_to_date",
+          latest_version: mockState.app_version,
+          last_checked_ms: Date.now(),
+          error: null,
+        };
+        emitPreviewState();
+      }, 650);
+      return checkingSnap;
+    }
+    return invoke<AppStateSnapshot>("check_for_updates");
+  },
+
+  async downloadUpdate(): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      mockState.update_status = {
+        ...mockState.update_status,
+        state: "ready_to_install",
+      };
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("download_update");
+  },
+
+  async installUpdate(): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.open(
+        mockState.update_status.release_url ??
+          "https://github.com/NCFXZ/DearPing/releases/latest",
+        "_blank",
+        "noopener,noreferrer"
+      );
+      return;
+    }
+    await invoke("install_update");
+  },
+
+  async previewPopup(reminderId?: string): Promise<PopupPayload> {
+    if (!isTauriRuntime()) {
+      const payload: PopupPayload = {
+        id: `demo-preview-${Date.now()}`,
+        source_kind: "instant_ping",
+        header_label: `来自 ${mockState.profile.display_name}`,
+        message: "记得喝水!!!",
+        avatar_id: mockState.profile.avatar_id,
+        custom_avatar_url: mockState.profile.custom_avatar_url ?? null,
+        sender_name: mockState.profile.display_name,
+        created_at_ms: Date.now(),
+        is_snooze_followup: false,
+        auto_expand: mockState.preferences.auto_expand_popup,
+        is_preview: true,
+        queued_remaining: 0,
+      };
+      mockState.active_popup = payload;
+      if (!window.location.hash.startsWith("#popup")) {
+        window.location.hash = "#popup";
+      } else {
+        previewPopupTriggerListeners.forEach((cb) => cb(payload));
+      }
+      return payload;
+    }
+    return invoke<PopupPayload>("preview_popup", { reminderId: reminderId ?? null });
+  },
+
+  async acknowledgePopup(expected?: NotificationRef): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const next = previewPopupQueue.shift() ?? null;
+      mockState.active_popup = next;
+      if (next) {
+        previewPopupTriggerListeners.forEach((cb) => cb(next));
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("acknowledge_popup", { expected: expected ?? null });
+  },
+
+  async snoozePopup(minutes = 10, expected?: NotificationRef): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const next = previewPopupQueue.shift() ?? null;
+      mockState.active_popup = next;
+      if (next) {
+        previewPopupTriggerListeners.forEach((cb) => cb(next));
+      }
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("snooze_popup", { minutes, expected: expected ?? null });
+  },
+
+  async setPopoverPinned(pinned: boolean): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("set_popover_pinned", { pinned });
+  },
+
+  async hidePopover(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("hide_popover");
+  },
+
+  async quitApp(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("quit_app");
+  },
+
+  async onStateChanged(cb: (state: AppStateSnapshot) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      previewStateListeners.add(cb);
+      return () => {
+        previewStateListeners.delete(cb);
+      };
+    }
+    return listen<AppStateSnapshot>(EVENT_STATE_CHANGED, (event) => cb(event.payload));
+  },
+
+  async onPopupTriggered(cb: (payload: PopupPayload) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      previewPopupTriggerListeners.add(cb);
+      return () => {
+        previewPopupTriggerListeners.delete(cb);
+      };
+    }
+    return listen<PopupPayload>(EVENT_POPUP_TRIGGERED, (event) => cb(event.payload));
+  },
+
+  async onPopupDismissed(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen(EVENT_POPUP_DISMISSED, () => cb());
+  },
+};
+
+export const api = import.meta.env.DEV ? withDeviceLab(baseApi) : baseApi;

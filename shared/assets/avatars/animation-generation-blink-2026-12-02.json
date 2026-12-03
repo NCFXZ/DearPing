@@ -1,0 +1,69 @@
+{
+  "date": "2026-12-02",
+  "tool": "built-in image_gen",
+  "prompt": "Use case: identity-preserve.\nAsset type: crisp 9-frame NATURAL BLINK sprite sheet, no motion interpolation.\nUse ONLY the frontal identity/outfit from the supplied character sheet. Create ONE SQUARE image, exactly 3 COLUMNS by 3 ROWS, each square cell equal size, no gaps, dividers, text or labels. Ideally 1536x1536. Each cell shows the SAME character in precisely the SAME FRONT camera pose, framing and lighting. Full hairstyle with 6% headroom, head-and-upper-chest portrait, pure BLACK #000000 in every cell. Preserve exact facial identity, age, skin, hairstyle, outfit, accessories, and polished CGI illustration style. Match reference face proportions and fine eye/hair/clothing detail.\nOnly the UPPER EYELIDS move down progressively. The pupils, irises, eyebrows, lower eyelids, glasses, lips, head, hair, neck, clothing, camera and shoulders MUST remain fixed in size and pixel position. The irises and pupils stay round and sharply defined, looking directly forward; increasingly OCCLUDED by the descending lid, NEVER squashed, stretched, blurred, duplicated, widened or shifted. Eyes close together symmetrically. If glasses are present, their frames/lenses are rigid and identical in all 9 cells, never change shape or position.\n9 frames, left-to-right then next row:\n0 eyes naturally fully OPEN; 1 upper eyelids slightly lower, 90% openness; 2 75% openness; 3 60% openness; 4 45% openness; 5 30% openness; 6 15% openness; 7 almost closed with only tiny slits; 8 both eyes gently FULLY CLOSED, relaxed eyelid crease. No rolling eyes, no changing pupil direction, no sleepy exaggerated expression, no winking, no changed smile.\nThis is one stable portrait with a precise natural eyelid closing progression, not different people or head poses. Every frame equally clear. No facial deformation, no morph ghosts, no motion blur.",
+  "source": "9 progressively closing eyelid poses, no optical-flow interpolation",
+  "characters": [
+    {
+      "id": "girl_warm",
+      "sheet": "source-blink/girl_warm.png",
+      "reference": "source-body-follow/girl_warm.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/girl_warm-60fps.jpg"
+    },
+    {
+      "id": "boy_beanie",
+      "sheet": "source-blink/boy_beanie.png",
+      "reference": "source-body-follow/boy_beanie.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/boy_beanie-60fps.jpg"
+    },
+    {
+      "id": "boy_sunny",
+      "sheet": "source-blink/boy_sunny.png",
+      "reference": "source-body-follow/boy_sunny.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/boy_sunny-60fps.jpg"
+    },
+    {
+      "id": "girl_glasses",
+      "sheet": "source-blink/girl_glasses.png",
+      "reference": "source-body-follow/girl_glasses.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/girl_glasses-60fps.jpg"
+    },
+    {
+      "id": "girl_long",
+      "sheet": "source-blink/girl_long.png",
+      "reference": "source-body-follow/girl_long.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/girl_long-60fps.jpg"
+    },
+    {
+      "id": "girl_curly",
+      "sheet": "source-blink/girl_curly.png",
+      "reference": "source-body-follow/girl_curly.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/girl_curly-60fps.jpg"
+    },
+    {
+      "id": "boy_clean",
+      "sheet": "source-blink/boy_clean.png",
+      "reference": "source-body-follow/boy_clean.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/boy_clean-60fps.jpg"
+    },
+    {
+      "id": "boy_scholar",
+      "sheet": "source-blink/boy_scholar.png",
+      "reference": "source-body-follow/boy_scholar.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/boy_scholar-60fps.jpg"
+    },
+    {
+      "id": "family_elder",
+      "sheet": "source-blink/family_elder.png",
+      "reference": "source-body-follow/family_elder.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/family_elder-60fps.jpg"
+    },
+    {
+      "id": "elder_grandpa",
+      "sheet": "source-blink/elder_grandpa.png",
+      "reference": "source-body-follow/elder_grandpa.png",
+      "runtimeAtlas": "../../ui/src/assets/avatars/animations/elder_grandpa-60fps.jpg"
+    }
+  ],
+  "runtimeManifest": "animation-generation-idle-2026-12-02.json"
+}

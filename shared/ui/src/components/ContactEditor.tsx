@@ -1,0 +1,219 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { api } from "../api";
+import { useI18n } from "../i18n";
+import type { AppStateSnapshot, Contact, RelationKind } from "../types";
+import { usePresence } from "../utils/motion";
+import { contactSaveIntent, isContactPaired } from "../utils/contactState";
+import { ConfirmSheet } from "./ConfirmSheet";
+import { IconClock } from "./Icons";
+import { SegmentedPill } from "./SegmentedPill";
+
+interface ContactEditorProps {
+  /** null = 添加新对象 */
+  contact: Contact | null;
+  onSaved: (next: AppStateSnapshot, message: string) => void;
+  onRemoved: (next: AppStateSnapshot, message: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+/**
+ * 「我们 › 伴侣与亲友 › 编辑对象」三级页：返回 / Esc 由顶栏统一处理。
+ * 新对象与未配对对象填对方的好友码发出请求，对方同意后双方自动配对；
+ * 已配对对象只改称呼与关系。
+ */
+export const ContactEditor: React.FC<ContactEditorProps> = ({
+  contact,
+  onSaved,
+  onRemoved,
+  onDirtyChange,
+}) => {
+  const { t, localizeError } = useI18n();
+  const pending = contact?.pending_request ?? null;
+  const paired = isContactPaired(contact);
+  const initialRelation: RelationKind =
+    contact && contact.relation !== "self_user" ? contact.relation : "partner";
+  const initialCode = pending?.friend_code ?? "";
+  const [name, setName] = useState(contact?.name ?? "");
+  const [relation, setRelation] = useState<RelationKind>(initialRelation);
+  const [code, setCode] = useState(initialCode);
+  const [saving, setSaving] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const feedbackToast = usePresence(feedback);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(null), 2200);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
+  const relationOptions = useMemo<{ value: RelationKind; label: string }[]>(
+    () => [
+      { value: "partner", label: t.relations.partner },
+      { value: "family", label: t.relations.family },
+      { value: "friend", label: t.relations.friend },
+    ],
+    [t]
+  );
+
+  const nameChanged = name.trim() !== (contact?.name ?? "").trim();
+  const relationChanged = relation !== initialRelation;
+  const codeChanged = code.trim() !== initialCode;
+  const dirty = nameChanged || relationChanged || codeChanged;
+  useEffect(() => {
+    onDirtyChange?.(dirty && !saving);
+  }, [dirty, saving, onDirtyChange]);
+
+  // 主操作：填了好友码就发 / 重发请求；等待中仅改称呼时原地保存，不打扰对方
+  const saveIntent = contactSaveIntent(contact, { name, relation, friendCode: code });
+  const sendsRequest = saveIntent === "request";
+  const primaryLabel = sendsRequest ? (pending ? t.friends.resend : t.friends.send) : t.saveContact;
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      if (saveIntent === "invalidCode") throw "invalid_friend_code";
+      if (sendsRequest) {
+        const next = await api.sendContactRequest({
+          contact_id: contact?.id ?? null,
+          name,
+          relation,
+          friend_code: code.trim(),
+        });
+        onSaved(next, t.friends.sent);
+        return;
+      }
+      const next = await api.upsertContact({
+        id: contact?.id ?? null,
+        name,
+        relation,
+        avatar_id: contact?.avatar_id ?? "",
+        custom_avatar_url: contact?.custom_avatar_url ?? null,
+        pairing_secret: contact?.pairing_secret ?? "",
+      });
+      onSaved(next, t.feedbackSavedContact);
+    } catch (err) {
+      setSaving(false);
+      setFeedback(localizeError(err, t.feedbackSaveFailed));
+    }
+  };
+
+  const handleRemove = async () => {
+    if (!contact) return;
+    setConfirmRemove(false);
+    setSaving(true);
+    try {
+      const next = await api.deleteContact(contact.id);
+      onRemoved(
+        next,
+        pending ? t.friends.withdrawn : paired ? t.feedbackUnpairedContact : t.feedbackRemovedContact
+      );
+    } catch (err) {
+      setSaving(false);
+      setFeedback(localizeError(err, t.feedbackDeleteFailed));
+    }
+  };
+
+  return (
+    <div className="dp-settings-view dp-view-enter">
+      {feedbackToast.item && (
+        <div
+          className={`dp-collapsible is-entering ${
+            feedbackToast.closing ? "is-closing" : ""
+          }`}
+        >
+          <div className="dp-collapsible-inner">
+            <div className="dp-settings-toast">{feedbackToast.item}</div>
+          </div>
+        </div>
+      )}
+
+      <div className="dp-settings-body">
+        <div className="dp-settings-section dp-panel-fade">
+          <div className="dp-field-group">
+            <label htmlFor="dp-contact-name">{t.contactNameLabel}</label>
+            <input
+              id="dp-contact-name"
+              className="dp-text-input"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={t.contactNamePlaceholder}
+              maxLength={16}
+            />
+          </div>
+
+          <div className="dp-field-group">
+            <label>{t.relationLabel}</label>
+            <SegmentedPill
+              className="dp-segment-3"
+              value={relation}
+              onChange={setRelation}
+              options={relationOptions}
+            />
+          </div>
+
+          {!paired && (
+            <div className="dp-field-group">
+              <label htmlFor="dp-contact-code">{t.friends.inputLabel}</label>
+              <input
+                id="dp-contact-code"
+                className="dp-text-input dp-mono"
+                value={code}
+                onChange={(e) => setCode(e.target.value.toUpperCase())}
+                placeholder="DPF-XXXX-XXXX-XXXX"
+                autoComplete="off"
+                spellCheck={false}
+                maxLength={96}
+              />
+              {pending ? (
+                <p className="dp-helper-text dp-pending-status" role="status">
+                  <IconClock size={12} />
+                  <span>{t.friends.waiting}</span>
+                </p>
+              ) : (
+                <p className="dp-helper-text">{t.friends.inputHint}</p>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="dp-settings-footer dp-editor-footer-split">
+        {contact && (
+          <button
+            type="button"
+            className="dp-soft-btn danger"
+            disabled={saving}
+            onClick={() => setConfirmRemove(true)}
+          >
+            {pending ? t.friends.withdraw : t.unpairContact}
+          </button>
+        )}
+        <div className="dp-editor-footer-right">
+          <button
+            type="button"
+            className="dp-primary-btn"
+            disabled={!name.trim() || saving}
+            onClick={() => void handleSave()}
+          >
+            {primaryLabel}
+          </button>
+        </div>
+      </div>
+
+      <ConfirmSheet
+        open={confirmRemove && Boolean(contact)}
+        title={
+          pending
+            ? t.friends.withdrawTitle(contact?.name ?? "")
+            : t.confirmUnpairTitle(contact?.name ?? "")
+        }
+        desc={pending ? t.friends.withdrawDesc : paired ? t.confirmUnpairDesc : t.confirmRemoveDesc}
+        cancelLabel={t.cancel}
+        confirmLabel={pending ? t.friends.withdraw : t.confirmUnpairBtn}
+        onCancel={() => setConfirmRemove(false)}
+        onConfirm={() => void handleRemove()}
+      />
+    </div>
+  );
+};

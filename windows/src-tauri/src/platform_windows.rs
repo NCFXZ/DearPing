@@ -1,0 +1,506 @@
+use dearping_core::platform::{
+    PlatformAdapter, SystemAppearance, TrayRect, WindowBackdrop, WindowPosition,
+};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, S_OK};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
+};
+use windows_sys::Win32::UI::Shell::{
+    SHQueryUserNotificationState, QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    GWL_EXSTYLE, HWND_TOPMOST, SM_REMOTESESSION, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+
+const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const APP_VALUE_NAME: &str = "DearPing";
+const ACCENT_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+const DWM_SUBKEY: &str = "Software\\Microsoft\\Windows\\DWM";
+const PERSONALIZE_SUBKEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+const NT_VERSION_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+/// Windows 10 1809 — first build where Acrylic blur-behind is available.
+const ACRYLIC_MIN_BUILD: u32 = 17763;
+
+pub struct WindowsPlatformAdapter;
+
+/// Keep the named handle alive until the UI event loop exits. Separate test/data profiles
+/// can run independently; the same profile is exclusive across Windows login sessions.
+pub struct ProfileInstance(HANDLE);
+
+impl Drop for ProfileInstance {
+    fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+}
+
+fn profile_mutex_name(profile_dir: &Path) -> String {
+    // Stable FNV-1a, rather than DefaultHasher whose algorithm is not a cross-version contract.
+    let path = profile_dir.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let hash = path.bytes().fold(0xcbf29ce484222325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+    format!("Global\\DearPing-Profile-{hash:016x}")
+}
+
+pub fn acquire_profile_instance(profile_dir: &Path) -> Option<ProfileInstance> {
+    let name = to_wide_null(&profile_mutex_name(profile_dir));
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() { return None; }
+        if GetLastError() == ERROR_ALREADY_EXISTS { CloseHandle(handle); return None; }
+        Some(ProfileInstance(handle))
+    }
+}
+
+impl WindowsPlatformAdapter {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PlatformAdapter for WindowsPlatformAdapter {
+    fn platform_name(&self) -> &'static str {
+        "windows"
+    }
+
+    fn app_data_dir(&self) -> PathBuf {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("DearPing");
+        }
+        std::env::temp_dir().join("DearPing")
+    }
+
+    fn system_locale(&self) -> Option<String> {
+        let mut buffer = [0u16; 85];
+        let length = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        (length > 1).then(|| String::from_utf16_lossy(&buffer[..length as usize - 1]))
+    }
+
+    fn compute_popover_position(
+        &self,
+        tray_rect: Option<TrayRect>,
+        monitor_width: u32,
+        monitor_height: u32,
+        scale_factor: f64,
+        window_width: u32,
+        window_height: u32,
+    ) -> WindowPosition {
+        // The popover window is exactly the card size: corners, border and shadow are drawn by DWM
+        // (no transparent shadow margins any more), so the window edge is the visible edge.
+        let shadow_pad = 0;
+        let edge_gap = (12.0 * scale_factor).round() as i32;
+        let taskbar_height = (48.0 * scale_factor).round() as i32;
+        let mon_w = monitor_width as i32;
+        let mon_h = monitor_height as i32;
+        let win_w = window_width as i32;
+        let win_h = window_height as i32;
+
+        if let Some(rect) = tray_rect {
+            let center_x = (rect.x + rect.width / 2.0).round() as i32;
+            let raw_x = center_x - win_w / 2;
+            let min_x = edge_gap - shadow_pad;
+            let max_x = mon_w - win_w + shadow_pad - edge_gap;
+            let x = raw_x.clamp(min_x, max_x.max(min_x));
+
+            // If tray icon is in the lower half of the screen (standard Windows taskbar), open cleanly above it.
+            let y = if rect.y as i32 > mon_h / 2 {
+                (rect.y.round() as i32 - win_h + shadow_pad - edge_gap).max(0)
+            } else {
+                ((rect.y + rect.height).round() as i32 - shadow_pad + edge_gap)
+                    .min((mon_h - win_h).max(0))
+            };
+            return WindowPosition { x, y };
+        }
+
+        WindowPosition {
+            x: (mon_w - win_w + shadow_pad - edge_gap).max(0),
+            y: (mon_h - win_h - taskbar_height + shadow_pad - edge_gap).max(0),
+        }
+    }
+
+    fn compute_popup_position(
+        &self,
+        monitor_width: u32,
+        _scale_factor: f64,
+        window_width: u32,
+    ) -> WindowPosition {
+        let x = ((monitor_width as i32) - (window_width as i32)) / 2;
+        WindowPosition { x: x.max(0), y: 0 }
+    }
+
+    fn configure_popup_window_raw(&self, raw_window_handle: usize) {
+        if raw_window_handle == 0 {
+            return;
+        }
+        let hwnd = raw_window_handle as HWND;
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+                | (WS_EX_TOOLWINDOW as isize)
+                | (WS_EX_NOACTIVATE as isize)
+                | (WS_EX_TOPMOST as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    fn configure_popover_window_raw(&self, raw_window_handle: usize) {
+        if raw_window_handle == 0 {
+            return;
+        }
+        let hwnd = raw_window_handle as HWND;
+        unsafe {
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next_style = (ex_style & !(WS_EX_APPWINDOW as isize)) | (WS_EX_TOOLWINDOW as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+
+            // Windows 11: system rounded corners for the undecorated popover (no-op on Windows 10).
+            let corner = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &corner as *const _ as *const core::ffi::c_void,
+                std::mem::size_of_val(&corner) as u32,
+            );
+        }
+    }
+
+    fn is_autostart_enabled(&self) -> bool {
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(APP_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut data_type: u32 = 0;
+            let mut data_len: u32 = 0;
+            let status = RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut data_type,
+                std::ptr::null_mut(),
+                &mut data_len,
+            );
+            RegCloseKey(hkey);
+            status == ERROR_SUCCESS && data_len > 0
+        }
+    }
+
+    fn set_autostart_enabled(&self, enabled: bool) -> Result<(), String> {
+        // Resolve all fallible process metadata before opening a registry handle.
+        let enabled_value = if enabled {
+            let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+            Some(to_wide_null(&format!("\"{}\"", exe_path.to_string_lossy())))
+        } else { None };
+        let subkey = to_wide_null(RUN_SUBKEY);
+        let value_name = to_wide_null(APP_VALUE_NAME);
+        let mut hkey: HKEY = std::ptr::null_mut();
+
+        unsafe {
+            let open_status = RegCreateKeyW(HKEY_CURRENT_USER, subkey.as_ptr(), &mut hkey);
+            if open_status != ERROR_SUCCESS {
+                return Err(format!("无法打开 Windows 自启注册表项 (code {open_status})"));
+            }
+
+            let res = if let Some(wide) = enabled_value {
+                let byte_len = (wide.len() * std::mem::size_of::<u16>()) as u32;
+                let st = RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr() as *const u8,
+                    byte_len,
+                );
+                if st == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("写入开机自启失败 (code {st})"))
+                }
+            } else {
+                let st = RegDeleteValueW(hkey, value_name.as_ptr());
+                if st == ERROR_SUCCESS || st == 2 {
+                    Ok(())
+                } else {
+                    Err(format!("取消开机自启失败 (code {st})"))
+                }
+            };
+
+            RegCloseKey(hkey);
+            res
+        }
+    }
+
+    fn system_appearance(&self) -> SystemAppearance {
+        let (accent_color, accent_color_light, accent_color_dark) = self.read_accent();
+        let reduce_transparency =
+            read_reg_dword(HKEY_CURRENT_USER, PERSONALIZE_SUBKEY, "EnableTransparency") == Some(0);
+        let window_backdrop = if windows_build_number() >= ACRYLIC_MIN_BUILD {
+            WindowBackdrop::Acrylic
+        } else {
+            WindowBackdrop::None
+        };
+        SystemAppearance {
+            accent_color,
+            accent_color_light,
+            accent_color_dark,
+            window_backdrop,
+            reduce_transparency,
+            native_window_frame: true,
+        }
+    }
+
+    fn is_screen_sharing_or_presenting(&self) -> bool {
+        unsafe {
+            // Extra monitors alone do not mean screen sharing. Capture exclusion is
+            // handled separately with WDA_EXCLUDEFROMCAPTURE; respect explicit RDP/presentation states.
+            let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
+            let notification_state = (SHQueryUserNotificationState(&mut state) == S_OK).then_some(state);
+            notification_suppressed(GetSystemMetrics(SM_REMOTESESSION) != 0, notification_state)
+        }
+    }
+
+    fn set_popup_capture_excluded(&self, raw_window_handle: usize, excluded: bool) {
+        if raw_window_handle == 0 {
+            return;
+        }
+        let hwnd = raw_window_handle as HWND;
+        let affinity = if excluded {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+        }
+    }
+
+    fn install_update_file(&self, file_path: &Path) -> Result<bool, String> {
+        if !file_path.exists() {
+            return Err("Update file no longer exists".to_string());
+        }
+        let lower = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let path_str = file_path.to_string_lossy().to_string();
+
+        if lower.ends_with(".msi") {
+            Command::new("msiexec")
+                .args(["/i", &path_str])
+                .spawn()
+                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+            return Ok(true);
+        }
+
+        if lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer")) {
+            Command::new(file_path)
+                .spawn()
+                .map_err(|e| format!("Failed to launch update installer: {e}"))?;
+            return Ok(true);
+        }
+
+        if lower.ends_with(".exe") {
+            // Portable DearPing.exe update: wait briefly for exit, replace executable, relaunch.
+            let current_exe = std::env::current_exe()
+                .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
+            // Paths are data, never interpolated into shell code (notably '%' in Windows usernames).
+            // Retry replacement until this process has exited and released the executable.
+            const UPDATE_SCRIPT: &str = "$ErrorActionPreference='Stop'; $copied=$false; for($i=0;$i -lt 30;$i++){ Start-Sleep -Milliseconds 500; try { Copy-Item -LiteralPath $env:DEARPING_UPDATE_SOURCE -Destination $env:DEARPING_UPDATE_TARGET -Force; $copied=$true; break } catch {} }; if($copied){ Start-Process -FilePath $env:DEARPING_UPDATE_TARGET }";
+            let powershell = std::env::var_os("SystemRoot").map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+                .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            Command::new(powershell)
+                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", UPDATE_SCRIPT])
+                .env("DEARPING_UPDATE_SOURCE", file_path)
+                .env("DEARPING_UPDATE_TARGET", &current_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Failed to start update script: {e}"))?;
+            return Ok(true);
+        }
+
+        // Archive (.zip) or other format: reveal downloaded file in Explorer
+        Command::new("explorer.exe")
+            .arg(format!("/select,{path_str}"))
+            .spawn()
+            .map_err(|e| format!("Failed to open downloaded update in Explorer: {e}"))?;
+        Ok(false)
+    }
+
+    fn open_external_url(&self, url: &str) -> Result<(), String> {
+        if !dearping_core::updater::is_trusted_release_page(url) {
+            return Err("Only this application's HTTPS release page is permitted".to_string());
+        }
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        Ok(())
+    }
+}
+
+fn notification_suppressed(remote_session: bool, state: Option<QUERY_USER_NOTIFICATION_STATE>) -> bool {
+    remote_session || matches!(state, Some(QUNS_PRESENTATION_MODE | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN))
+}
+
+/// Reads a raw registry value (any type) into a byte buffer.
+fn read_reg_bytes(root: HKEY, subkey: &str, value: &str) -> Option<Vec<u8>> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            return None;
+        }
+        let mut data_type: u32 = 0;
+        let mut data_len: u32 = 0;
+        let mut ok = RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut data_type,
+            std::ptr::null_mut(),
+            &mut data_len,
+        ) == ERROR_SUCCESS;
+        let mut buf = vec![0u8; data_len as usize];
+        if ok && data_len > 0 {
+            ok = RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                std::ptr::null_mut(),
+                &mut data_type,
+                buf.as_mut_ptr(),
+                &mut data_len,
+            ) == ERROR_SUCCESS;
+            buf.truncate(data_len as usize);
+        }
+        RegCloseKey(hkey);
+        (ok && !buf.is_empty()).then_some(buf)
+    }
+}
+
+fn read_reg_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
+    let bytes = read_reg_bytes(root, subkey, value)?;
+    (bytes.len() >= 4).then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value: &str) -> Option<String> {
+    let bytes = read_reg_bytes(root, subkey, value)?;
+    let wide: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&wide))
+}
+
+fn rgb_hex(r: u8, g: u8, b: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Windows build number (e.g. 22631), used to decide whether Acrylic is available.
+fn windows_build_number() -> u32 {
+    read_reg_string(HKEY_LOCAL_MACHINE, NT_VERSION_SUBKEY, "CurrentBuildNumber")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+impl WindowsPlatformAdapter {
+    /// System accent colour from Settings › Personalisation › Colours.
+    /// `AccentPalette` holds 8 RGBA swatches: Light3, Light2, Light1, Accent, Dark1, Dark2, Dark3, —.
+    fn read_accent(&self) -> (Option<String>, Option<String>, Option<String>) {
+        let palette = read_reg_bytes(HKEY_CURRENT_USER, ACCENT_SUBKEY, "AccentPalette")
+            .filter(|p| p.len() >= 32);
+        let swatch = |i: usize| {
+            palette
+                .as_ref()
+                .map(|p| rgb_hex(p[i * 4], p[i * 4 + 1], p[i * 4 + 2]))
+        };
+        // Palette base swatch = SystemAccentColor. DWM AccentColor (0xAABBGGRR) is only a fallback:
+        // it is the title-bar colour and can differ from the accent (e.g. wallpaper-derived).
+        let base = swatch(3).or_else(|| {
+            read_reg_dword(HKEY_CURRENT_USER, DWM_SUBKEY, "AccentColor").map(|v| {
+                rgb_hex((v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8)
+            })
+        });
+        (base, swatch(1), swatch(4))
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_profile_lock_blocks_duplicates_but_allows_isolated_profiles() {
+        let path = std::env::temp_dir().join(format!("dearping-profile-mutex-{}", std::process::id()));
+        assert!(profile_mutex_name(&path).starts_with("Global\\DearPing-Profile-"));
+        let first = acquire_profile_instance(&path).expect("first profile instance");
+        assert!(acquire_profile_instance(&path).is_none());
+        let other = acquire_profile_instance(&path.join("other")).expect("independent profile");
+        drop(first);
+        assert!(acquire_profile_instance(&path).is_some());
+        drop(other);
+        assert_eq!(profile_mutex_name(Path::new("C:\\Users\\Test\\DearPing")), profile_mutex_name(Path::new("c:/users/test/dearping/")));
+    }
+
+    #[test]
+    fn ordinary_desktop_is_not_suppressed_but_explicit_privacy_and_focus_states_are() {
+        assert!(!notification_suppressed(false, None));
+        assert!(!notification_suppressed(false, Some(windows_sys::Win32::UI::Shell::QUNS_ACCEPTS_NOTIFICATIONS)));
+        assert!(notification_suppressed(true, None));
+        for state in [QUNS_PRESENTATION_MODE, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN] { assert!(notification_suppressed(false, Some(state))); }
+    }
+
+    #[test]
+    fn popover_stays_inside_small_and_scaled_monitor_bounds() {
+        let adapter = WindowsPlatformAdapter::new();
+        for (width, height, scale) in [(1920, 1080, 1.0), (2560, 1440, 1.5), (320, 240, 2.0)] {
+            for (x, y) in [(0.0, 0.0), (width as f64 - 24.0, height as f64 - 24.0)] {
+                let p = adapter.compute_popover_position(Some(TrayRect {x, y, width:24.0, height:24.0}), width, height, scale, 366, 482);
+                assert!(p.x >= 0 && p.y >= 0);
+                if width >= 366 { assert!(p.x + 366 <= width as i32); }
+                if height >= 482 { assert!(p.y + 482 <= height as i32); }
+            }
+        }
+    }
+}

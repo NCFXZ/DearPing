@@ -1,0 +1,31 @@
+[package]
+name = "dearping-windows"
+version = "1.0.0"
+edition = "2021"
+description = "Windows entry binary and Win32 platform adapter for DearPing (心念)"
+
+[[bin]]
+name = "DearPing"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+dearping-core = { path = "../../shared/core" }
+dearping-tauri-core = { path = "../../shared/tauri-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_Globalization",
+] }

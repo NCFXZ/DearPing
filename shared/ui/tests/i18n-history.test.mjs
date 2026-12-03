@@ -1,0 +1,214 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import React from "react";
+import { renderToString } from "react-dom/server";
+import { I18nProvider, useI18n } from "../src/i18n/index.ts";
+
+/** 取出指定语言下的 i18n 上下文（经真实 Provider，不额外导出内部函数） */
+function i18n(language) {
+  let value;
+  const Probe = () => {
+    value = useI18n();
+    return null;
+  };
+  renderToString(React.createElement(I18nProvider, { language }, React.createElement(Probe)));
+  return value;
+}
+
+// 与 shared/core/src/service.rs 写入的记录说明一一对应
+const BACKEND = [
+  "发给 老公 · 下次 明天 11:00",
+  "立即发送给 老公",
+  "已点击「知道啦」",
+  "稍后 15 分钟再提醒",
+  "已暂存待补发 · 定时提醒",
+  "已弹出提醒 · 来自 妈妈 · 稍后提醒",
+  "收到来自 老公 的即时消息",
+  "来自 老公",
+  "对方已确认收到",
+  "将于 21:30 再次提醒",
+  "将于 10 分钟后 再次提醒",
+];
+
+test("简体中文保持后端原文", () => {
+  const { localizeHistoryDetail } = i18n("zh-CN");
+  for (const raw of BACKEND) assert.equal(localizeHistoryDetail(raw), raw);
+});
+
+test("English translates every backend history detail", () => {
+  const { localizeHistoryDetail } = i18n("en");
+  assert.deepEqual(BACKEND.map(localizeHistoryDetail), [
+    "To 老公 · Next Tomorrow 11:00",
+    "Instant message to 老公",
+    'Tapped "Got It"',
+    "Snoozed for 15 min",
+    "Held for later · Reminder",
+    "Shown · From 妈妈 · Snoozed",
+    "Instant message from 老公",
+    "From 老公",
+    "They got it",
+    "Reminds again at 21:30",
+    "Reminds again in 10 min",
+  ]);
+  // 无汉字残留（联系人名除外）
+  for (const out of BACKEND.map(localizeHistoryDetail)) {
+    assert.doesNotMatch(out.replace(/老公|妈妈/g, ""), /[一-鿿]/);
+  }
+});
+
+test("繁體中文 converts wording, keeps names", () => {
+  const { localizeHistoryDetail } = i18n("zh-TW");
+  assert.deepEqual(BACKEND.map(localizeHistoryDetail), [
+    "傳給 老公 · 下次 明天 11:00",
+    "立即傳送給 老公",
+    "已點擊「知道啦」",
+    "稍後 15 分鐘再提醒",
+    "已暫存待補發 · 定時提醒",
+    "已彈出提醒 · 來自 妈妈 · 稍後提醒",
+    "收到來自 老公 的即時訊息",
+    "來自 老公",
+    "對方已確認收到",
+    "將於 21:30 再次提醒",
+    "將於 10 分鐘後 再次提醒",
+  ]);
+});
+
+test("unknown text passes through unchanged", () => {
+  for (const lang of ["en", "zh-TW"]) {
+    assert.equal(i18n(lang).localizeHistoryDetail("自定义说明"), "自定义说明");
+  }
+});
+
+test("all three dictionaries expose matching keys and nonempty strings including device errors and all twelve avatars",()=>{
+  const leaves=(value,prefix="")=>Object.entries(value).flatMap(([key,item])=>item&&typeof item==="object"&&!Array.isArray(item)?leaves(item,`${prefix}${key}.`):[[`${prefix}${key}`,item]]);
+  const dictionaries=["zh-CN","zh-TW","en"].map(lang=>leaves(i18n(lang).t));
+  const shape=dictionaries[0].map(([key,value])=>[key,typeof value]);
+  for(const entries of dictionaries){
+    assert.deepEqual(entries.map(([key,value])=>[key,typeof value]),shape);
+    for(const [key,value] of entries){
+      // Empty English "two days ago" intentionally uses the absolute month/day fallback.
+      if(typeof value==="string" && key!=="timeTwoDaysAgo") assert.ok(value.trim(),key);
+      if(typeof value==="function") assert.equal(typeof value("Contact", "12:00"),"string",key);
+    }
+  }
+  for(const lang of ["zh-CN","zh-TW","en"]) assert.equal(Object.keys(i18n(lang).t.avatarLabels).length,12);
+});
+
+test("backend input failures are translated and arbitrary/prototype error text uses a safe fallback",()=>{
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    const ctx=i18n(lang);
+    for(const code of ["autostart_change_failed","autostart_save_failed","autostart_restore_failed"]){
+      assert.ok(ctx.t.backendErrors[code],`${lang}: ${code}`);
+    }
+    for(const raw of Object.keys(ctx.t.backendErrors)) assert.equal(ctx.localizeError(raw,"fallback"),ctx.t.backendErrors[raw]);
+    for(const raw of ["__proto__","constructor","toString","C:/private/file.json",new Error("details")]) assert.equal(ctx.localizeError(raw,"fallback"),"fallback");
+    assert.equal(ctx.localizeError("invalid_device_code","fallback"),ctx.t.myDevices.errors.invalid_device_code);
+  }
+  const en=i18n("en");
+  for(const translated of Object.values(en.t.backendErrors)) assert.doesNotMatch(translated,/[一-鿿]/);
+});
+
+test("date localization preserves leap days and invalid remote timestamps cannot crash rendering",()=>{
+  assert.equal(i18n("en").localizeNextTrigger("2月29日 10:00"),"Feb 29 10:00");
+  assert.equal(i18n("en").formatIsoDate("2028-02-29"),"Feb 29");
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    const ctx=i18n(lang);
+    for(const value of [NaN,Infinity,-Infinity,Number.MAX_SAFE_INTEGER]){
+      assert.equal(ctx.formatEpochShort(value),"");
+      assert.equal(ctx.formatEpochDateTime(value),"");
+      assert.equal(ctx.formatPopupRelativeTime(value),"");
+    }
+    for(const value of ["2026-02-30","999999999-12-31","2026-13-01"]){
+      assert.equal(ctx.formatIsoDate(value),value);
+    }
+  }
+});
+
+test("friend request and acceptance text preserves names and localizes every relationship",()=>{
+  const name="小安 Alex 👋";
+  const relationships={"zh-CN":["伴侣","家人","挚友"],"zh-TW":["伴侶","家人","摯友"],en:["their partner","family","a friend"]};
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    const {friends}=i18n(lang).t;
+    for(const [index,relation] of ["partner","family","friend"].entries()){
+      const text=friends.popupRequest(name,relation);
+      assert.ok(text.includes(name));assert.ok(text.includes(relationships[lang][index]));
+      assert.doesNotMatch(text,/undefined|null/);
+      assert.ok(friends.wantsToAdd(relation).includes(relationships[lang][index]));
+    }
+    assert.ok(friends.popupAccepted(name).includes(name));
+  }
+  const english=i18n("en").t.friends;
+  assert.equal(english.badgeAria(1),"1 new friend request");
+  assert.equal(english.badgeAria(2),"2 new friend requests");
+});
+
+test("all friend-request failure codes produce the selected language instead of exposing raw backend codes",()=>{
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    const ctx=i18n(lang);
+    for(const code of ["invalid_friend_code","own_friend_code","friend_request_pending","friend_request_not_found","invalid_relation"]){
+      assert.ok(ctx.t.friends.errors[code]);
+      assert.equal(ctx.localizeError(code,"fallback"),ctx.t.friends.errors[code]);
+    }
+    assert.equal(ctx.localizeError("__proto__","fallback"),"fallback");
+  }
+});
+
+const systemAck=(patch={})=>({id:"receipt-1",ref_id:"ping-1",title:"测试乙 已点击「知道啦」",peer_name:"测试乙",direction:"outgoing",kind:"instant",status:"acknowledged",timestamp_ms:1,detail:"对方已确认收到",...patch});
+
+test("native peer acknowledgement titles are localized with the unchanged peer name",()=>{
+  assert.equal(i18n("zh-CN").localizeHistoryTitle(systemAck()),"测试乙 已点击「知道啦」");
+  assert.equal(i18n("zh-TW").localizeHistoryTitle(systemAck()),"测试乙 已點擊「知道啦」");
+  assert.equal(i18n("en").localizeHistoryTitle(systemAck()),'测试乙 tapped "Got It"');
+});
+
+test("user message titles that resemble system receipts remain verbatim",()=>{
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    const ctx=i18n(lang);
+    for(const patch of [{direction:"incoming"},{status:"sent",detail:"立即发送给 测试乙"},{kind:"daily"},{detail:"已点击「知道啦」"},{peer_name:"Another person"},{title:"我说：测试乙 已点击「知道啦」"}]){
+      const record=systemAck(patch);
+      assert.equal(ctx.localizeHistoryTitle(record),record.title);
+    }
+  }
+});
+
+test("native snooze titles use the same strict metadata match",()=>{
+  const record=systemAck({title:"测试乙 选择了稍后 10 分钟",status:"snoozed",detail:"将于 12:30 再次提醒"});
+  assert.equal(i18n("zh-TW").localizeHistoryTitle(record),"测试乙 選擇了稍後 10 分鐘");
+  assert.equal(i18n("en").localizeHistoryTitle(record),"测试乙 snoozed for 10 min");
+  assert.equal(i18n("en").localizeHistoryTitle({...record,detail:"User text"}),record.title);
+});
+
+test("native snooze receipts preserve every actual duration and translate the matching fallback detail",()=>{
+  for(const minutes of [1,5,10,15,30,60,120]){
+    const record=systemAck({title:`测试乙 选择了稍后 ${minutes} 分钟`,status:"snoozed",detail:"将于 23:59 再次提醒"});
+    for(const lang of ["zh-CN","zh-TW","en"]){
+      const ctx=i18n(lang);
+      const expected=ctx.t.historyDetail.peerSnoozedTitle("测试乙",minutes);
+      assert.equal(ctx.localizeHistoryTitle(record),expected);
+      assert.equal(ctx.localizeHistoryTitle({...record,detail:`将于 ${minutes} 分钟后 再次提醒`}),expected);
+    }
+  }
+});
+
+test("snooze-like user text, malformed durations, invalid times and mismatched fallbacks remain unchanged",()=>{
+  const record=systemAck({title:"测试乙 选择了稍后 15 分钟",status:"snoozed",detail:"将于 12:30 再次提醒"});
+  const patches=[
+    {kind:"daily"},{direction:"incoming"},{status:"sent"},{peer_name:"Another person"},
+    {detail:"将于 10 分钟后 再次提醒"},{detail:"将于 24:00 再次提醒"},{detail:"将于 12:60 再次提醒"},
+    ...["0","121","015","15.5","١٥"].map(minutes=>({title:`测试乙 选择了稍后 ${minutes} 分钟`})),
+    {title:"我说：测试乙 选择了稍后 15 分钟"},
+  ];
+  for(const lang of ["zh-CN","zh-TW","en"]){
+    for(const patch of patches){
+      const item={...record,...patch};
+      assert.equal(i18n(lang).localizeHistoryTitle(item),item.title);
+    }
+  }
+});
+
+test("peer names with punctuation, emoji or receipt words are preserved without global replacement",()=>{
+  const name='小安「知道啦」👋 已点击';
+  const record=systemAck({peer_name:name,title:`${name} 已点击「知道啦」`});
+  assert.equal(i18n("zh-TW").localizeHistoryTitle(record),`${name} 已點擊「知道啦」`);
+  assert.equal(i18n("en").localizeHistoryTitle(record),`${name} tapped "Got It"`);
+});

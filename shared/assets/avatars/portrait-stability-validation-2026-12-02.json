@@ -1,0 +1,56 @@
+{
+  "date": "2026-12-02",
+  "affectedCharacters": ["girl_glasses", "girl_long"],
+  "sourceAtlasesUnchanged": true,
+  "sourceAudit": "animation-validation-2026-12-02.json",
+  "rendererVersion": "pinned-eye-patches",
+  "method": "Fixed neutral portrait; registered local eyelid patches; one rigid silhouette with uniform breathing scale",
+  "registrationData": "../../ui/src/avatar/portraitStability.ts",
+  "rigidBreathScale": 0.006,
+  "fixedPoseAudit": {
+    "canvasSize": [320, 320],
+    "excludedEyeRectangle": {"x": 119, "y": 105, "width": 98, "height": 32},
+    "pixelsComparedOutsideEyes": 99264,
+    "referenceFrame": 0,
+    "environment": "Actual application Canvas 2D in the visible local in-app browser; fixed-pose blink inspection",
+    "actors": [
+      {
+        "id": "girl_glasses",
+        "maxMeasuredSourceHorizontalShift": 4,
+        "framesChecked": 17,
+        "maxChangedPixelsOutsideEyes": 0,
+        "maxChannelDeltaOutsideEyes": 0,
+        "uniqueEyelidStates": 9,
+        "openingExactlyReversesClosing": true,
+        "neutralBoundaryExact": true,
+        "eyelidHashesClosing": [1851294685, 575901509, 180806805, 1190053103, 4150263792, 860365244, 511192243, 847595933, 1843535692]
+      },
+      {
+        "id": "girl_long",
+        "maxMeasuredSourceHorizontalShift": 2.75,
+        "framesChecked": 17,
+        "maxChangedPixelsOutsideEyes": 0,
+        "maxChannelDeltaOutsideEyes": 0,
+        "uniqueEyelidStates": 9,
+        "openingExactlyReversesClosing": true,
+        "neutralBoundaryExact": true,
+        "eyelidHashesClosing": [2415817476, 2199163728, 2403593109, 2952905063, 3543466145, 1473595318, 2637599250, 2781850684, 1762651974]
+      }
+    ]
+  },
+  "continuousPlayback": {
+    "environment": "Visible local in-app browser; both affected portraits running together",
+    "sampleElapsedMs": 2533,
+    "renderedFramesPerActor": 152,
+    "fpsPerActor": 60.00789577575997,
+    "headMotionChanged": true,
+    "productionContainsPixelAudit": false
+  },
+  "visualChecks": ["Open, half-closed and closed eyelids", "Stable glasses and hair outline", "418x534 editor with 140px preview and fixed footer"],
+  "consoleErrors": 0,
+  "consoleWarnings": 0,
+  "automatedTestsPassed": 18,
+  "frontendBuildPassed": true,
+  "windowsReleaseBuildPassed": true,
+  "nativeMacVerified": false
+}

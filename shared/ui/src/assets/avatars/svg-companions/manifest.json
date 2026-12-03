@@ -1,0 +1,108 @@
+{
+  "version": 2,
+  "imported": "2026-12-02",
+  "sourceArchive": "小白与小鸡毛_重制完整包_8组SVG_逐帧60fps.zip",
+  "sourceArchiveSha256": "9f1a6d5582427447c0894e0b19d86b238ec92d5639bcf462d712c7ae545b9165",
+  "sourceCanvas": [
+    640,
+    580
+  ],
+  "canvas": [
+    640,
+    640
+  ],
+  "characters": [
+    "xiaobai",
+    "xiaojinmao"
+  ],
+  "activeStates": [
+    "idle",
+    "received"
+  ],
+  "clips": [
+    {
+      "id": "xiaobai",
+      "state": "idle",
+      "file": "xiaobai-idle.svg",
+      "still": "xiaobai-idle-still.svg",
+      "source": "animated/xiaobai-idle.svg",
+      "sourceSha256": "873fbf0bea04c196f9db71c4e2fd14a0935b4cb478528f0a7aa4c0a7626157d5",
+      "sha256": "522cf2ed1799bdc2571cf31e4958fe3ae76c892d0a2a2818eab4f7859239a602",
+      "frames": 142,
+      "fps": 60,
+      "durationSeconds": 2.3666666666666667,
+      "loop": true,
+      "mirrored": false,
+      "viewBox": [
+        117,
+        117,
+        330,
+        330
+      ],
+      "bytes": 6611448
+    },
+    {
+      "id": "xiaobai",
+      "state": "received",
+      "file": "xiaobai-received.svg",
+      "still": "xiaobai-received-still.svg",
+      "source": "animated/xiaobai-received.svg",
+      "sourceSha256": "495da25d17c09b02dea3c3af279f6989d8d82a00908deaedec1186772c08f63d",
+      "sha256": "89347aeb8a00dfcb5cfd67a58719e183fa926f8c51eb2d3a817b1756c5650274",
+      "frames": 182,
+      "fps": 60,
+      "durationSeconds": 3.033333333333333,
+      "loop": true,
+      "mirrored": true,
+      "viewBox": [
+        147,
+        62,
+        428,
+        428
+      ],
+      "bytes": 3676978
+    },
+    {
+      "id": "xiaojinmao",
+      "state": "idle",
+      "file": "xiaojinmao-idle.svg",
+      "still": "xiaojinmao-idle-still.svg",
+      "source": "animated/xiaojimao-idle.svg",
+      "sourceSha256": "7392707d73a233065a13fe056ec3e0a14aa5aa6e4e01274db9ac303199ea4858",
+      "sha256": "be8d944b1d2d52b45f6ad0e391b4baf9140919102f0ae8c535653d3c403ce8a6",
+      "frames": 124,
+      "fps": 60,
+      "durationSeconds": 2.066666666666667,
+      "loop": true,
+      "mirrored": true,
+      "viewBox": [
+        164,
+        123,
+        340,
+        340
+      ],
+      "bytes": 3790033
+    },
+    {
+      "id": "xiaojinmao",
+      "state": "received",
+      "file": "xiaojinmao-received.svg",
+      "still": "xiaojinmao-received-still.svg",
+      "source": "animated/xiaojimao-received.svg",
+      "sourceSha256": "b75b82b83644e36bc65af53f21a45d69d34a4afe5bca4a7247a396c9f58f1f02",
+      "sha256": "61990d5aacff4056c3c5fe48aaf1f3ee3fa111ab2953c6124438a8558ea74006",
+      "frames": 168,
+      "fps": 60,
+      "durationSeconds": 2.8,
+      "loop": true,
+      "mirrored": false,
+      "viewBox": [
+        159,
+        73,
+        393,
+        393
+      ],
+      "bytes": 3094117
+    }
+  ]
+}

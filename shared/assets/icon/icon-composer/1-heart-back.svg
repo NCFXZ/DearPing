@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<title>Heart back (pink)</title>
+<defs><linearGradient id="pink" x1="250" y1="235" x2="640" y2="690" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFA8BC"/><stop offset=".42" stop-color="#FF6A8E"/><stop offset="1" stop-color="#F5375F"/></linearGradient></defs>
+<path d="M432 324.4C449.6 284.8 484.8 254 533.2 254C594.8 254 652 306.8 652 386C652 482.8 493.6 575.2 451.8 612.6Q432 630.2 412.2 612.6C370.4 575.2 212 482.8 212 386C212 306.8 269.2 254 330.8 254C379.2 254 414.4 284.8 432 324.4Z" fill="url(#pink)"/>
+</svg>

@@ -1,0 +1,91 @@
+{
+  "date": "2026-12-02",
+  "tool": "built-in image_gen",
+  "revision": "idle-only-60fps",
+  "activeStates": [
+    "idle"
+  ],
+  "sourceManifest": "animation-generation-blink-2026-12-02.json",
+  "sourceFramesUsed": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "format": {
+    "sourceGrid": {
+      "rows": 3,
+      "columns": 3
+    },
+    "fps": 60,
+    "frameSize": 320,
+    "columns": 6,
+    "rows": 3,
+    "frameCount": 17,
+    "clips": {
+      "blink": {
+        "count": 17,
+        "start": 0
+      }
+    },
+    "interpolation": "Direct generated eyelid poses, closing then reopening; no optical-flow face interpolation. Continuous 60fps breathing."
+  },
+  "characters": [
+    {
+      "id": "girl_warm",
+      "name": "温柔女孩",
+      "sheetSource": "shared/assets/avatars/source-blink/girl_warm.png"
+    },
+    {
+      "id": "boy_beanie",
+      "name": "冷帽男生",
+      "sheetSource": "shared/assets/avatars/source-blink/boy_beanie.png"
+    },
+    {
+      "id": "boy_sunny",
+      "name": "阳光男生",
+      "sheetSource": "shared/assets/avatars/source-blink/boy_sunny.png"
+    },
+    {
+      "id": "girl_glasses",
+      "name": "文艺女孩",
+      "sheetSource": "shared/assets/avatars/source-blink/girl_glasses.png"
+    },
+    {
+      "id": "girl_long",
+      "name": "长发女孩",
+      "sheetSource": "shared/assets/avatars/source-blink/girl_long.png"
+    },
+    {
+      "id": "girl_curly",
+      "name": "卷发女孩",
+      "sheetSource": "shared/assets/avatars/source-blink/girl_curly.png"
+    },
+    {
+      "id": "boy_clean",
+      "name": "清爽男生",
+      "sheetSource": "shared/assets/avatars/source-blink/boy_clean.png"
+    },
+    {
+      "id": "boy_scholar",
+      "name": "书卷男生",
+      "sheetSource": "shared/assets/avatars/source-blink/boy_scholar.png"
+    },
+    {
+      "id": "family_elder",
+      "name": "亲友长辈",
+      "sheetSource": "shared/assets/avatars/source-blink/family_elder.png"
+    },
+    {
+      "id": "elder_grandpa",
+      "name": "慈祥爷爷",
+      "sheetSource": "shared/assets/avatars/source-blink/elder_grandpa.png"
+    }
+  ],
+  "playback": "Idle only. No message turn, nod, snooze, or repeating glance. Full breathing is visible on the interactive page; MP4 previews review blink poses only."
+}
