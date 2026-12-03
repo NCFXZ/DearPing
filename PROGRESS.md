@@ -6,7 +6,7 @@
 
 ## 当前状态
 
-- **阶段**：Windows **1.0.0** 已完成全量回归、隔离安装 / 卸载验收，按用户授权准备 GitHub 源码与安装包发布；最新范围和限制见 `RELEASE_VALIDATION.md`
+- **阶段**：Windows **1.0.0** 已完成全量回归、隔离安装 / 卸载验收及 GitHub 源码 / 安装包发布，实际下载资产哈希回验通过；最新范围和限制见 `RELEASE_VALIDATION.md`
 - **目标平台**：Windows & macOS 双端
 - **技术栈**：Tauri v2（Rust + TypeScript / Vite / React）
 - **跨设备同步**：DPF2 公钥地址与 X25519 独立请求 / 审批证明、AES-256-GCM + HKDF-SHA256、公共 MQTT over TLS 通道（离线 Retained 同步，传输层解耦）
@@ -557,4 +557,4 @@
 - **UI**：418×534 检查主发送与切换模式、设置、设备、联系人、复制、解除确认、记录菜单、头像上传 / 编辑；简体浅色、繁体深色、英文浅色无异常。复制勾不撑宽，英文实测前后 54.82×28；再次发送只回填。头像组保留整体淡入、内部图片稳定。临时语言 / 主题恢复 auto / system，控制台无错误 / 警告，原两个测试网页保留。
 - **安装产物**：`DearPing_1.0.0_x64-setup.exe`（10,704,547 字节），SHA-256 `0b06e7255331a347db48ca991de0d972e19994b8191f59a96b7b86138b46aaa8`。新增可复现 `windows/tools/test-installed.ps1`：隔离安装、30 秒响应、重复启动主进程保留、两种自启归属卸载、资料保留与真实用户状态 / 原自启恢复均通过；安装与构建 exe 仅允许 Tauri bundle 标记差异。当前 **NotSigned**。
 - **文档与另一端待同步**：更新 README、设备协议、`SECURE_PAIRING_PROTOCOL.md`，新增 `RELEASE_VALIDATION.md` 并重写 `MACOS_CODEX_HANDOFF.md` 的可复制提示词。Mac 宿主仍未实现 / 未验证；须复用同版 shared、Rust ≥1.85，Windows 在 Mac 上只读。公网物理跨设备、真实多登录会话、数日长稳 / 真机休眠断电、独立密码审计和签名 / 公证明确留待对应环境验证，不用本机结果替代。
-- **发行后核对待办**：提交并推送 main，创建 v1.0.0 并上传安装包 / SHA256SUMS，下载 GitHub 实际资产回验哈希及标签提交；成功结果另记本节后续。
+- **发行完成**：源码提交 `892b17f2f04f3a812f6a851dd35cdcf6d0607b84` 已推送 main，GitHub `v1.0.0` 标签指向该提交；正式 Latest 发布 `https://github.com/NCFXZ/DearPing/releases/tag/v1.0.0`（非草稿 / 非预发布）包含安装包与 `SHA256SUMS.txt`。两资产均从公开下载地址重新下载，字节数及 SHA-256 匹配；GitHub 返回的安装包 digest 与本地一致，满足当前更新器校验要求。后续本次提交仅补记发布核对结果，不改变已验收的生产源和安装包。详细机器记录保留在忽略的 `release-artifacts/v1.0.0-github-publish.json`。
