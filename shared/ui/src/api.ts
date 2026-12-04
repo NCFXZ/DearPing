@@ -1104,6 +1104,24 @@ const baseApi = {
     return invoke<AppStateSnapshot>("acknowledge_popup", { expected: expected ?? null });
   },
 
+  /** 灵动岛更新提醒：accept 下载或安装；remindDays（1/3/5/7）到期后再提醒这个版本。 */
+  async resolveUpdateNotice(expected: NotificationRef, choice: { accept: true } | { remindDays: number }): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const next = previewPopupQueue.shift() ?? null;
+      mockState.active_popup = next;
+      if (next) {
+        previewPopupTriggerListeners.forEach((cb) => cb(next));
+      }
+      return emitPreviewState();
+    }
+    const accept = "accept" in choice;
+    return invoke<AppStateSnapshot>("resolve_update_notice", {
+      expected,
+      accept,
+      remindDays: accept ? null : choice.remindDays,
+    });
+  },
+
   async snoozePopup(minutes = 10, expected?: NotificationRef): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const next = previewPopupQueue.shift() ?? null;

@@ -15,7 +15,7 @@ impl DearPingService {
             inner.contact_waiting=inner.persisted.contacts.iter().filter_map(room_subscription_for_contact).map(|r|r.room_id).collect();
             // A public friend inbox alone has no contact revocations to await.
             if inner.contact_waiting.is_empty() { return; }
-            devices::defer_active_popup(&mut inner);
+            devices::defer_sync_popup(&mut inner);
             let _=self.save_inner(&mut inner);build_snapshot(&inner)
         };
         let _=self.events_tx.send(ServiceEvent::PopupDismissed);self.emit_state_changed(snapshot);

@@ -163,7 +163,11 @@ export type PopupSourceKind =
   /** 好友请求：灵动岛提供「稍后」与「同意」 */
   | "contact_request"
   /** 对方已同意我的好友请求 */
-  | "contact_accepted";
+  | "contact_accepted"
+  /** 发现新版本：message 为版本号，灵动岛提供「N 天后提醒我」与「下载」 */
+  | "update_available"
+  /** 新版本已下载：message 为版本号，灵动岛提供「N 天后提醒我」与「安装」 */
+  | "update_ready";
 
 /** Native geometry in logical points; the UI does not infer cutouts from Mac model names. */
 export type PopupShape = "plain" | "notch" | "capsule";

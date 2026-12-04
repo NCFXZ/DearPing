@@ -260,6 +260,24 @@ pub trait PlatformAdapter: Send + Sync {
     /// Applies a committed preference to the platform-managed updater on the UI thread.
     fn set_native_automatic_updates(&self, _enabled: bool) {}
 
+    /// Receives the platform updater's progress. Set before `start_native_updater`.
+    /// For `Found` and `ReadyToInstall`, false asks the updater to put the update
+    /// away without showing it; true means the island now owns the answer.
+    fn set_native_update_handler(&self, _handler: std::sync::Arc<dyn Fn(NativeUpdateEvent) -> bool + Send + Sync>) {}
+
+    /// Answers the update the platform updater offers: true downloads or
+    /// installs it, false puts it away until it is offered again. With no
+    /// pending offer, true starts a user check that proceeds straight away.
+    fn answer_native_update(&self, _accept: bool) {}
+
+    /// Answers only the update and stage named by the island. Implementations
+    /// run it on the UI thread, serialized with the updater's offer callbacks.
+    fn answer_native_update_notice(&self, _accept: bool, _version: &str, _ready: bool) {}
+
+    /// Re-offers the update or starts a check. False keeps a due reminder
+    /// pending when the updater is busy or unavailable.
+    fn remind_native_update(&self) -> bool { false }
+
     /// False means settings must show the capability limitation instead of a working switch.
     fn supports_popup_capture(&self) -> bool { true }
 
@@ -380,4 +398,22 @@ mod popup_input_tests {
             assert!(!PopupInputRegion::default().is_valid_for_canvas(width, height));
         }
     }
+}
+
+/// Progress reported by a platform-managed updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeUpdateEvent {
+    /// A check the user started is running.
+    Checking,
+    UpToDate,
+    Failed(String),
+    /// A newer version. `downloaded` is true when it only needs installing.
+    Found { version: String, downloaded: bool, user_initiated: bool },
+    Downloading { received: u64, expected: Option<u64> },
+    Extracting,
+    /// Downloading finished. `user_initiated` is false for automatic downloads.
+    ReadyToInstall { version: String, user_initiated: bool },
+    Installing,
+    /// The updater closed its session; any unanswered offer is gone.
+    Ended,
 }

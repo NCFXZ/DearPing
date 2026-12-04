@@ -1,4 +1,6 @@
 mod contact_requests;
+mod updates;
+pub use updates::{UpdateNoticeKind, UPDATE_REMINDER_DAYS};
 mod devices;
 mod pairing;
 #[cfg(test)]
@@ -96,6 +98,9 @@ struct InnerState {
     device_membership_confirmed: bool,
     device_pending_snapshots: std::collections::BTreeMap<String, device_sync::DeviceWireSnapshot>,
     contact_waiting: HashSet<String>,
+    /// An update notice waiting for the island. Runtime only: the updater owns
+    /// its answer, so a restart asks the updater again instead of replaying it.
+    update_notice: Option<PopupPayload>,
 }
 
 pub struct DearPingService {
@@ -203,6 +208,7 @@ impl DearPingService {
                 device_membership_confirmed: false,
                 device_pending_snapshots: Default::default(),
                 contact_waiting: HashSet::new(),
+                update_notice: None,
             }),
             events_tx,
         };
@@ -255,7 +261,9 @@ impl DearPingService {
         let maybe_snap = {
             let mut guard = self.inner.lock().unwrap();
             if let Some(mut active) = guard.active_popup.take() {
-                if !active.is_preview {
+                if active.source_kind.is_update_notice() {
+                    updates::hold_update_notice(&mut guard, active);
+                } else if !active.is_preview {
                     active.queued_remaining = 0;
                     let dup = guard.persisted.pending_popups.iter().any(|p| {
                         device_sync::popup_key(p) == device_sync::popup_key(&active)
@@ -342,7 +350,9 @@ impl DearPingService {
             let mut next = inner.persisted.pending_popups.remove(index);
             let mut previous = inner.active_popup.take().unwrap();
             previous.queued_remaining = 0;
-            if !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == active_key) {
+            if previous.source_kind.is_update_notice() {
+                updates::hold_update_notice(&mut inner, previous);
+            } else if !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == active_key) {
                 inner.persisted.pending_popups.push(previous);
             }
             next.auto_expand = inner.persisted.preferences.auto_expand_popup;
@@ -841,7 +851,7 @@ impl DearPingService {
         let now_ms = Utc::now().timestamp_millis();
         let (snapshot, rooms_to_publish, live_broadcast, flushed_popup) = {
             let mut guard = self.inner.lock().unwrap();
-            let checkpoint = (guard.persisted.clone(), guard.active_popup.clone());
+            let checkpoint = guard.clone();
             let was_dnd = guard.persisted.preferences.dnd_enabled;
             patch.apply(&mut guard.persisted.preferences);
             let preferences = guard.persisted.preferences.clone();
@@ -857,11 +867,7 @@ impl DearPingService {
                 None
             };
 
-            if let Err(error) = self.save_inner(&mut guard) {
-                guard.persisted = checkpoint.0;
-                guard.active_popup = checkpoint.1;
-                return Err(error.to_string());
-            }
+            self.save_transaction(&mut guard, checkpoint)?;
 
             if dnd_changed {
                 let rooms_to_publish: Vec<_> = guard
@@ -1140,13 +1146,18 @@ impl DearPingService {
             if expected.as_ref().map_or(false, |e| !guard.active_popup.as_ref().map_or(false, |p| p.id == e.id && p.occurrence_key == e.occurrence_key)) {
                 return Ok(build_snapshot(&guard));
             }
-            let checkpoint = (guard.persisted.clone(), guard.active_popup.clone());
+            // The updater owns this action. A generic acknowledgement cannot
+            // dismiss the only UI for an outstanding native update callback.
+            if guard.active_popup.as_ref().is_some_and(|p| p.source_kind.is_update_notice()) {
+                return Ok(build_snapshot(&guard));
+            }
+            let checkpoint = guard.clone();
             let active = guard.active_popup.take();
             let preview = active.as_ref().is_some_and(|popup| popup.is_preview);
             let mut ack_event = None;
 
             // Friend-request notices just close: no receipt, history row or peer acknowledgement.
-            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_contact_notice()) {
+            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_local_notice()) {
                 put_receipt(&mut guard.persisted, &popup, ReceiptStatus::Acknowledged, None);
                 match popup.source_kind {
                     PopupSourceKind::ScheduledReminder => {
@@ -1170,7 +1181,8 @@ impl DearPingService {
                             ping.snoozed_until_ms = None;
                         }
                     }
-                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => {}
+                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+                    | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => {}
                 }
 
                 push_history(
@@ -1214,10 +1226,7 @@ impl DearPingService {
 
             let next_popup = pop_next_pending_popup(&mut guard, now_ms);
             if !preview || next_popup.is_some() {
-                if let Err(error) = self.save_inner(&mut guard) {
-                    guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
-                    return Err(error.to_string());
-                }
+                self.save_transaction(&mut guard, checkpoint)?;
             }
             (build_snapshot(&guard), ack_event, next_popup, preview)
         };
@@ -1263,7 +1272,7 @@ impl DearPingService {
             }) {
                 return Err("该提醒已关闭或已切换".to_string());
             }
-            if active_ref.source_kind.is_contact_notice() {
+            if active_ref.source_kind.is_local_notice() {
                 return Err("好友请求无法直接回复".to_string());
             }
 
@@ -1343,7 +1352,8 @@ impl DearPingService {
                             ping.snoozed_until_ms = None;
                         }
                     }
-                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => {}
+                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+                    | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => {}
                 }
 
                 push_history(
@@ -1525,13 +1535,16 @@ impl DearPingService {
             if expected.as_ref().map_or(false, |e| !guard.active_popup.as_ref().map_or(false, |p| p.id == e.id && p.occurrence_key == e.occurrence_key)) {
                 return Ok(build_snapshot(&guard));
             }
-            let checkpoint = (guard.persisted.clone(), guard.active_popup.clone());
+            if guard.active_popup.as_ref().is_some_and(|p| p.source_kind.is_update_notice()) {
+                return Ok(build_snapshot(&guard));
+            }
+            let checkpoint = guard.clone();
             let active = guard.active_popup.take();
             let preview = active.as_ref().is_some_and(|popup| popup.is_preview);
             let mut snooze_evt = None;
 
             // A friend-request notice is not snoozed: it closes and the request stays in the list.
-            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_contact_notice()) {
+            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_local_notice()) {
                 put_receipt(&mut guard.persisted, &popup, ReceiptStatus::Snoozed, Some(snoozed_until_ms));
                 match popup.source_kind {
                     PopupSourceKind::ScheduledReminder => {
@@ -1554,7 +1567,8 @@ impl DearPingService {
                             ping.snoozed_until_ms = Some(snoozed_until_ms);
                         }
                     }
-                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => {}
+                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+                    | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => {}
                 }
 
                 push_history(
@@ -1599,10 +1613,7 @@ impl DearPingService {
 
             let next_popup = pop_next_pending_popup(&mut guard, now_ms);
             if !preview || next_popup.is_some() {
-                if let Err(error) = self.save_inner(&mut guard) {
-                    guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
-                    return Err(error.to_string());
-                }
+                self.save_transaction(&mut guard, checkpoint)?;
             }
             (build_snapshot(&guard), snooze_evt, next_popup, preview)
         };
@@ -1636,7 +1647,8 @@ impl DearPingService {
             let ping_due = guard.persisted.instant_pings.iter().any(|ping| ping.direction != MessageDirection::Outgoing
                 && ping.snoozed_until_ms.is_some_and(|until| until <= now_ms));
             let pending_ready = guard.active_popup.is_none() && (guard.persisted.pending_popups.iter().any(|popup| can_present_popup(&guard, popup))
-                || devices::next_overflow_ping(&guard, now_ms).is_some());
+                || devices::next_overflow_ping(&guard, now_ms).is_some()
+                || guard.update_notice.as_ref().is_some_and(|notice| can_present_popup(&guard, notice)));
             if fired_list.is_empty() && !schedule_due && !ping_due && !pending_ready { return; }
             let checkpoint = guard.clone();
             let mut dirty = !fired_list.is_empty();
@@ -2323,7 +2335,8 @@ fn notification_target_contact_id<'a>(state: &'a PersistedState, popup: &PopupPa
         PopupSourceKind::ScheduledReminder => state.reminders.iter()
             .find(|reminder| reminder.id == popup.id && reminder.direction != MessageDirection::Outgoing)
             .map(|reminder| reminder.target_contact_id.as_str()),
-        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => None,
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+        | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => None,
     }
 }
 
@@ -2443,7 +2456,8 @@ fn peer_receipt_history_kind(state: &PersistedState, contact_id: &str, ref_id: &
                 ScheduleRule::Daily { .. } => HistoryKind::Daily,
                 ScheduleRule::Once { .. } => HistoryKind::Once,
             }),
-        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => None,
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+        | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => None,
     }
 }
 
@@ -2590,6 +2604,9 @@ fn is_suppressed(inner: &InnerState) -> bool {
 }
 
 fn can_present_popup(inner: &InnerState, popup: &PopupPayload) -> bool {
+    if popup.source_kind.is_update_notice() {
+        return !inner.persisted.device_sync.removed && !inner.persisted.preferences.dnd_enabled && !inner.runtime_suppressed;
+    }
     if !is_suppressed(inner) { return true; }
     !inner.persisted.sync_settings.enabled && !inner.persisted.device_sync.removed && !inner.persisted.preferences.dnd_enabled
         && !inner.runtime_suppressed && notification_target_contact_id(&inner.persisted, popup).is_some_and(|id| {
@@ -2673,7 +2690,8 @@ fn pop_next_pending_popup(inner: &mut InnerState, now_ms: i64) -> Option<PopupPa
     }
     let index = inner.persisted.pending_popups.iter().position(|popup| can_present_popup(inner, popup));
     let mut next = index.map(|index| inner.persisted.pending_popups.remove(index))
-        .or_else(|| devices::next_overflow_ping(inner, now_ms))?;
+        .or_else(|| devices::next_overflow_ping(inner, now_ms))
+        .or_else(|| updates::take_held_update_notice(inner))?;
     if next.source_kind == PopupSourceKind::InstantPing { inner.persisted.deferred_overflow_pings.remove(&next.id); }
     next.auto_expand = inner.persisted.preferences.auto_expand_popup;
     next.queued_remaining = pending_popup_count(&inner.persisted);

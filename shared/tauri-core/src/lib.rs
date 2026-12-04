@@ -1,4 +1,5 @@
 pub mod commands;
+mod updates;
 
 use commands::{ClientSnapshot, SharedAppState};
 use dearping_core::domain::{AppLanguage, AppStateSnapshot, PopupPayload, PreferencesPatch, ThemeMode, UpdateState, UpdateStatusInfo};
@@ -270,7 +271,7 @@ fn command_allowed(window: &str, command: &str) -> bool {
         | "set_popup_input_region" | "set_popup_focusable" | "get_quick_send_open"
         | "close_quick_send" | "send_quick_ping" | "present_next_pending_popup"
         | "popup_animation_finished" | "accept_contact_request" | "acknowledge_popup"
-        | "snooze_popup" | "reply_popup"
+        | "snooze_popup" | "reply_popup" | "resolve_update_notice"
     ))
 }
 
@@ -343,6 +344,10 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             }
 
             let initial_prefs = service.get_snapshot().preferences;
+            let update_events = service.clone();
+            adapter.set_native_update_handler(Arc::new(move |event| {
+                updates::handle_native_update_event(&update_events, event)
+            }));
             let updater_service = service.clone();
             let native_updater_started = adapter.start_native_updater(
                 initial_prefs.auto_download_updates,
@@ -528,6 +533,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             // Display callbacks handle changes immediately on supported hosts.
             // Poll as a fallback and serialize privacy transitions with UI shows.
             let svc_sched = service.clone();
+            let adapter_sched = adapter.clone();
             let privacy_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -535,6 +541,10 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                     ticker.tick().await;
                     sync_popup_privacy_on_ui(&privacy_app, false);
                     svc_sched.tick_scheduler();
+                    // Wall-clock check, so a reminder still fires after the Mac sleeps.
+                    if native_updater_started {
+                        updates::retry_due_update_reminder(&svc_sched, updates::now_ms(), || adapter_sched.remind_native_update());
+                    }
                 }
             });
 
@@ -638,6 +648,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::check_for_updates,
             commands::download_update,
             commands::install_update,
+            commands::resolve_update_notice,
             commands::preview_popup,
             commands::acknowledge_popup,
             commands::snooze_popup,
@@ -711,7 +722,8 @@ mod navigation_tests {
     #[test]
     fn popup_can_act_on_notifications_but_cannot_read_or_manage_credentials() {
         use super::command_allowed;
-        for command in ["get_app_state", "send_quick_ping", "accept_contact_request", "reply_popup", "popup_animation_finished"] {
+        for command in ["get_app_state", "send_quick_ping", "accept_contact_request", "reply_popup", "popup_animation_finished",
+            "resolve_update_notice"] {
             assert!(command_allowed("popup", command));
         }
         for command in ["get_sync_settings", "update_sync_settings", "create_my_device_code", "install_update", "patch_reminder"] {

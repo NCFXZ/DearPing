@@ -4,6 +4,7 @@
 #import <WebKit/WebKit.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Carbon/Carbon.h>
 #import <math.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
@@ -12,6 +13,8 @@
 extern int dp_position_popover(uintptr_t raw);
 extern int dp_popup_privacy_state(void);
 extern void dp_test_popup_privacy(int flags);
+extern void dp_set_popup_focusable(int focusable);
+extern int dp_test_report_native_update(int kind, const char *version, int flags);
 static WKWebView *FindWebView(NSView *view) {
     if ([view isKindOfClass:WKWebView.class]) return (WKWebView *)view;
     for (NSView *child in view.subviews) { WKWebView *web = FindWebView(child); if (web) return web; }
@@ -318,6 +321,10 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
             [self snapshot:self.mainWeb name:@"native-main.png" then:^{
                 [self.mainWindow orderOut:nil];
                 [self warp:NSMakePoint(5,self.mainWeb.bounds.size.height-5) web:self.mainWeb];
+                NSString *composer = NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_COMPOSER"];
+                if (composer) { [self testComposer:composer]; return; }
+                NSString *update = NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_UPDATE"];
+                if (update) { [self testUpdateNotice:[update isEqualToString:@"compact"]]; return; }
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_DISPLAY_PRIVACY"]){[self testSharing];return;}
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_SYSTEM_NAMES"]){[self testSystemNames];return;}
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_PREVIEW_LOCALE"]){[self testPreviewLocale];return;}
@@ -330,6 +337,341 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
         }];
     }];
 }
+
+- (void)postComposerKeys:(NSArray<NSNumber *> *)keys then:(void (^)(void))next {
+    if (!self.panel.keyWindow || !NSApp.active) {
+        [self finish:@"Composer lost keyboard focus before input"];
+        return;
+    }
+    if (!keys.count) { next(); return; }
+    for (NSNumber *down in @[@YES, @NO]) {
+        CGEventRef event = CGEventCreateKeyboardEvent(NULL, keys.firstObject.unsignedShortValue, down.boolValue);
+        if (!event) { [self finish:@"Could not create a local keyboard event"]; return; }
+        [NSApp postEvent:[NSEvent eventWithCGEvent:event] atStart:NO];
+        CFRelease(event);
+    }
+    [self after:.08 then:^{
+        NSArray *remaining = [keys subarrayWithRange:NSMakeRange(1, keys.count - 1)];
+        [self postComposerKeys:remaining then:next];
+    }];
+}
+
+- (NSArray<NSDictionary *> *)composerWindows {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    NSMutableArray *ours = [NSMutableArray new];
+    for (NSDictionary *window in windows) {
+        if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != NSRunningApplication.currentApplication.processIdentifier) continue;
+        [ours addObject:@{
+            @"id": window[(__bridge NSString *)kCGWindowNumber],
+            @"bounds": window[(__bridge NSString *)kCGWindowBounds],
+            @"level": window[(__bridge NSString *)kCGWindowLayer],
+            @"alpha": window[(__bridge NSString *)kCGWindowAlpha],
+        }];
+    }
+    return ours;
+}
+
+- (void)checkPinyinForComposer:(NSString *)composer {
+    [self findPanel];
+    NSString *selector = [composer isEqualToString:@"quick"] ? @".dp-island-qs-input" : @".dp-island-reply-drawer input";
+    NSString *observe = [NSString stringWithFormat:
+        @"const field=document.querySelector((%@)[0]);"
+        "if(!field||!document.hasFocus()||document.activeElement!==field)"
+        " throw Error('Composer did not focus its editor');"
+        "field.addEventListener('compositionupdate',({data})=>window.__composerPinyin=data);"
+        "const r=field.getBoundingClientRect();return {top:r.top,bottom:r.bottom};", JSONString(@[selector])];
+    [self js:self.popupWeb body:observe then:^(NSDictionary *inputBounds) {
+        NSArray *originalIDs = [[self composerWindows] valueForKey:@"id"];
+        NSInteger initialLevel = self.panel.level;
+        NSRect initialFrame = self.panel.frame;
+        [self postComposerKeys:@[@(kVK_ANSI_N), @(kVK_ANSI_I), @(kVK_ANSI_H), @(kVK_ANSI_A), @(kVK_ANSI_O)] then:^{
+            [self after:.2 then:^{
+                NSArray *windows = [self composerWindows];
+                NSDictionary *panel = nil;
+                NSDictionary *candidate = nil;
+                for (NSDictionary *window in windows) {
+                    NSDictionary *bounds = window[@"bounds"];
+                    if ([window[@"id"] integerValue] == self.panel.windowNumber) panel = window;
+                    if (![originalIDs containsObject:window[@"id"]] && [bounds[@"Width"] doubleValue] > 120
+                        && [bounds[@"Height"] doubleValue] > 15 && [bounds[@"Height"] doubleValue] < 65
+                        && [window[@"alpha"] doubleValue] > .9) candidate = window;
+                }
+                self.report[@"composer_windows"] = windows;
+                self.report[@"composer_input"] = inputBounds;
+                self.report[@"composer_candidate"] = candidate ?: NSNull.null;
+                if (!panel || !candidate || [windows indexOfObject:candidate] >= [windows indexOfObject:panel]) {
+                    [self finish:@"Pinyin candidate window is missing or behind the island"];
+                    return;
+                }
+                double inputBottom = [panel[@"bounds"][@"Y"] doubleValue] + [inputBounds[@"bottom"] doubleValue];
+                double gap = [candidate[@"bounds"][@"Y"] doubleValue] - inputBottom;
+                self.report[@"composer_candidate_gap_from_input"] = @(gap);
+                if (gap < -8 || gap > 12) {
+                    [self finish:@"Pinyin candidate window is not next to the input"];
+                    return;
+                }
+                [self postComposerKeys:@[@(kVK_ANSI_1)] then:^{
+                    NSString *check = [NSString stringWithFormat:
+                        @"const input=document.querySelector((%@)[0]);return {marked:window.__composerPinyin,"
+                        " value:input.value,caret:input.selectionStart,focused:document.activeElement===input};", JSONString(@[selector])];
+                    [self js:self.popupWeb body:check then:^(NSDictionary *result) {
+                        self.report[@"composer_result"] = result;
+                        BOOL passed = [result[@"value"] isEqual:@"你好"] && [result[@"focused"] boolValue]
+                            && [result[@"caret"] intValue] == 2 && [result[@"marked"] isEqual:@"ni hao"];
+                        if (passed && NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_COMPOSER_SEND"]) {
+                            // Send the composed text to this computer and check the arriving island.
+                            for (NSNumber *down in @[@YES, @NO]) {
+                                CGEventRef event = CGEventCreateKeyboardEvent(NULL, kVK_Return, down.boolValue);
+                                if (!event) { [self finish:@"Could not create a local keyboard event"]; return; }
+                                [NSApp postEvent:[NSEvent eventWithCGEvent:event] atStart:NO];
+                                CFRelease(event);
+                            }
+                            [self checkArrivalAtFrame:initialFrame level:initialLevel remaining:30];
+                            return;
+                        }
+                        dp_set_popup_focusable(0);
+                        BOOL levelRestored = self.panel.level == initialLevel;
+                        self.report[@"composer_level_restored"] = @(levelRestored);
+                        [self finish:!levelRestored ? @"Island did not restore its usual level"
+                            : passed ? nil : @"Composition did not commit 你好 at the caret"];
+                    }];
+                }];
+            }];
+        }];
+    }];
+}
+
+- (void)checkArrivalAtFrame:(NSRect)expected level:(NSInteger)level remaining:(NSInteger)remaining {
+    NSString *probe = @"const stage=document.querySelector('.dp-island-stage');"
+        "const message=document.querySelector('.dp-island-message');"
+        "return {mode:stage?.dataset.mode,id:stage?.dataset.notificationId,message:message?.textContent??null};";
+    [self js:self.popupWeb body:probe then:^(NSDictionary *state) {
+        BOOL arrived = [state[@"mode"] isEqual:@"expanded"] && [state[@"message"] isEqual:@"你好"]
+            && ![state[@"id"] isEqual:@"__quick_send__"];
+        if (!arrived) {
+            if (remaining <= 0) { self.report[@"composer_arrival"] = state; [self finish:@"The sent message did not arrive"]; return; }
+            [self after:.2 then:^{ [self checkArrivalAtFrame:expected level:level remaining:remaining - 1]; }];
+            return;
+        }
+        // Let any queued native layout, focus release and display refresh settle.
+        [self after:.8 then:^{
+            NSRect frame = self.panel.frame;
+            self.report[@"composer_arrival"] = state;
+            self.report[@"composer_frame_before"] = NSStringFromRect(expected);
+            self.report[@"composer_frame_after"] = NSStringFromRect(frame);
+            self.report[@"composer_level_restored"] = @(self.panel.level == level);
+            BOOL aligned = fabs(NSMinX(frame) - NSMinX(expected)) < .5 && fabs(NSMaxY(frame) - NSMaxY(expected)) < .5;
+            [self finish:self.panel.level != level ? @"Island did not restore its usual level"
+                : aligned ? nil : @"The arriving island moved away from the top edge"];
+        }];
+    }];
+}
+
+// Updater events use updater.m's numbering: found 3, ready 6, ended 8; flags downloaded 1, user 2.
+- (void)reportUpdate:(int)kind flags:(int)flags expect:(BOOL)expected name:(NSString *)name then:(void (^)(void))next {
+    BOOL shown = dp_test_report_native_update(kind, "1.3.0", flags) != 0;
+    self.report[[name stringByAppendingString:@"_shown"]] = @(shown);
+    if (shown != expected) { [self finish:[NSString stringWithFormat:@"Update event %@ returned %d", name, shown]]; return; }
+    [self after:2.0 then:next];
+}
+
+- (void)updateState:(NSString *)name expect:(NSDictionary *)expected then:(void (^)(NSDictionary *))next {
+    [self findPanel];
+    NSString *probe = @"const q=s=>document.querySelector(s),text=e=>e?e.textContent.trim():null;"
+        "const stage=q('.dp-island-stage');const visible=e=>e&&getComputedStyle(e).opacity!=='0';"
+        "return {mode:stage?.dataset.mode??null,id:stage?.dataset.notificationId??null,"
+        "header:text(q('.dp-island-header-sender')),message:text(q('.dp-island-message')),"
+        "buttons:[...document.querySelectorAll('.dp-island-actions button')].map(b=>b.textContent.trim()||b.getAttribute('aria-label')),"
+        "compact:[...document.querySelectorAll('.dp-island-compact-name,.dp-island-compact-right>span:last-child')].map(text),"
+        "menu:[...document.querySelectorAll('.dp-island-menu [role=menuitem]')].map(text),"
+        "compactVisible:visible(q('.dp-island-compact')),expandedVisible:visible(q('.dp-island-inner')),"
+        "avatar:!!q('.dp-island-figure,.dp-island-camera-avatar>:not(.dp-island-app-logo),.dp-island-compact-avatar>:not(.dp-island-app-logo)'),"
+        "logo:(()=>{const l=[...document.querySelectorAll('img.dp-island-app-logo')];return l.length>0&&l.every(i=>i.complete&&i.naturalWidth>0);})(),"
+        "active:(await window.__TAURI_INTERNALS__.invoke('get_active_popup'))?.id??null};";
+    [self js:self.popupWeb body:probe then:^(NSDictionary *state) {
+        self.report[name] = state;
+        for (NSString *key in expected) {
+            if (![state[key] isEqual:expected[key]]) {
+                [self finish:[NSString stringWithFormat:@"%@: %@ is %@, expected %@", name, key, state[key], expected[key]]];
+                return;
+            }
+        }
+        next(state);
+    }];
+}
+
+- (void)capture:(NSString *)name then:(void (^)(void))next {
+    // WindowServer pixels of this app's own island panel at its real place on the
+    // display, over a plain backdrop. Own-process capture needs no recording grant.
+    if (@available(macOS 14.4, *)) {
+        NSRect frame = self.panel.frame;
+        NSScreen *screen = self.panel.screen ?: NSScreen.screens.firstObject;
+        CGWindowID windowID = (CGWindowID)self.panel.windowNumber;
+        CGDirectDisplayID displayID = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        CGFloat scale = screen.backingScaleFactor;
+        NSColor *backdrop = [NSColor colorWithSRGBRed:.86 green:.87 blue:.9 alpha:1];
+        NSString *path = [self.directory stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", name]];
+        [SCShareableContent getCurrentProcessShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error) { [self finish:error.description]; return; }
+                SCWindow *own = nil; SCDisplay *display = nil;
+                for (SCWindow *window in content.windows) if (window.windowID == windowID) own = window;
+                for (SCDisplay *item in content.displays) if (item.displayID == displayID) display = item;
+                if (!own) { [self finish:[@"Island panel missing from own capture: " stringByAppendingString:name]]; return; }
+                SCStreamConfiguration *config = [SCStreamConfiguration new];
+                SCContentFilter *filter;
+                if (display) {
+                    filter = [[SCContentFilter alloc] initWithDisplay:display includingWindows:@[own]];
+                    config.sourceRect = CGRectMake(NSMinX(frame) - NSMinX(screen.frame), NSMaxY(screen.frame) - NSMaxY(frame),
+                        frame.size.width, frame.size.height);
+                } else {
+                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:own];
+                }
+                config.width = (size_t)llround(frame.size.width * scale);
+                config.height = (size_t)llround(frame.size.height * scale);
+                config.showsCursor = NO;
+                config.backgroundColor = backdrop.CGColor;
+                [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef image, NSError *captureError) {
+                    NSBitmapImageRep *rep = image ? [[NSBitmapImageRep alloc] initWithCGImage:image] : nil;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!rep || captureError) { [self finish:captureError.description ?: @"Empty island capture"]; return; }
+                        [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+                        [self after:.1 then:next];
+                    });
+                }];
+            });
+        }];
+    } else {
+        [self finish:@"Island capture requires macOS 14.4"];
+    }
+}
+
+- (void)click:(NSString *)selector index:(NSInteger)index then:(void (^)(void))next {
+    NSString *body = [NSString stringWithFormat:@"const items=document.querySelectorAll((%@)[0]);"
+        "const item=items[%ld];if(!item||item.disabled)throw Error('Missing '+(%@)[0]);item.click();return true;",
+        JSONString(@[selector]), (long)index, JSONString(@[selector])];
+    [self js:self.popupWeb body:body then:^(__unused id clicked) { [self after:1.6 then:next]; }];
+}
+
+- (void)checkReminderDays:(double)days name:(NSString *)name then:(void (^)(void))next {
+    NSString *path = [NSProcessInfo.processInfo.environment[@"DEARPING_DATA_DIR"] stringByAppendingPathComponent:@"state.json"];
+    NSDictionary *state = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] options:0 error:nil];
+    NSDictionary *reminder = [state[@"update_reminder"] isKindOfClass:NSDictionary.class] ? state[@"update_reminder"] : nil;
+    double remaining = ([reminder[@"remind_at_ms"] doubleValue] / 1000.0 - NSDate.date.timeIntervalSince1970) / 86400.0;
+    self.report[name] = @{ @"version": reminder[@"version"] ?: NSNull.null, @"days": @(remaining) };
+    if (![reminder[@"version"] isEqual:@"1.3.0"] || fabs(remaining - days) > 0.01) {
+        [self finish:[NSString stringWithFormat:@"%@: saved reminder %@", name, reminder]];
+        return;
+    }
+    // Answered notices never enter the unread queue or its restart record.
+    id open = state[@"open_notification"];
+    if ([state[@"pending_popups"] count] || (open && ![open isKindOfClass:NSNull.class])) {
+        [self finish:[name stringByAppendingString:@": update notice was written to the queue"]];
+        return;
+    }
+    next();
+}
+
+- (void)testUpdateNotice:(BOOL)compact {
+    NSString *prepare = [NSString stringWithFormat:@"const invoke=window.__TAURI_INTERNALS__.invoke;"
+        "const settings=await invoke('get_sync_settings');"
+        "await invoke('update_sync_settings',{settings:{...settings,enabled:false}});"
+        "await invoke('patch_preferences',{patch:{auto_expand_popup:%@,dnd_enabled:false,language:'zh-CN'}});return true;",
+        compact ? @"false" : @"true"];
+    NSArray *expandedButtons = @[@"1 天后提醒我", @"选择几天后再提醒", @"下载"];
+    NSArray *readyButtons = @[@"1 天后提醒我", @"选择几天后再提醒", @"安装"];
+    [self js:self.mainWeb body:prepare then:^(__unused id value) {
+        if (compact) {
+            // Half-expanded: a user check, then the download finishing in place.
+            [self reportUpdate:3 flags:2 expect:YES name:@"compact_available" then:^{
+                [self updateState:@"compact_available" expect:@{@"mode": @"compact", @"avatar": @NO, @"logo": @YES, @"compact": @[@"心念", @"新版本"]} then:^(__unused id a) {
+                    [self capture:@"available-compact" then:^{
+                        [self reportUpdate:6 flags:3 expect:YES name:@"compact_ready" then:^{
+                            [self updateState:@"compact_ready" expect:@{@"mode": @"compact", @"avatar": @NO, @"logo": @YES, @"compact": @[@"心念", @"可安装"]} then:^(__unused id b) {
+                                [self capture:@"ready-compact" then:^{
+                                    [self reportUpdate:8 flags:0 expect:YES name:@"compact_ended" then:^{
+                                        [self updateState:@"compact_ended" expect:@{@"mode": @"closing", @"active": NSNull.null} then:^(__unused id c) { [self finish:nil]; }];
+                                    }];
+                                }];
+                            }];
+                        }];
+                    }];
+                }];
+            }];
+            return;
+        }
+        [self reportUpdate:3 flags:0 expect:YES name:@"available" then:^{
+            [self updateState:@"available" expect:@{@"mode": @"expanded", @"avatar": @NO, @"logo": @YES, @"header": @"发现新版本",
+                @"message": @"心念 v1.3.0 可以下载了", @"buttons": expandedButtons} then:^(__unused id a) {
+                [self capture:@"available-expanded" then:^{
+                    [self click:@".dp-island-btn.snooze-more" index:0 then:^{
+                        [self updateState:@"available_menu" expect:@{@"menu": @[@"1 天后提醒我", @"3 天后提醒我", @"5 天后提醒我", @"7 天后提醒我"]} then:^(__unused id b) {
+                            [self capture:@"available-menu" then:^{
+                                [self click:@".dp-island-menu [role=menuitem]" index:1 then:^{
+                                    [self updateState:@"after_remind" expect:@{@"mode": @"closing", @"active": NSNull.null} then:^(__unused id c) {
+                                        [self checkReminderDays:3 name:@"reminder_3_days" then:^{
+                                            // The next scheduled offer of 1.3.0 stays hidden.
+                                            [self reportUpdate:3 flags:1 expect:NO name:@"deferred" then:^{
+                                                [self updateState:@"deferred" expect:@{@"mode": @"closing", @"active": NSNull.null} then:^(__unused id d) {
+                                                    [self reportUpdate:6 flags:3 expect:YES name:@"ready" then:^{
+                                                        [self updateState:@"ready" expect:@{@"mode": @"expanded", @"avatar": @NO, @"logo": @YES, @"header": @"新版本已下载",
+                                                            @"message": @"心念 v1.3.0 已下载，可以安装了", @"buttons": readyButtons} then:^(__unused id e) {
+                                                            [self capture:@"ready-expanded" then:^{
+                                                                [self click:@".dp-island-btn.snooze" index:0 then:^{
+                                                                    [self updateState:@"after_ready_remind" expect:@{@"mode": @"closing", @"active": NSNull.null} then:^(__unused id f) {
+                                                                        [self checkReminderDays:1 name:@"reminder_1_day" then:^{ [self finish:nil]; }];
+                                                                    }];
+                                                                }];
+                                                            }];
+                                                        }];
+                                                    }];
+                                                }];
+                                            }];
+                                        }];
+                                    }];
+                                }];
+                            }];
+                        }];
+                    }];
+                }];
+            }];
+        }];
+    }];
+}
+
+- (void)testComposer:(NSString *)composer {
+    BOOL quick = [composer isEqualToString:@"quick"];
+    if (!quick && ![composer isEqualToString:@"reply"]) {
+        [self finish:@"Composer test must be quick or reply"];
+        return;
+    }
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    NSString *identifier = source ? (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID) : nil;
+    BOOL pinyinSelected = [identifier isEqualToString:@"com.apple.inputmethod.SCIM.ITABC"];
+    if (source) CFRelease(source);
+    if (!pinyinSelected) { [self finish:@"The native composer test requires the built-in Simplified Pinyin input source"]; return; }
+    NSString *prepare = @"const invoke=window.__TAURI_INTERNALS__.invoke;"
+        "const settings=await invoke('get_sync_settings');"
+        "await invoke('update_sync_settings',{settings:{...settings,enabled:false}});"
+        "await invoke('patch_preferences',{patch:{auto_expand_popup:true,dnd_enabled:false}});";
+    NSString *open = quick ? @"await invoke('trigger_quick_send');return true;"
+        : @"await invoke('preview_popup',{reminderId:null});return true;";
+    [self js:self.mainWeb body:[prepare stringByAppendingString:open] then:^(__unused id value) {
+        [self after:.6 then:^{
+            [self findPanel];
+            if (quick) {
+                [self checkPinyinForComposer:composer];
+            } else {
+                [self js:self.popupWeb body:@"const reply=document.querySelector('.dp-island-btn.reply');"
+                    "if(!reply)throw Error('Reply action missing');reply.click();return true;" then:^(__unused id clicked) {
+                    [self after:.6 then:^{ [self checkPinyinForComposer:composer]; }];
+                }];
+            }
+        }];
+    }];
+}
+
 - (void)inputHitAt:(NSPoint)screenPoint throughWindow:(NSWindow *)window then:(void (^)(NSInteger,BOOL))next {
     // A local AppKit move exercises the synchronous native cache path. It does
     // not synthesize a physical HID event or bypass WindowServer for the query.

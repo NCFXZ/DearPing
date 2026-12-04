@@ -98,6 +98,22 @@ test("only the built-in preview sample follows the chosen language, even when a 
   }
 });
 
+test("update stages keep their version and describe their own expand action in all languages", () => {
+  const version = "1.2.1";
+  for (const lang of ["zh-CN", "zh-TW", "en"]) {
+    const { t, localizePopupMessage } = i18n(lang);
+    for (const [source_kind, heading, formatMessage] of [
+      ["update_available", t.popupUpdate.availableHeader, t.popupUpdate.availableMessage],
+      ["update_ready", t.popupUpdate.readyHeader, t.popupUpdate.readyMessage],
+    ]) {
+      assert.ok(t.popupUpdate.expandAria(heading).includes(heading));
+      assert.notEqual(t.popupUpdate.expandAria(heading), t.popupCompactAria(t.appName));
+      assert.equal(localizePopupMessage({ message: version, source_kind }), formatMessage(version));
+      assert.ok(formatMessage(version).includes(version));
+    }
+  }
+});
+
 test("all three dictionaries expose matching keys and nonempty strings including device errors and all twelve avatars",()=>{
   const leaves=(value,prefix="")=>Object.entries(value).flatMap(([key,item])=>item&&typeof item==="object"&&!Array.isArray(item)?leaves(item,`${prefix}${key}.`):[[`${prefix}${key}`,item]]);
   const dictionaries=["zh-CN","zh-TW","en"].map(lang=>leaves(i18n(lang).t));

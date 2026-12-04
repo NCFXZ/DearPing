@@ -188,6 +188,7 @@ pub fn receipt_key(kind: &PopupSourceKind, id: &str, occurrence: Option<&str>) -
     let kind = match kind {
         PopupSourceKind::InstantPing => "ping", PopupSourceKind::ScheduledReminder => "reminder",
         PopupSourceKind::ContactRequest => "contact_request", PopupSourceKind::ContactAccepted => "contact_accepted",
+        PopupSourceKind::UpdateAvailable => "update_available", PopupSourceKind::UpdateReady => "update_ready",
     };
     // JSON keeps identifiers and occurrence boundaries unambiguous.
     format!("receipt:{}", serde_json::to_string(&(kind, id, occurrence)).unwrap())

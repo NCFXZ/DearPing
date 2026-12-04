@@ -945,3 +945,43 @@
 - **测试问题**　Tauri 的中间镜像等待 Finder 布局挂起，改为只有最终镜像运行布局，给 Finder 子进程明确的超时和清理路径。File Provider 给生成目录附加的 FinderInfo 影响签名，已在干净临时目录签名并限定清理生成包的附加属性。测试包重启时系统可能将 `/private/tmp` 表示成 `/tmp`，已统一解析真实路径再进入不同 ID 的调试资料。真机首次采集超时，关闭同步并以全新隔离资料重跑后通过。
 - **全量回归**　169 项前端、217 项 Rust、42 项 Chromium、140 个 WKWebView 场景通过。另通过 51 项重复 MQTT 和 40 项跨时区调度验证。原生三形态共核对 1,124 帧，128 条 IPC 消息全部确认。1,200 轮普通及 300 轮 ASan／UBSan 检查通过。电源设置核对和实机证据在本机 `release-artifacts/release-1.2.0-update/`。
 - **Windows 交接**　保留 1.1.1 至 1.2.0 的所有功能项与先前捕获保护、WebView2、热键和 DPI 等待修项，追加双平台同发行验证和本轮发现。Windows 原生目录沿用 v1.1.1，实体 Windows 与双机公网组合留待对应环境。 [Windows 1.1.1 → 1.2.0](WINDOWS_1.1.1_TO_1.2.0.md)
+
+## 2026-12-04 · Mac 灵动岛输入焦点和候选栏
+
+- **候选栏**　保留 WebKit 返回的真实光标位置，候选栏按系统默认间距显示。开始组词时将当前编辑面板降到候选窗以下，组词之间保持层级，关闭编辑或隐藏面板时恢复原层级。回复和快捷发送共用此机制，普通通知及非文本菜单沿用原层级。早期把候选栏移出岛的办法增加了与文字的距离，本次实测改为叠放处理。
+- **焦点**　回复和快捷发送等待原生焦点请求完成。Mac 同时等待 WebKit 所在的窗口获得键盘焦点，再聚焦输入框。过期请求与已关闭的快捷发送会话不再聚焦，收件人菜单保留自己的键盘焦点。现有输入框样式和布局保留。
+- **验证**　真实宿主在刘海屏、模拟普通屏和模拟胶囊屏上分别执行回复与快捷发送。六组均用内置简体拼音完成 `ni hao` 组词和「你好」选词，确认候选窗在岛前、紧邻输入行，编辑结束恢复层级。WKWebView 和 Chromium 各通过 8 项焦点及组词回归，169 项前端测试和 34 项 Rust 宿主测试通过。可在已选系统简体拼音的隔离调试资料中用 `DEARPING_AUDIT_COMPOSER=quick` 或 `reply` 运行原生复验。
+
+## 2026-12-04 · 灵动岛更新提醒与发送后错位修复
+
+- **范围：macos / shared / docs**　Windows 目录只读未改，没有打包、发布或提交。
+- **发送后错位（macos）**　组词期间面板降到菜单栏以下的层级，AppKit 会把此时重新定位的面板压到菜单栏下方并保持错位，回复自己、回复他人和快捷键立即发送都会出现。`DearPingNotificationPanel` 覆写 `constrainFrameRect:toScreen:`，按宿主计算的贴顶位置原样放置。修复前真实宿主快捷发送与回复的面板顶边均从 674 落到 641，修复后两条路径均保持 674，层级恢复，候选栏仍紧邻输入行（间距 −4 / −2pt）。模拟普通屏（顶边 642）和模拟胶囊屏（674）的快捷发送与回复也各自保持原位。原生复验：`DEARPING_AUDIT_COMPOSER=quick|reply` 加 `DEARPING_AUDIT_COMPOSER_SEND=1`。
+- **更新提醒（shared）**　`PopupSourceKind` 新增 `update_available` / `update_ready`，由 `service/updates.rs` 管理。提醒只在本机运行时存在，不写入记录、回执或同步，排在未读消息、勿扰和共享屏幕隐藏之后。全展开显示版本号、「1 天后提醒我 ▾」（1 / 3 / 5 / 7 天）与「下载 / 安装」，半展开显示「新版本 / 可安装」，是否自动展开跟随「自动展开通知」。头像位换成软件图标，紧凑态 20px 居中于原 24px 头像位。延后写入 `update_reminder {version, remind_at_ms}`，同一版本在到期前不再提示，到期后由 2 秒调度循环重新询问更新器。用户手动检查或自己点了下载时总会提示。新命令 `resolve_update_notice` 处理「下载 / 安装 / N 天后提醒」，`PlatformAdapter` 新增带默认实现的 `set_native_update_handler`、`answer_native_update`、`remind_native_update`。
+- **Mac 更新器（macos）**　Sparkle 改用自定义 `SPUUserDriver`：发现新版本、下载进度、可安装、安装中和结束都转给共享核心，不再弹 Sparkle 标准窗口。开启「自动下载更新」时不提示下载，下载完成后直接提示安装。选择延后时向 Sparkle 回复暂不处理，提醒到期后再次提示。Sparkle 准备退出时安装时，同样先在灵动岛询问。
+- **未改动画**　`styles.css` 只为图标新增静态样式，灵动岛的弹簧、时序和过渡令牌均未改动。
+- **关键文件**　`macos/src-tauri/src/{native.m,updater.m,platform.rs,smoke.m}`、`shared/core/src/{domain.rs,service.rs,service/updates.rs,service/devices.rs,platform.rs,device_sync.rs}`、`shared/tauri-core/src/{updates.rs,commands.rs,lib.rs}`、`shared/ui/src/{components/PopupCard.tsx,components/Icons.tsx,api.ts,types.ts,i18n/index.ts,styles.css,assets/app-icon/}`，规范见 [UI 设计规范 §9.12](UI设计规范.md)。
+- **验证**　169 项前端测试、TypeScript 严格检查和生产构建（`index-BgaX8yjC.js` / `index-Cjv89_9j.css`）通过。Rust 共 222 项通过（核心 170、回环 MQTT 17、`dearping-tauri-core` 25、Mac 10）。`DEARPING_AUDIT_UPDATE=expanded|compact` 在本机刘海屏、模拟普通屏和模拟胶囊屏（`DEARPING_TEST_CAMERA=112,24,8`）各跑两场，共 6 场：发现、菜单 3 天延后写入、到期前隐藏、已下载提示、1 天延后、半展开两态及结束收回均通过，并核对图标已加载、无人物头像。截图由 ScreenCaptureKit 采集应用自己的灵动岛窗口，保存在本机 `release-artifacts/update-notice-review-2026-12-04/`（刘海屏在根目录，普通屏和胶囊屏在 `plain/`、`capsule/`）。实体胶囊屏未验证。
+- **下载进度**　灵动岛不显示下载进度：点「下载」后提醒收起，进度只在设置页更新按钮上显示（原有圆环和百分比），下载完成再弹「安装」。按用户决定不加岛上进度。
+- **未验证**　原生场景从 `dp_test_report_native_update` 注入更新器事件，直接进入 Rust 处理链，没有经过 Sparkle 真实的检查、下载与安装。自定义 `SPUUserDriver` 的应答、自动下载分支和退出时安装尚未用签名测试包和本地清单端到端回放，延后到期后的再次检查也只有单元测试覆盖。
+- **另一端待同步事项（Windows）**
+  - 共享层已有两个新的提醒类型与 `update_reminder` 字段，旧版本读取时会忽略。Windows 的共享更新流程（`spawn_update_check` / `spawn_update_download`）还不会弹出灵动岛提醒，接入时在发现新版本和下载完成后调用 `service.show_update_notice`。
+  - `resolve_update_notice` 的非原生路径（可用时调用 `spawn_update_download`，可安装时调用 `install_update`）只有代码路径，尚未在 Windows 实机验证。
+  - `PopupCard` 的更新提醒界面与图标样式为共享代码，Windows 接入后需按 520 × 224 画布截图复核。
+
+## 2026-12-04 · Sparkle 真更新与回复位置复验
+
+- **真实更新（macos）**　在 Apple Silicon 刘海屏上，以独立签名、独立应用标识及临时资料，从测试构建 1201（1.2.0）升级到 1202（1.3.0）。Sparkle 请求本机签名清单、完整下载约 22.9 MB 的签名 DMG 并替换应用。手动下载的全展开和半展开、自动下载后点「安装」、自动下载后正常退出安装均通过。前两种下载方式点「安装」都会重启新构建，退出安装会替换应用并保持退出。四组都复核了安装签名与测试资料保留。
+- **灵动岛（macos / shared）**　自动展开分别开启与关闭时，两种提醒的初始形态符合设置。两个全展开提醒均核对版本号、操作按钮及 1 / 3 / 5 / 7 天菜单。开启自动下载时直接展示安装提醒。本轮延期检查覆盖真实更新的菜单，跨日再提醒沿用已有受控测试。动画代码复核通过。
+- **输入与位置（macos）**　在临时资料创建真实自发消息，使用系统简体拼音组词并回复「你好」。候选栏在灵动岛前，收到带原消息引用的新回复后，AppKit 面板顶边仍是 982 pt，窗口恢复通常层级。
+- **证据（docs）**　请求、签名测试结果、回复窗口坐标和真机截图见本机 `release-artifacts/sparkle-live-verification-2026-12-04/verification.json` 及其记录的原始文件。本轮验证范围为本机签名测试包与回环服务器。
+
+## 2026-12-04 · 1.2.1 发布验收
+
+- **工作区（macos / shared）**　清理约 4.52 GiB 的过期编译缓存与 Finder 元数据。去除两份共 40,403 字节的重复 SVG，灵动岛直接使用共用源图。全新安装锁定前端依赖后重建，产物逐文件一致。
+- **修复（shared / macos）**　更新提醒动作回包按通知窗口权限脱敏，更新动作同时核对单次提醒、版本和阶段。Sparkle 忙时保留到期提醒，安排重试。修复失效的退出安装回调、手动检查不重新显示已下载更新、无效的忙碌期应答、写盘失败丢失暂存提示。更新提醒按本机自动展开、勿扰和共享设置显示，并允许联系人仍在同步时显示。修复半展开更新提醒的三语读屏标签。保留原动画。
+- **共享验证**　170 项前端和 227 项 Rust 测试通过。Rust 含 174 项核心、17 项回环 MQTT、26 项共享宿主和 10 项 Mac 宿主。额外通过 51 项重复 MQTT、40 项跨时区调度和 13 项 1.1.1 兼容用例。严格 TypeScript、生产构建、Mac Clippy 和 AppKit 静态分析通过。npm 审计核对 134 个依赖、零已知漏洞。OSV 核对三份 Cargo 锁中 474 个不同依赖版本，仅提示 Chrono 停止维护。 [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+- **原生与视觉（macos）**　复验 36 组几何、普通／刘海／胶囊流程的 1,125 个原生动画采样、6 组真实简体拼音候选栏和发送、128 条原生 IPC 消息、本地捕获与显示隐藏、启动守卫及两种退出入口。刘海在实体屏验证，普通与胶囊使用模拟几何。原生测试工具显式激活后，1,200 轮常规窗口显隐和 300 轮 ASan／UBSan 通过。另核对 74 个生产资源 WKWebView 画面、48 项 Chromium 更新和界面场景、42 项行为用例及 72 项子页场景，覆盖三语和深浅主题。
+- **应用内更新（macos）**　使用独立签名测试包和回环服务器，验证真实清单检查、手动下载与重启、自动下载与重启、自动下载及正常退出安装。复验后台下载后延期 3 天、再从设置打开、拒绝旧动作和隐去测试凭据。正式清单、DMG 及增量的改动副本均被验签拒绝，从构建 1201 的 1,173,742 字节增量重建后，应用文件及签名与正式 1202 构建匹配。
+- **安装包（macos）**　1.2.1（1202）Apple Silicon 安装包为 14,013,283 字节，SHA-256 为 `f763588ad5c906a8429a4cb8d51a04f3d1c867efaaa448b1f7d011583050dc0f`。支持 macOS 13 及以上，保留 hardened runtime 与 ad-hoc 签名，Apple 公证待 Developer ID 凭据。Mac 继续使用独立的签名清单和更新资产。 [Mac 更新清单](https://raw.githubusercontent.com/NCFXZ/DearPing/macos-update-feed/appcast.xml)
+- **升级复验（macos）**　只读挂载校验 Finder 拖放布局、三语应用名、两个通知及许可文件、Sparkle 框架、代码签名和 arm64。用临时资料分别从 1.1.0、1.1.1 和 1.2.0 正式构建覆盖安装，设备身份、联系人配对、提醒、消息及历史保留，重启和重复启动门禁通过。 [1.2.1 发行](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1)
+- **交接（docs）**　按要求保留七条中英文更新内容。Windows 手册汇总 1.1.1 起的共享改动、Windows 专属待修项和本轮验收发现。Windows WebView2、系统输入法、热键、捕获保护、实体 DPI 和 NSIS 实机验收在 Windows 平台执行。本轮证据存于 `release-artifacts/release-1.2.1/`。 [双语更新日志](CHANGELOG_1.2.1.md) · [Windows 1.1.1 → 1.2.1](WINDOWS_1.1.1_TO_1.2.1.md)

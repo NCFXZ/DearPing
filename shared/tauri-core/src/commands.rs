@@ -505,12 +505,71 @@ pub fn check_for_updates(state: State<'_, SharedAppState>) -> AppStateSnapshot {
 
 #[tauri::command]
 pub fn download_update(state: State<'_, SharedAppState>) -> AppStateSnapshot {
-    crate::spawn_update_download(state.service.clone(), state.adapter.clone());
+    if state.native_updater_started {
+        // The platform updater downloads; the island then offers installation.
+        state.service.clear_update_notice();
+        state.adapter.answer_native_update(true);
+    } else {
+        crate::spawn_update_download(state.service.clone(), state.adapter.clone());
+    }
     state.service.get_snapshot()
+}
+
+/// Answers an update notice in the island: accept downloads or installs it,
+/// `remind_days` (1, 3, 5 or 7) offers this version again after that many days.
+#[tauri::command]
+pub async fn resolve_update_notice(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, SharedAppState>,
+    expected: dearping_core::domain::NotificationRef,
+    accept: bool,
+    remind_days: Option<u32>,
+) -> Result<ClientSnapshot, String> {
+    use dearping_core::service::UpdateNoticeKind;
+
+    if accept == remind_days.is_some() { return Err("invalid_update_reminder".into()); }
+    if state.native_updater_started {
+        let service = state.service.clone();
+        let adapter = state.adapter.clone();
+        let (result, completed) = tokio::sync::oneshot::channel();
+        // Validate the notification and deliver its answer in the same UI task
+        // so a native callback cannot replace the offer between those steps.
+        app.run_on_main_thread(move || {
+            let response = service.resolve_update_notice(&expected, remind_days).map(|offer| {
+                if let Some((kind, version)) = offer {
+                    adapter.answer_native_update_notice(accept, &version, kind == UpdateNoticeKind::Ready);
+                }
+                ClientSnapshot::for_window(service.get_snapshot(), &window)
+            });
+            let _ = result.send(response);
+        }).map_err(|error| error.to_string())?;
+        return completed.await.map_err(|error| error.to_string())?;
+    }
+
+    let Some((kind, _)) = state.service.resolve_update_notice(&expected, remind_days)? else {
+        return Ok(ClientSnapshot::for_window(state.service.get_snapshot(), &window));
+    };
+    let snapshot = ClientSnapshot::for_window(state.service.get_snapshot(), &window);
+    if accept {
+        match kind {
+            UpdateNoticeKind::Available if state.adapter.supports_in_app_updates() => {
+                crate::spawn_update_download(state.service.clone(), state.adapter.clone());
+            }
+            // Without an in-app installer both stages continue on the release page.
+            _ => install_update(app, state).await?,
+        }
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
 pub async fn install_update(app: AppHandle, state: State<'_, SharedAppState>) -> Result<(), String> {
+    if state.native_updater_started {
+        state.service.clear_update_notice();
+        state.adapter.answer_native_update(true);
+        return Ok(());
+    }
     let operation = crate::UpdateOperation::begin().ok_or("Update is already in progress")?;
     let status = state.service.get_update_status();
     if status.state == UpdateState::ReadyToInstall {

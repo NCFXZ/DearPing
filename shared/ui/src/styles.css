@@ -3961,6 +3961,31 @@ input[type="number"]::-webkit-outer-spin-button {
   overflow: hidden;
 }
 
+/* 更新提醒：头像位换成软件图标。图标自带超椭圆遮罩，不再裁成圆形；
+   方形图标比同尺寸圆形头像显大，半展开时在原头像位内缩到徽标尺寸。 */
+.dp-island-camera-avatar.is-app-logo,
+.dp-island-compact-avatar.is-app-logo {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0;
+  overflow: visible;
+}
+
+.dp-island-app-logo {
+  display: block;
+  width: var(--h-badge);
+  height: var(--h-badge);
+  pointer-events: none;
+  user-select: none;
+}
+
+.dp-island-app-logo.is-figure {
+  width: var(--avatar-figure);
+  height: var(--avatar-figure);
+  flex-shrink: 0;
+}
+
 .dp-avatar-wrap {
   display: inline-flex;
   align-items: center;

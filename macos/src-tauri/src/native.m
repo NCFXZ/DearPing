@@ -95,6 +95,7 @@ static void CopyString(NSString *value, char *out, size_t capacity) {
 static BOOL PopupAcceptsKeyboard = NO;
 static NSRunningApplication *PopupPreviousApp;
 static BOOL PopupHadKeyBeforeDisplayReconfiguration;
+static NSWindowLevel PopupLevelBeforeComposition;
 
 // A real NSPanel owns the popup's existing WebView tree. Do not change a Tauri
 // NSWindow's Objective-C class or reinterpret its NSView handle as an NSWindow.
@@ -103,6 +104,10 @@ static BOOL PopupHadKeyBeforeDisplayReconfiguration;
 @implementation DearPingNotificationPanel
 - (BOOL)canBecomeKeyWindow { return PopupAcceptsKeyboard; }
 - (BOOL)canBecomeMainWindow { return NO; }
+// The host computes every frame against the display's top edge. While text
+// composition lowers the level below the menu bar, AppKit would otherwise push
+// a repositioned panel down by the menu-bar height and keep it there.
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(__unused NSScreen *)screen { return frameRect; }
 @end
 
 static NSWindow *PopupSource;
@@ -190,15 +195,43 @@ static NSInteger WebViewTextInputWindowLevel(NSView *view, __unused SEL selector
     return view.window.level;
 }
 
+static void LowerPopupLevelForComposition(WKWebView *web, id text) {
+    if (!NSThread.isMainThread || !PopupAcceptsKeyboard || !PopupPanel.keyWindow
+        || web.window != PopupPanel || PopupPanel.firstResponder != web
+        || PopupLevelBeforeComposition != 0 || PopupPanel.level <= NSFloatingWindowLevel) return;
+    if ((![text isKindOfClass:NSString.class] && ![text isKindOfClass:NSAttributedString.class])
+        || [text length] == 0) return;
+
+    // Some input methods cap their candidate window level. Stay below it for
+    // this editor session so the list can use the real caret position.
+    PopupLevelBeforeComposition = PopupPanel.level;
+    PopupPanel.level = NSFloatingWindowLevel;
+}
+
 static void PreparePopupTextInput(WKWebView *web) {
-    // AppKit asks high-level text clients where to order input-method candidates.
-    // Supply the optional NSTextInputClient method on Wry's WKWebView subclass.
-    SEL selector = @selector(windowLevel);
     Class cls = web.class;
-    if (!cls || cls == WKWebView.class || [web respondsToSelector:selector]) return;
-    struct objc_method_description method = protocol_getMethodDescription(@protocol(NSTextInputClient),
-        selector, NO, YES);
-    if (method.types) class_addMethod(cls, selector, (IMP)WebViewTextInputWindowLevel, method.types);
+    if (!cls || cls == WKWebView.class) return;
+
+    // AppKit asks high-level text clients where to order input-method candidates.
+    SEL levelSelector = @selector(windowLevel);
+    if (![web respondsToSelector:levelSelector]) {
+        struct objc_method_description method = protocol_getMethodDescription(@protocol(NSTextInputClient),
+            levelSelector, NO, YES);
+        if (method.types) class_addMethod(cls, levelSelector, (IMP)WebViewTextInputWindowLevel, method.types);
+    }
+
+    // Extend the app's WebView subclass at the public text-input entry point.
+    // WebKit retains its own caret geometry and receives the original event.
+    SEL markedSelector = @selector(setMarkedText:selectedRange:replacementRange:);
+    Method markedMethod = class_getInstanceMethod(cls, markedSelector);
+    if (!markedMethod) return;
+    void (*setMarkedText)(WKWebView *, SEL, id, NSRange, NSRange) =
+        (void (*)(WKWebView *, SEL, id, NSRange, NSRange))method_getImplementation(markedMethod);
+    IMP edited = imp_implementationWithBlock(^(WKWebView *view, id text, NSRange selected, NSRange replacement) {
+        LowerPopupLevelForComposition(view, text);
+        setMarkedText(view, markedSelector, text, selected, replacement);
+    });
+    if (!class_addMethod(cls, markedSelector, edited, method_getTypeEncoding(markedMethod))) imp_removeBlock(edited);
 }
 
 static NSBezierPath *G3RoundedPath(NSSize size, double radius) {
@@ -872,6 +905,11 @@ static void ReleasePopupFocus(void) {
     if (PopupAcceptsKeyboard) [PopupPanel makeFirstResponder:nil];
     PopupAcceptsKeyboard = NO;
     PopupPanel.becomesKeyOnlyIfNeeded = YES;
+    if (PopupLevelBeforeComposition != 0) {
+        NSWindowLevel previousLevel = PopupLevelBeforeComposition;
+        PopupLevelBeforeComposition = 0;
+        PopupPanel.level = previousLevel;
+    }
     NSRunningApplication *previous = PopupPreviousApp;
     PopupPreviousApp = nil;
     if (!wasKey || !NSApp.active) return;
@@ -1104,16 +1142,17 @@ void dp_set_popup_focusable(int focusable) {
     OnMain(^{
         if (focusable) {
             if (!PopupPanel || !PopupPanel.visible) return;
-            if (!PopupPreviousApp) {
-                NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-                if (front && front.processIdentifier != NSRunningApplication.currentApplication.processIdentifier) {
-                    PopupPreviousApp = front;
-                }
+            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+            BOOL isFrontmost = front.processIdentifier == NSRunningApplication.currentApplication.processIdentifier;
+            if (!PopupPreviousApp && front && !isFrontmost) {
+                PopupPreviousApp = front;
             }
             PopupAcceptsKeyboard = YES;
             PopupPanel.becomesKeyOnlyIfNeeded = NO;
-            ActivateAppForPopover();
-            [PopupPanel makeKeyAndOrderFront:nil];
+            if (!NSApp.active || !isFrontmost) ActivateAppForPopover();
+            // Repeating an editing request shouldn't order the island over
+            // an input-method window that is already up.
+            if (!PopupPanel.keyWindow) [PopupPanel makeKeyAndOrderFront:nil];
             WKWebView *web = FirstWebView(PopupRoot);
             if (web && PopupPanel.firstResponder != web) [PopupPanel makeFirstResponder:web];
         } else {

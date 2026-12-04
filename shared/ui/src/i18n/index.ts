@@ -300,6 +300,20 @@ export interface Messages {
   popupSnooze: string;
   popupSnoozeMoreAria: string;
   popupSnoozeOption: (minutes: number) => string;
+  /** 灵动岛更新提醒 */
+  popupUpdate: {
+    availableHeader: string;
+    readyHeader: string;
+    availableMessage: (version: string) => string;
+    readyMessage: (version: string) => string;
+    compactAvailable: string;
+    compactReady: string;
+    expandAria: (heading: string) => string;
+    remind: (days: number) => string;
+    remindMoreAria: string;
+    download: string;
+    install: string;
+  };
   popupAck: string;
   popupReply: string;
   popupReplyPlaceholder: string;
@@ -641,6 +655,19 @@ const ZH_CN: Messages = {
   popupSnooze: "稍后 10 分钟",
   popupSnoozeMoreAria: "选择稍后提醒时长",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小时后` : `${m} 分钟后`),
+  popupUpdate: {
+    availableHeader: "发现新版本",
+    readyHeader: "新版本已下载",
+    availableMessage: (v) => `心念 v${v} 可以下载了`,
+    readyMessage: (v) => `心念 v${v} 已下载，可以安装了`,
+    compactAvailable: "新版本",
+    compactReady: "可安装",
+    expandAria: (heading) => `${heading}，展开查看详情`,
+    remind: (d) => `${d} 天后提醒我`,
+    remindMoreAria: "选择几天后再提醒",
+    download: "下载",
+    install: "安装",
+  },
   popupAck: "知道啦",
   popupReply: "回复",
   popupReplyPlaceholder: "回复消息...",
@@ -1012,6 +1039,19 @@ const ZH_TW: Messages = {
   popupSnooze: "稍後 10 分鐘",
   popupSnoozeMoreAria: "選擇稍後提醒時長",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小時後` : `${m} 分鐘後`),
+  popupUpdate: {
+    availableHeader: "發現新版本",
+    readyHeader: "新版本已下載",
+    availableMessage: (v) => `心念 v${v} 可以下載了`,
+    readyMessage: (v) => `心念 v${v} 已下載，可以安裝了`,
+    compactAvailable: "新版本",
+    compactReady: "可安裝",
+    expandAria: (heading) => `${heading}，展開查看詳情`,
+    remind: (d) => `${d} 天後提醒我`,
+    remindMoreAria: "選擇幾天後再提醒",
+    download: "下載",
+    install: "安裝",
+  },
   popupAck: "知道啦",
   popupReply: "回覆",
   popupReplyPlaceholder: "回覆訊息...",
@@ -1385,6 +1425,19 @@ const EN: Messages = {
   popupSnooze: "Snooze 10m",
   popupSnoozeMoreAria: "Choose snooze duration",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `In ${m / 60} hr` : `In ${m} min`),
+  popupUpdate: {
+    availableHeader: "New version",
+    readyHeader: "Update downloaded",
+    availableMessage: (v) => `DearPing v${v} is ready to download`,
+    readyMessage: (v) => `DearPing v${v} is ready to install`,
+    compactAvailable: "Update",
+    compactReady: "Install",
+    expandAria: (heading) => `${heading}. Show update details`,
+    remind: (d) => (d === 1 ? "Remind me tomorrow" : `Remind me in ${d} days`),
+    remindMoreAria: "Choose when to remind me",
+    download: "Download",
+    install: "Install",
+  },
   popupAck: "Got It",
   popupReply: "Reply",
   popupReplyPlaceholder: "Write a reply...",
@@ -1745,6 +1798,8 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
     localizePopupMessage(payload: PopupPayload): string {
       if (payload.source_kind === "contact_request") return t.friends.popupRequest(payload.sender_name, payload.relation ?? "friend");
       if (payload.source_kind === "contact_accepted") return t.friends.popupAccepted(payload.sender_name);
+      if (payload.source_kind === "update_available") return t.popupUpdate.availableMessage(payload.message);
+      if (payload.source_kind === "update_ready") return t.popupUpdate.readyMessage(payload.message);
       if (payload.is_preview && payload.is_default_preview) return t.placeholderScheduled;
       return payload.message;
     },

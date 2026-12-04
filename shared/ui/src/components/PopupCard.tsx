@@ -26,8 +26,10 @@ import { useScrollFades } from "../utils/useScrollFades";
 import { popupHoverState, popupPointerIsOver, popupClickAction, popupActionStillApplies, samePopupNotification, readPopupInteractionMetrics, readPopupSpringMetrics, transitionPopupInteraction,
   type PopupInteraction, type PopupInteractionEvent, type PopupInteractionMetrics } from "../utils/popupInteraction";
 import { AvatarFigure } from "./AvatarFigure";
+import appIconUrl from "../../../assets/icon/app-icon.svg";
+import appIconSmallUrl from "../../../assets/icon/app-icon-small.svg";
 import { CharacterAvatar } from "./Avatars";
-import { IconCheck, IconChevronDown, IconClock, IconClose, IconMoon, IconReply, IconSend } from "./Icons";
+import { IconArrowClockwise, IconCheck, IconChevronDown, IconClock, IconClose, IconDownload, IconMoon, IconReply, IconSend } from "./Icons";
 
 const STAGE_W = 520;
 const STAGE_H_DEFAULT = 308;
@@ -48,8 +50,11 @@ const COLLAPSED = { w: 102, h: 0, r: 6, ear: 2 };
 
 /** 「稍后」时长菜单可选项（分钟）；主按钮固定为 10 分钟。后端限制 1–120 分钟。 */
 const SNOOZE_OPTIONS = [5, 15, 30, 60, 120] as const;
+/** 更新提醒「N 天后提醒我」可选天数；主按钮为 1 天。后端只接受这些值。 */
+const UPDATE_REMIND_DAYS = [1, 3, 5, 7] as const;
+type UpdateNoticeChoice = { accept: true } | { remindDays: number };
 /** 菜单高度 = 选项数 × 28 + 上下内边距 4×2 + 描边 2 */
-const SNOOZE_MENU_H = SNOOZE_OPTIONS.length * 28 + 10;
+const popupMenuHeight = (count: number) => count * 28 + 10;
 const SNOOZE_MENU_EDGE = 10;
 
 // One command stream per webview document, including React remounts. Otherwise
@@ -291,6 +296,9 @@ const PopupCardInner: React.FC = () => {
     lastTime: 0, useSwapSpring: false, swap: null as MacInPlaceSwap | null,
   });
   const queuedRemaining = liveQueuedRemaining ?? payload?.queued_remaining ?? 0;
+  // 更新提醒：「N 天后提醒我」与「下载 / 安装」，无回复；头像位换成软件图标
+  const updateAvailable = payload?.source_kind === "update_available";
+  const updateNotice = updateAvailable || payload?.source_kind === "update_ready";
   const [wingMetrics, setWingMetrics] = useState<CameraWingMetrics | null>(null);
   const [compactContent, setCompactContent] = useState<CompactContentWidths | null>(null);
   const cameraWings = useMemo(() => wingMetrics && compactContent
@@ -752,16 +760,17 @@ const PopupCardInner: React.FC = () => {
   const friendNotice = friendRequest || payload?.source_kind === "contact_accepted";
   const messageText = payload ? localizePopupMessage(payload) : "";
   const canReply = useMemo(() => {
-    if (!payload || friendNotice) return false;
+    if (!payload || friendNotice || updateNotice) return false;
     if (payload.is_preview) return true;
     if (!payload.origin_contact_id) return false;
     if (!contactsLoaded) return true;
     const target = contacts.find((c) => c.id === payload.origin_contact_id);
     return Boolean(target && (target.is_self || isContactPaired(target)));
-  }, [payload, friendNotice, contacts, contactsLoaded]);
+  }, [payload, friendNotice, updateNotice, contacts, contactsLoaded]);
   const replyDrawerActive = replyOpen && !quickSendOpen && islandMode === "expanded" && !macSwappingOut && quitToken === null;
   const replyPresence = usePresence(replyDrawerActive ? true : null, REPLY_DRAWER_EXIT_MS);
   const quickSendActive = quickSendOpen && islandMode === "expanded" && quitToken === null;
+  const quickSendFocusSession = quickSendActive ? quickSendSessionRef.current : null;
   const popupNeedsFocus = replyDrawerActive || quickSendActive || Boolean(snoozeMenu?.initialFocus);
 
   useEffect(() => {
@@ -780,30 +789,39 @@ const PopupCardInner: React.FC = () => {
   }, [quickSendActive, replyDrawerActive]);
 
   useEffect(() => {
-    if (!replyDrawerActive) return;
-    let rafId = requestAnimationFrame(() => replyInputRef.current?.focus());
-    const timer = window.setTimeout(() => replyInputRef.current?.focus(), 45);
-    return () => {
-      cancelAnimationFrame(rafId);
-      window.clearTimeout(timer);
-    };
-  }, [replyDrawerActive]);
+    if (!quickSendActive && !replyDrawerActive) return;
+    const needsKeyWindow = isTauriRuntime() && isMacPopup(layoutRef.current);
+    const initialFocus = document.activeElement;
+    let nativeReady = false;
+    let cancelled = false;
 
-  useEffect(() => {
-    if (!quickSendActive) return;
     const focusInput = () => {
+      // WebKit can receive the native response before AppKit makes the panel key.
+      if (cancelled || !nativeReady || (needsKeyWindow && !document.hasFocus())) return;
+      window.removeEventListener("focus", onWindowFocus);
+      const input = (quickSendActive ? quickSendInputRef : replyInputRef).current;
       const focused = document.activeElement;
-      if (!quickSendMenuOpenRef.current && !quickSendRef.current?.contains(focused)) {
-        quickSendInputRef.current?.focus();
+      if (!input || input.disabled || focused === input) return;
+      if (quickSendActive) {
+        if (quickSendSessionRef.current !== quickSendFocusSession || quickSendMenuOpenRef.current ||
+            quickSendRef.current?.contains(focused)) return;
+      } else if (focused !== document.body && focused !== initialFocus) {
+        return;
       }
+      input.focus({ preventScroll: true });
     };
-    const rafId = requestAnimationFrame(focusInput);
-    const timer = window.setTimeout(focusInput, 45);
+    const onWindowFocus = () => queueMicrotask(focusInput);
+
+    if (needsKeyWindow) window.addEventListener("focus", onWindowFocus);
+    void popupFocusQueue.then(() => {
+      nativeReady = true;
+      focusInput();
+    });
     return () => {
-      cancelAnimationFrame(rafId);
-      window.clearTimeout(timer);
+      cancelled = true;
+      window.removeEventListener("focus", onWindowFocus);
     };
-  }, [quickSendActive]);
+  }, [quickSendActive, quickSendFocusSession, replyDrawerActive]);
 
   const selectableQuickSendContacts = useMemo(
     () => quickSendSelectableContacts(contacts),
@@ -2048,7 +2066,8 @@ const PopupCardInner: React.FC = () => {
     const br = split.getBoundingClientRect();
     // 优先覆盖在按钮上向下展开（macOS 弹出菜单习惯）；舞台高度不足时整体上移并改为向上弹出，不越出窗口
     const anchorTop = br.top - sr.top;
-    const maxTop = stageHeight - SNOOZE_MENU_H - SNOOZE_MENU_EDGE;
+    const menuHeight = popupMenuHeight(updateNotice ? UPDATE_REMIND_DAYS.length : SNOOZE_OPTIONS.length);
+    const maxTop = stageHeight - menuHeight - SNOOZE_MENU_EDGE;
     const flipUp = anchorTop > maxTop;
     const top = Math.max(8, Math.min(anchorTop, maxTop));
     setSnoozeMenu({ top, right: sr.right - br.right, flipUp, initialFocus });
@@ -2263,8 +2282,8 @@ const PopupCardInner: React.FC = () => {
     setReplyText("");
   }, [payload?.id, payload?.occurrence_key, islandMode]);
 
-  /** minutes：稍后；"accept"：好友请求「同意」；省略：知道啦 / 好友通知稍后处理 */
-  const handlePopupAction = async (minutes?: number | "accept") => {
+  /** minutes：稍后；"accept"：好友请求「同意」；对象：更新提醒的下载 / 安装或 N 天后提醒；省略：知道啦 / 好友通知稍后处理 */
+  const handlePopupAction = async (minutes?: number | "accept" | UpdateNoticeChoice) => {
     // A closing or swapping button may still own keyboard/a11y focus while its DOM fades.
     // Protect the command itself, rather than relying on pointer-events alone.
     if (actionPendingRef.current || macMotionRef.current.swap?.phase === "out" || !payload || modeRef.current !== "expanded" || quitTokenRef.current !== null
@@ -2276,7 +2295,9 @@ const PopupCardInner: React.FC = () => {
     setReplyOpen(false);
     const expected = payload;
     try {
-      const next = minutes === "accept"
+      const next = typeof minutes === "object"
+        ? await api.resolveUpdateNotice({ id: expected.id, occurrence_key: expected.occurrence_key ?? null }, minutes)
+        : minutes === "accept"
         ? await api.acceptContactRequest(expected.id)
         : minutes === undefined
         ? await api.acknowledgePopup(expected)
@@ -2309,20 +2330,23 @@ const PopupCardInner: React.FC = () => {
     ? formatPopupRelativeTime(payload.created_at_ms, nowTick)
     : "";
   // Self reminders and previews come from this user; the stored nickname is no longer edited.
-  const senderName = !payload ? "" : payload.origin_contact_id === "self" ? t.relations.self_user : payload.sender_name;
+  const senderName = !payload ? "" : updateNotice ? t.appName
+    : payload.origin_contact_id === "self" ? t.relations.self_user : payload.sender_name;
+  const updateHeading = updateNotice ? (updateAvailable ? t.popupUpdate.availableHeader : t.popupUpdate.readyHeader) : null;
+  const compactLabel = updateHeading ? t.popupUpdate.expandAria(updateHeading) : t.popupCompactAria(senderName);
   const senderLabel = !payload
     ? ""
     : actionFailed
     ? t.actionFailed
     : friendNotice
     ? t.friends.popupHeader
-    : localizePopupHeader(
+    : (updateHeading ?? localizePopupHeader(
         payload.header_label,
         senderName,
         payload.is_snooze_followup,
         payload.source_kind === "scheduled_reminder",
         payload.reply_to_message
-      );
+      ));
   const selectedQuickSendContact = recipientTokensRef.current[quickSendTargetId] === quickSendTargetToken
     ? contacts.find((c) => c.id === quickSendTargetId)
     : undefined;
@@ -2570,18 +2594,23 @@ const PopupCardInner: React.FC = () => {
                 return <button key={side} ref={side === "left" ? leftWingRef : rightWingRef} type="button" data-camera-wing={side}
                   className="dp-island-camera-wing"
                   tabIndex={islandMode === "compact" ? 0 : -1}
-                  aria-label={t.popupCompactAria(senderName)}
+                  aria-label={compactLabel}
                   onClick={handleExpandFromCompact}
                   style={{ left: wing.x, top: wing.y, width: wing.width, height: wing.height,
                     pointerEvents: islandMode === "compact" ? "auto" : "none" }}>
                   {side === "left" ? <>
-                    <span className="dp-island-camera-avatar"><CharacterAvatar avatarId={payload.avatar_id}
-                      customAvatarUrl={payload.custom_avatar_url} size={24} animated={mac} active={islandMode === "compact"} seamless /></span>
+                    <span className={updateNotice ? "dp-island-camera-avatar is-app-logo" : "dp-island-camera-avatar"}>
+                      {updateNotice ? <img className="dp-island-app-logo" src={appIconSmallUrl} alt="" draggable={false} />
+                        : <CharacterAvatar avatarId={payload.avatar_id} customAvatarUrl={payload.custom_avatar_url} size={24}
+                          animated={mac} active={islandMode === "compact"} seamless />}
+                    </span>
                     <span ref={senderLabelRef} className="dp-island-compact-name">{senderName}</span>
                   </> : <span className="dp-island-compact-right">
                     <span className="dp-island-compact-dot" aria-hidden="true" />
                     <span ref={noticeLabelRef}>{queuedRemaining > 0 ? t.popupCompactNewMsgs(queuedRemaining + 1)
-                      : friendNotice ? t.friends.popupCompact : t.popupCompactNewMsg}</span>
+                      : friendNotice ? t.friends.popupCompact
+                      : updateNotice ? (updateAvailable ? t.popupUpdate.compactAvailable : t.popupUpdate.compactReady)
+                      : t.popupCompactNewMsg}</span>
                   </span>}
                 </button>;
               })}
@@ -2592,7 +2621,8 @@ const PopupCardInner: React.FC = () => {
               className="dp-island-compact"
               role="button"
               tabIndex={islandMode === "compact" ? 0 : -1}
-              aria-label={t.popupCompactAria(senderName)}
+              aria-label={compactLabel}
+              aria-hidden={islandMode !== "compact"}
               onClick={handleExpandFromCompact}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
@@ -2611,8 +2641,9 @@ const PopupCardInner: React.FC = () => {
               }}
             >
               <div className="dp-island-compact-left">
-                <div className="dp-island-compact-avatar">
-                  <CharacterAvatar avatarId={payload.avatar_id} customAvatarUrl={payload.custom_avatar_url} size={layout.shape === "plain" || layout.shape === "capsule" ? 24 : 30} animated={mac} active={islandMode === "compact"} seamless />
+                <div className={updateNotice ? "dp-island-compact-avatar is-app-logo" : "dp-island-compact-avatar"}>
+                  {updateNotice ? <img className="dp-island-app-logo" src={appIconSmallUrl} alt="" draggable={false} />
+                    : <CharacterAvatar avatarId={payload.avatar_id} customAvatarUrl={payload.custom_avatar_url} size={layout.shape === "plain" || layout.shape === "capsule" ? 24 : 30} animated={mac} active={islandMode === "compact"} seamless />}
                 </div>
                 <span ref={senderLabelRef} className="dp-island-compact-name">
                   {senderName}
@@ -2625,6 +2656,8 @@ const PopupCardInner: React.FC = () => {
                     ? t.popupCompactNewMsgs(queuedRemaining + 1)
                     : friendNotice
                     ? t.friends.popupCompact
+                    : updateNotice
+                    ? (updateAvailable ? t.popupUpdate.compactAvailable : t.popupUpdate.compactReady)
                     : t.popupCompactNewMsg}
                 </span>
               </div>
@@ -2650,9 +2683,10 @@ const PopupCardInner: React.FC = () => {
               <div className="dp-island-main-row">
               {/* 图片人物持续待机；SVG 角色在消息展开时播放收到消息。 */}
               <div ref={avatarRef} className="dp-island-avatar">
-                <div className="dp-island-figure">
+                {updateNotice ? <img className="dp-island-app-logo is-figure" src={appIconUrl} alt="" draggable={false} />
+                  : <div className="dp-island-figure">
                   <AvatarFigure avatarId={payload?.avatar_id} customAvatarUrl={payload?.custom_avatar_url} activity="received" active={islandMode === "expanded"} playbackKey={payload?.id} />
-                </div>
+                </div>}
               </div>
 
               <div ref={bodyRef} className="dp-island-body">
@@ -2710,10 +2744,10 @@ const PopupCardInner: React.FC = () => {
                       type="button"
                       className="dp-island-btn snooze"
                       disabled={actionsDisabled}
-                      onClick={event => { if (event.detail <= 1) void handlePopupAction(10); }}
+                      onClick={event => { if (event.detail <= 1) void handlePopupAction(updateNotice ? { remindDays: 1 } : 10); }}
                     >
                       <IconClock size={14} />
-                      <span>{t.popupSnooze}</span>
+                      <span>{updateNotice ? t.popupUpdate.remind(1) : t.popupSnooze}</span>
                     </button>
                     <span className="dp-island-split-divider" aria-hidden="true" />
                     <button
@@ -2722,8 +2756,8 @@ const PopupCardInner: React.FC = () => {
                       className={`dp-island-btn snooze-more ${snoozeMenu ? "open" : ""}`}
                       aria-haspopup="menu"
                       aria-expanded={Boolean(snoozeMenu)}
-                      aria-label={t.popupSnoozeMoreAria}
-                      title={t.popupSnoozeMoreAria}
+                      aria-label={updateNotice ? t.popupUpdate.remindMoreAria : t.popupSnoozeMoreAria}
+                      title={updateNotice ? t.popupUpdate.remindMoreAria : t.popupSnoozeMoreAria}
                       disabled={actionsDisabled}
                       onClick={event => { if (event.detail <= 1) toggleSnoozeMenu(event.detail === 0 ? "first" : undefined); }}
                       onKeyDown={event => {
@@ -2756,10 +2790,11 @@ const PopupCardInner: React.FC = () => {
                     type="button"
                     className="dp-island-btn ack"
                     disabled={actionsDisabled}
-                    onClick={event => { if (event.detail <= 1) void handlePopupAction(friendRequest ? "accept" : undefined); }}
+                    onClick={event => { if (event.detail <= 1) void handlePopupAction(friendRequest ? "accept" : updateNotice ? { accept: true } : undefined); }}
                   >
-                    <IconCheck size={14} />
-                    <span>{friendRequest ? t.friends.accept : t.popupAck}</span>
+                    {updateAvailable ? <IconDownload size={14} /> : updateNotice ? <IconArrowClockwise size={14} /> : <IconCheck size={14} />}
+                    <span>{updateNotice ? (updateAvailable ? t.popupUpdate.download : t.popupUpdate.install)
+                      : friendRequest ? t.friends.accept : t.popupAck}</span>
                   </button>
                 </div>
               </div>
@@ -2893,7 +2928,7 @@ const PopupCardInner: React.FC = () => {
             snoozeMenuPresence.item.flipUp ? " flip-up" : ""
           }${snoozeMenuPresence.closing ? " is-closing" : ""}`}
           role="menu"
-          aria-label={t.popupSnoozeMoreAria}
+          aria-label={updateNotice ? t.popupUpdate.remindMoreAria : t.popupSnoozeMoreAria}
           onKeyDown={event => {
             if (event.key === "Tab") {
               setSnoozeMenu(null);
@@ -2905,7 +2940,18 @@ const PopupCardInner: React.FC = () => {
             right: snoozeMenuPresence.item.right,
           }}
         >
-          {SNOOZE_OPTIONS.map((minutes) => (
+          {updateNotice ? UPDATE_REMIND_DAYS.map((days) => (
+            <button
+              key={`days-${days}`}
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              disabled={snoozeMenuPresence.closing || actionsDisabled}
+              onClick={event => { if (event.detail <= 1) void handlePopupAction({ remindDays: days }); }}
+            >
+              {t.popupUpdate.remind(days)}
+            </button>
+          )) : SNOOZE_OPTIONS.map((minutes) => (
             <button
               key={minutes}
               type="button"

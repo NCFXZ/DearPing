@@ -132,3 +132,17 @@ export const IconSend: React.FC<IconProps> = (p) => (
     <path d="M1.72 2.05a.75.75 0 0 1 .81-.08l11.9 5.36a.75.75 0 0 1 0 1.34l-11.9 5.36a.75.75 0 0 1-1.03-.88L2.88 8.8a.5.5 0 0 1 .42-.35l5.45-.45-5.45-.45a.5.5 0 0 1-.42-.35L1.5 2.85a.75.75 0 0 1 .22-.8Z" />
   </FluentSvg>
 );
+
+/** Fluent: arrow_download_16_regular */
+export const IconDownload: React.FC<IconProps> = (p) => (
+  <FluentSvg {...p}>
+    <path d="M3.5 13h9a.5.5 0 0 1 .09 1H3.5a.5.5 0 0 1-.09-1zh9zM7.91 1H8a.5.5 0 0 1 .5.41v8.89l2.68-2.69a.5.5 0 0 1 .64-.06l.07.06c.17.17.2.44.06.64l-.06.07-3.54 3.53a.5.5 0 0 1-.63.06l-.07-.06L4.1 8.32a.5.5 0 0 1 .64-.77l.07.06L7.5 10.3V1.5a.5.5 0 0 1 .41-.5H8z" />
+  </FluentSvg>
+);
+
+/** Fluent: arrow_clockwise_16_regular（安装并重新打开） */
+export const IconArrowClockwise: React.FC<IconProps> = (p) => (
+  <FluentSvg {...p}>
+    <path d="M3 8a5 5 0 0 1 9-3h-2a.5.5 0 0 0 0 1h3a.5.5 0 0 0 .5-.5v-3a.5.5 0 0 0-1 0v1.53A5.99 5.99 0 0 0 2 8a6 6 0 0 0 11.98.54.5.5 0 0 0-1-.08A5 5 0 0 1 3 8" />
+  </FluentSvg>
+);

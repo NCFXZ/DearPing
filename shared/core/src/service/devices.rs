@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 impl DearPingService {
     pub(super) fn save_inner(&self, inner: &mut InnerState) -> Result<(), StorageError> {
-        inner.persisted.open_notification = inner.active_popup.as_ref().filter(|p| !p.is_preview).cloned();
+        inner.persisted.open_notification = inner.active_popup.as_ref()
+            .filter(|p| !p.is_preview && !p.source_kind.is_update_notice()).cloned();
         device_sync::capture_changes(&mut inner.persisted);
         self.store.save(&inner.persisted)
     }
@@ -87,7 +88,7 @@ impl DearPingService {
             inner.device_received.clear();
             inner.device_pending_snapshots.clear();
             inner.device_membership_confirmed = false;
-            defer_active_popup(&mut inner);
+            defer_sync_popup(&mut inner);
             self.save_transaction(&mut inner,checkpoint)?;
             build_snapshot(&inner)
         };
@@ -125,7 +126,7 @@ impl DearPingService {
             let group = &inner.persisted.device_sync;
             let pause_popups = group.removed || group.joining || group.members.len() > 1;
             if pause_popups {
-                defer_active_popup(&mut inner);
+                defer_sync_popup(&mut inner);
                 let _ = self.save_inner(&mut inner);
             }
             (build_snapshot(&inner), pause_popups)
@@ -211,7 +212,7 @@ impl DearPingService {
                 if !snapshot.membership_only { inner.device_pending_snapshots.insert(sender, snapshot); }
                 refresh_device_readiness(&mut inner);
                 let paused = was_ready && !inner.devices_ready;
-                if paused { defer_active_popup(&mut inner); }
+                if paused { defer_sync_popup(&mut inner); }
                 let (next, dismissed, rooms_changed, dnd_changed) = apply_ready_device_records(&mut inner);
                 let revocations = (inner.persisted.device_sync.removed_members != checkpoint.persisted.device_sync.removed_members
                     || inner.persisted.revoked_pairings != checkpoint.persisted.revoked_pairings).then(||
@@ -227,7 +228,7 @@ impl DearPingService {
                         super::pairing::clear_orphaned_active(&mut inner);
                         inner.devices_ready = false;
                         inner.device_barrier = false;
-                        defer_active_popup(&mut inner);
+                        defer_sync_popup(&mut inner);
                         drop(inner);
                         self.reconfigure_sync_transport();
                         let _ = self.events_tx.send(ServiceEvent::PopupDismissed);
@@ -297,9 +298,18 @@ fn membership_ready(inner: &InnerState) -> bool {
 
 pub(super) fn defer_active_popup(inner: &mut InnerState) {
     if let Some(active) = inner.active_popup.take() {
-        if !active.is_preview && !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == device_sync::popup_key(&active)) {
+        if active.source_kind.is_update_notice() {
+            super::updates::hold_update_notice(inner, active);
+        } else if !active.is_preview && !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == device_sync::popup_key(&active)) {
             inner.persisted.pending_popups.insert(0, active);
         }
+    }
+}
+
+/// Contact and device catch-up only guard synchronized notifications.
+pub(super) fn defer_sync_popup(inner: &mut InnerState) {
+    if !inner.active_popup.as_ref().is_some_and(|popup| popup.source_kind.is_update_notice()) {
+        defer_active_popup(inner);
     }
 }
 
@@ -342,7 +352,8 @@ fn is_outgoing_popup(state: &PersistedState, popup: &PopupPayload) -> bool {
     match popup.source_kind {
         PopupSourceKind::InstantPing => state.instant_pings.iter().any(|ping| ping.id == popup.id && ping.direction == MessageDirection::Outgoing),
         PopupSourceKind::ScheduledReminder => state.reminders.iter().any(|reminder| reminder.id == popup.id && reminder.direction == MessageDirection::Outgoing),
-        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => false,
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+        | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => false,
     }
 }
 
@@ -398,8 +409,9 @@ pub(super) fn reconcile_receipts(inner: &mut InnerState, now_ms: i64) -> bool {
                     }
                 }
             }
-            // Friend-request notices never create receipts.
-            PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => {}
+            // Friend-request and update notices never create receipts.
+            PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted
+            | PopupSourceKind::UpdateAvailable | PopupSourceKind::UpdateReady => {}
         }
     }
     // A request accepted / ignored on another computer, or withdrawn, closes its notice here.
@@ -538,7 +550,7 @@ fn apply_ready_device_records(inner: &mut InnerState) -> (Option<PopupPayload>, 
     let dismissed = super::pairing::clear_orphaned_active(inner) | reconcile_receipts(inner, Utc::now().timestamp_millis());
     recover_unread_pings(inner);
     let rooms_changed = rooms_before != contact_rooms(&inner.persisted);
-    if rooms_changed { inner.devices_ready = false; defer_active_popup(inner); }
+    if rooms_changed { inner.devices_ready = false; defer_sync_popup(inner); }
     let next = pop_next_pending_popup(inner, Utc::now().timestamp_millis());
     (next, dismissed || rooms_changed, rooms_changed, room_state_changed)
 }

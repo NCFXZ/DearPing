@@ -371,6 +371,71 @@ static int CheckHiddenPopupTextInput(void) {
     return CheckPopupTextInputWindowLevel(web);
 }
 
+@interface SmokeCompositionRecorder : SmokeWebView
+@property id markedText;
+@property NSRange markedSelection;
+@property NSRange markedReplacement;
+- (void)setMarkedText:(id)text selectedRange:(NSRange)selected replacementRange:(NSRange)replacement;
+@end
+@implementation SmokeCompositionRecorder
+- (void)setMarkedText:(id)text selectedRange:(NSRange)selected replacementRange:(NSRange)replacement {
+    self.markedText = text;
+    self.markedSelection = selected;
+    self.markedReplacement = replacement;
+}
+@end
+
+@interface SmokeCompositionWebView : SmokeCompositionRecorder
+@end
+@implementation SmokeCompositionWebView
+@end
+
+static int CheckPopupCompositionLevel(void) {
+    NSRect frame = NSMakeRect(80, 80, 320, 240);
+    SmokeTrackingPanel *panel = [[SmokeTrackingPanel alloc] initWithContentRect:frame
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    SmokeCompositionWebView *web = [[SmokeCompositionWebView alloc] initWithFrame:panel.contentView.bounds configuration:config];
+    [panel.contentView addSubview:web];
+    panel.testFirstResponder = web;
+    PopupPanel = panel;
+    PopupRoot = panel.contentView;
+    PopupAcceptsKeyboard = YES;
+    NSWindowLevel resting = NSStatusWindowLevel + 1;
+    panel.level = resting;
+    PreparePopupTextInput(web);
+
+    NSRange selected = NSMakeRange(2, 0), replacement = NSMakeRange(NSNotFound, 0);
+    SmokeCompositionWebView *other = [[SmokeCompositionWebView alloc] initWithFrame:NSZeroRect configuration:config];
+    [other setMarkedText:@"ni" selectedRange:selected replacementRange:replacement];
+    [web setMarkedText:@"" selectedRange:NSMakeRange(0, 0) replacementRange:replacement];
+    if (panel.level != resting || ![other.markedText isEqual:@"ni"]) return 129;
+
+    NSAttributedString *text = [[NSAttributedString alloc] initWithString:@"ni"];
+    [web setMarkedText:text selectedRange:selected replacementRange:replacement];
+    if (panel.level != NSFloatingWindowLevel || [(id<NSTextInputClient>)web windowLevel] != NSFloatingWindowLevel
+        || !NSEqualRects(panel.frame, frame) || web.markedText != text
+        || !NSEqualRanges(web.markedSelection, selected) || !NSEqualRanges(web.markedReplacement, replacement)) return 130;
+    [web setMarkedText:@"" selectedRange:NSMakeRange(0, 0) replacementRange:replacement];
+    [web setMarkedText:@"hao" selectedRange:replacement replacementRange:replacement];
+    if (panel.level != NSFloatingWindowLevel || PopupLevelBeforeComposition != resting) return 131;
+
+    panel.testFirstResponder = nil;
+    ReleasePopupFocus();
+    if (panel.level != resting || PopupLevelBeforeComposition != 0 || PopupAcceptsKeyboard) return 132;
+    PopupAcceptsKeyboard = YES;
+    panel.testFirstResponder = web;
+    panel.level = resting + 1;
+    [web setMarkedText:@"ni" selectedRange:selected replacementRange:replacement];
+    if (panel.level != NSFloatingWindowLevel) return 133;
+    panel.testFirstResponder = nil;
+    HidePopupPanel();
+    if (panel.level != resting + 1 || PopupLevelBeforeComposition != 0 || PopupAcceptsKeyboard) return 134;
+    puts("popupCompositionLevel firstNonemptyMarkLowers=1 noJitterBetweenWords=1 previousLevelRestored=1 sameFrameAndMarkedText=1");
+    return 0;
+}
+
 static NSUInteger QuickSendActivations;
 static void CountQuickSendActivation(void) { QuickSendActivations++; }
 
@@ -548,7 +613,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc > 1 && strcmp(argv[1], "--tray-menu-only") == 0) return CheckTrayMenuTracking();
     if (argc > 1 && strcmp(argv[1], "--marked-text-only") == 0) return CheckMarkedTextClickRouting();
     if (argc > 1 && strcmp(argv[1], "--login-approval-only") == 0) return CheckLoginServiceApproval();
-    if (argc > 1 && strcmp(argv[1], "--text-input-only") == 0) return CheckHiddenPopupTextInput();
+    if (argc > 1 && strcmp(argv[1], "--text-input-only") == 0) {
+        int contextResult = CheckHiddenPopupTextInput();
+        return contextResult ? contextResult : CheckPopupCompositionLevel();
+    }
     if (argc > 1 && strcmp(argv[1], "--shortcut-only") == 0) return CheckShortcutRegistration();
     int quitResult = CheckSystemQuitDelegate();
     if (quitResult) return quitResult;
@@ -763,6 +831,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.22]];
     if (popover.visible || !Near(popover.alphaValue, 1.0) || !PopoverVisibilityWasOnMainThread || PopoverVisibilitySamples < 4) return 82;
     dp_set_popover_visibility_callback(NULL);
+    // The standalone test may start behind another app. Give the fixture a
+    // real active window before checking that the notification preserves it.
+    ActivateAppForPopover();
     [focus makeKeyAndOrderFront:nil];
     // AppKit can deliver a pending key-window notification after makeKey
     // returns. Establish a real focus owner before exercising the popup.

@@ -1,5 +1,5 @@
 use dearping_core::platform::{
-    PlatformAdapter, PopupInputRegion, PopupLayout, PopupPrivacyState, PopupShape, SystemAppearance, TrayRect, WindowBackdrop,
+    NativeUpdateEvent, PlatformAdapter, PopupInputRegion, PopupLayout, PopupPrivacyState, PopupShape, SystemAppearance, TrayRect, WindowBackdrop,
     WindowPosition,
 };
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -27,6 +27,38 @@ type QuickSendShortcutHandler = Arc<dyn Fn() + Send + Sync>;
 static QUICK_SEND_SHORTCUT_HANDLER: OnceLock<Mutex<Option<QuickSendShortcutHandler>>> = OnceLock::new();
 type AutomaticUpdatePreferenceSaver = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 static AUTOMATIC_UPDATE_PREFERENCE_SAVER: OnceLock<Mutex<Option<AutomaticUpdatePreferenceSaver>>> = OnceLock::new();
+
+type NativeUpdateHandler = Arc<dyn Fn(NativeUpdateEvent) -> bool + Send + Sync>;
+static NATIVE_UPDATE_HANDLER: OnceLock<Mutex<Option<NativeUpdateHandler>>> = OnceLock::new();
+
+/// Event numbers and flags match `updater.m`.
+fn native_update_event(kind: c_int, text: String, flags: c_int, received: u64, expected: u64) -> Option<NativeUpdateEvent> {
+    let downloaded = flags & 1 != 0;
+    let user_initiated = flags & 2 != 0;
+    Some(match kind {
+        0 => NativeUpdateEvent::Checking,
+        1 => NativeUpdateEvent::UpToDate,
+        2 => NativeUpdateEvent::Failed(text),
+        3 => NativeUpdateEvent::Found { version: text, downloaded, user_initiated },
+        4 => NativeUpdateEvent::Downloading { received, expected: (expected > 0).then_some(expected) },
+        5 => NativeUpdateEvent::Extracting,
+        6 => NativeUpdateEvent::ReadyToInstall { version: text, user_initiated },
+        7 => NativeUpdateEvent::Installing,
+        8 => NativeUpdateEvent::Ended,
+        _ => return None,
+    })
+}
+
+extern "C" fn report_native_update(kind: c_int, text: *const c_char, flags: c_int, received: u64, expected: u64) -> c_int {
+    let text = if text.is_null() { String::new() } else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() };
+    let Some(event) = native_update_event(kind, text, flags, received, expected) else { return 1; };
+    let handler = NATIVE_UPDATE_HANDLER.get()
+        .and_then(|slot| slot.lock().ok().and_then(|handler| handler.clone()));
+    // Without a host handler the offer stays with Sparkle rather than vanishing.
+    c_int::from(handler.is_none_or(|handler| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(event))).unwrap_or(true)
+    }))
+}
 
 extern "C" fn save_automatic_update_preference(enabled: c_int) -> c_int {
     let save = AUTOMATIC_UPDATE_PREFERENCE_SAVER.get()
@@ -178,9 +210,16 @@ const DND_DARK_RGB: u32 = css_rgb(UI_STYLES, b":root[data-theme=\"dark\"] {", b"
 extern "C" {
     fn dp_set_system_quit_callback(callback: Option<extern "C" fn()>);
     fn dp_complete_system_quit() -> c_int;
-    fn dp_start_native_updater(auto_download: c_int, save_preference: extern "C" fn(c_int) -> c_int) -> c_int;
+    fn dp_start_native_updater(
+        auto_download: c_int,
+        save_preference: extern "C" fn(c_int) -> c_int,
+        report_update: extern "C" fn(c_int, *const c_char, c_int, u64, u64) -> c_int,
+    ) -> c_int;
     fn dp_check_native_updates();
     fn dp_set_native_automatic_updates(enabled: c_int);
+    fn dp_answer_native_update(accept: c_int);
+    fn dp_answer_native_update_notice(accept: c_int, version: *const c_char, ready: c_int);
+    fn dp_remind_native_update() -> c_int;
     fn dp_report_startup_error(message: *const c_char);
     fn dp_set_popup_input_region(frame: *const f64, frame_count: usize, menu: *const f64, menu_count: usize);
     fn dp_set_popup_focusable(focusable: i32);
@@ -550,7 +589,9 @@ impl PlatformAdapter for MacosPlatformAdapter {
     fn start_native_updater(&self, auto_download: bool, save_preference: AutomaticUpdatePreferenceSaver) -> bool {
         let slot = AUTOMATIC_UPDATE_PREFERENCE_SAVER.get_or_init(|| Mutex::new(None));
         *slot.lock().unwrap() = Some(save_preference);
-        let started = unsafe { dp_start_native_updater(auto_download.into(), save_automatic_update_preference) != 0 };
+        let started = unsafe {
+            dp_start_native_updater(auto_download.into(), save_automatic_update_preference, report_native_update) != 0
+        };
         if !started {
             *slot.lock().unwrap() = None;
         }
@@ -561,6 +602,20 @@ impl PlatformAdapter for MacosPlatformAdapter {
     }
     fn set_native_automatic_updates(&self, enabled: bool) {
         unsafe { dp_set_native_automatic_updates(enabled.into()) };
+    }
+    fn set_native_update_handler(&self, handler: NativeUpdateHandler) {
+        *NATIVE_UPDATE_HANDLER.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handler);
+    }
+    fn answer_native_update(&self, accept: bool) {
+        unsafe { dp_answer_native_update(accept.into()) };
+    }
+    fn answer_native_update_notice(&self, accept: bool, version: &str, ready: bool) {
+        if let Ok(version) = CString::new(version) {
+            unsafe { dp_answer_native_update_notice(accept.into(), version.as_ptr(), ready.into()) };
+        }
+    }
+    fn remind_native_update(&self) -> bool {
+        unsafe { dp_remind_native_update() != 0 }
     }
     fn supports_popup_capture(&self) -> bool { false }
     fn supports_screen_share_suppression(&self) -> bool {

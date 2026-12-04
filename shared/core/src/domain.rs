@@ -417,6 +417,10 @@ pub enum PopupSourceKind {
     ContactRequest,
     /// The person a request was sent to approved it; `id` is the request id. Local only.
     ContactAccepted,
+    /// A newer version can be downloaded; `message` is that version. Local runtime only.
+    UpdateAvailable,
+    /// A downloaded version is ready to install; `message` is that version. Local runtime only.
+    UpdateReady,
 }
 
 impl PopupSourceKind {
@@ -424,6 +428,23 @@ impl PopupSourceKind {
     pub fn is_contact_notice(&self) -> bool {
         matches!(self, Self::ContactRequest | Self::ContactAccepted)
     }
+
+    /// Update notices follow the running updater and are never written to disk.
+    pub fn is_update_notice(&self) -> bool {
+        matches!(self, Self::UpdateAvailable | Self::UpdateReady)
+    }
+
+    /// Notices that never create receipts, history rows or peer acknowledgements.
+    pub fn is_local_notice(&self) -> bool {
+        self.is_contact_notice() || self.is_update_notice()
+    }
+}
+
+/// The user asked to hear about this version again after `remind_at_ms`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReminder {
+    pub version: String,
+    pub remind_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +579,9 @@ pub struct PersistedState {
     /// Local display recovery only; never shared as another computer's delivery state.
     #[serde(default)]
     pub open_notification: Option<PopupPayload>,
+    /// Local only: a deferred update notice and when to show it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_reminder: Option<UpdateReminder>,
     #[serde(default)]
     pub device_sync: crate::device_sync::DeviceSyncState,
     #[serde(default)]
@@ -640,6 +664,7 @@ impl PersistedState {
             pending_popups: Vec::new(),
             deferred_overflow_pings: Default::default(),
             open_notification: None,
+            update_reminder: None,
             device_sync: crate::device_sync::DeviceSyncState::default(),
             notification_receipts: Vec::new(),
             delivered_snoozes: std::collections::BTreeMap::new(),
