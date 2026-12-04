@@ -7,18 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <description>DearPing for macOS updates</description>
         <sparkle:bundleIdentifier>com.dearping.app</sparkle:bundleIdentifier>
         <item>
-            <title>1.2.0</title>
-            <pubDate>Fri, 04 Dec 2026 20:58:00 GMT</pubDate>
-            <link>https://github.com/NCFXZ/DearPing/releases/tag/v1.2.0</link>
-            <sparkle:version>1201</sparkle:version>
-            <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+            <title>1.2.1</title>
+            <pubDate>Fri, 04 Dec 2026 23:09:35 GMT</pubDate>
+            <link>https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1</link>
+            <sparkle:version>1202</sparkle:version>
+            <sparkle:shortVersionString>1.2.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
             <description sparkle:format="markdown">### 更新日志
 
 - 新增快捷发送。
+- 新增软件更新提醒。
 - 支持消息回复。
-- 支持Mac 版应用内更新。
+- 修复输入法候选栏错位问题。
 - 修复同一账号登录两台电脑、其中一台离线时偶发的消息收发问题。
 - 修复对方点「稍后」后，发件人偶尔收到自己发出的消息的问题。
 - 优化中文输入和菜单栏悬停响应，修复其他已知 Bug，改善使用体验。
@@ -26,20 +27,20 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 ### What's new
 
 - Added Quick Send.
+- Added software update notifications.
 - Added support for replying to messages.
-- Added support for in-app updates on Mac.
-- Fixed occasional message delivery issues when two computers use the same account and one is offline.
-- Fixed an issue where a sender could receive their own message after the recipient snoozed it.
+- Fixed an issue that could misplace the input method candidate window.
+- Fixed occasional message delivery issues when two computers are signed in to the same account and one is offline.
+- Fixed an issue where the sender could receive their own message after the recipient snoozed it.
 - Improved Chinese text input and menu bar hover responsiveness, fixed other known bugs, and refined the overall experience.
 </description>
-            <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.0/DearPing_1.2.0_aarch64.dmg" length="13964000" type="application/octet-stream" sparkle:edSignature="MqjasyITfthZ3ZR67veDq6/3vvKCo4+MocPVQKow6A5xsCMFEUjF2Iqp8fZfOPKhDtKcvLZSGhYQv3Ycm80ZBQ=="></enclosure>
+            <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_aarch64.dmg" length="14013283" type="application/octet-stream" sparkle:edSignature="M6gY0RfkK2d9TqioQSv6PaxF3uCNIcsCz3zJoGrmL9/gnorrqDQAfAscKISM+Jfn8V9YldW/bsvAcZlg2yKrDQ=="></enclosure>
             <sparkle:deltas>
-                <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.0/DearPing_1.2.0_from_1.1.0_aarch64.delta" length="2400946" type="application/octet-stream" sparkle:edSignature="GsX85Ec8Ngd+9ZoUrtGLa3Soj0QkqvWYFQ/3+3CfKpD6yh71y7T/3XZDAR2y7mU07KTt5qTKganxSAMSf7vfBA==" sparkle:deltaFrom="1.1.0"></enclosure>
-                <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.0/DearPing_1.2.0_from_1.2.0_aarch64.delta" length="1383206" type="application/octet-stream" sparkle:edSignature="hHQOdjbLvPRI5/ptuVYxSyf1z8fjTQp8kw2kNYhxyzvysO31EDnf/j+MOj83+5tQLMW2pZM3uLJNJVV/wDWVBg==" sparkle:deltaFrom="1.2.0"></enclosure>
+                <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_from_1201_aarch64.delta" length="1173742" type="application/octet-stream" sparkle:edSignature="Baq1XD7SCDCm6CfCQhy+cEGKD5QSQjQbqOCw0HLpGUc9DBHP/C3jHInpQcLwtMYu1VHmsSTyVC9cXrsNkjgSDw==" sparkle:deltaFrom="1201"></enclosure>
             </sparkle:deltas>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: OAyscS15+49lNQUHl0ie6OsNtGhQ1qL0svRJMfDufFfehGuvUS1FSigvCfBs/mGDcQDszt7nh/iAksTxahyuAw==
-length: 3083
+edSignature: aY8ZGSuiGhNOF0xR14Xa7Xb23/poYadplPAYdzMDcE9lP+Qo6zi3+A7PyIYw8iv/pvFvZoFZUFoHr3upmlj1Bg==
+length: 2871
 -->
