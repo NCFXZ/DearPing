@@ -42,6 +42,8 @@ DMG 安装背景为 660×280，暖灰底配白色圆角卡片。背景正文字�
 
 最终镜像 `DearPing_1.1.0_aarch64.dmg` 为 12,895,896 字节，SHA-256 为 `199b9ce4d0ba498cb02168f1b83c2ad5499e2c0ac5f6e319cf0fc69fb9d1635f`。只读挂载后核对了真实 Finder 窗口、两个图标位置及背景摘要。从该镜像复制到临时「应用程序」目录后，签名、架构、最低系统版本及许可文件均通过检查。应用持续运行、拒绝同资料重复启动，退出后重启保留设备身份。
 
+发布后使用匿名连接重新下载 [v1.1.0](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0) 的 DMG、校验文件和源码。安装包字节数及 SHA-256 与本地一致，313 个源码文件与标签提交 `165cbe8` 逐项一致。Mac 1.0.0 的更新查询选中该 DMG，Mac 1.1.0 和 Windows 1.0.0 均未提示升级。12:06 UTC 核对本轮临时亮屏断言已释放，系统电源配置与测试前一致。
+
 已知在实际点击墙纸进入「显示桌面」时，通知收回仍可能顿挫。其他机型的热插拔、真实 Windows↔Mac 公网双机、物理睡眠唤醒、数天持续运行及系统全新账号首次登录启动仍需对应条件。[已知问题](macos/KNOWN_ISSUES.md) · [屏幕兼容性](macos/SCREEN_COMPATIBILITY.md)
 
 本机留存的证据位于 `release-artifacts/v1.1.0-final/`、`release-artifacts/v1.1.0-display/`、`release-artifacts/v1.1.0-native/` 和 `release-artifacts/v110-qa-ui/`。这些目录含运行记录，源码发行排除了它们。

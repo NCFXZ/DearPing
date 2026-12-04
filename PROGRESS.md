@@ -752,3 +752,5 @@
 - **状态文件边界（shared）**　拒绝把符号链接、断链或多重硬链接当作旧资料读取或保存。收紧 Unix 文件权限前校验内容和打开的文件身份。8 项存储回归连续运行 12 轮，96/96 通过。关键文件为 `shared/core/src/storage.rs`。
 - **另一端待同步事项（Windows）**　Windows 安装包继续 1.0.0。Windows 原生目录与 v1.0.0 一致。84 个独立检查项覆盖视觉、动效、缺陷、覆盖升级、回退、WebView2、DWM、DPI、镜像与远程共享。[Windows 升级交接](WINDOWS_1.0.0_TO_1.1.0.md)
 - **验收（docs）**　168 项 Rust 与 MQTT 测试、147 项前端用例均通过。10 项显示隐私场景、5 轮本地采集、三种顶部形态、1,200 轮 AppKit、300 轮 ASan/UBSan 以及三语界面实图均已复验。实际主副屏切换和真实第二台设备远程观看仍待设备复验。[macOS 发行验收](MACOS_TESTING.md)
+- **发布复核（docs）**　[GitHub v1.1.0](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0) 已公开，源码提交为 `165cbe83851362cd54deedb0ed68ffc1db38a903`。匿名下载核对了 DMG、校验文件以及源码归档中全部 313 个文件的内容和模式。Mac 更新器从 1.0.0 找到 1.1.0 DMG，Mac 1.1.0 与 Windows 1.0.0 均显示已是最新版。GitHub 的 Latest 仍指向 Windows 1.0.0。
+- **测试收尾**　12:06 UTC 确认临时亮屏进程已退出，测试前后的系统电源配置逐字节一致。本轮独立构建和前端复验用的临时副本已清理。
