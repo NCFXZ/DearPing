@@ -57,8 +57,14 @@ impl QuitState {
     }
 }
 
+/// macOS always uses the reference notification. Other hosts opt in with a plain or
+/// camera-aware layout, which the shared UI animates and times exactly like macOS.
+pub(crate) fn uses_reference_popup(adapter: &dyn PlatformAdapter) -> bool {
+    adapter.platform_name() == "macos" || adapter.popup_layout().uses_reference_motion()
+}
+
 pub(crate) fn request_quit(app: &AppHandle) {
-    if app.state::<SharedAppState>().adapter.platform_name() != "macos" { app.exit(0); return; }
+    if !uses_reference_popup(&*app.state::<SharedAppState>().adapter) { app.exit(0); return; }
     let state = app.state::<QuitState>();
     let Some(token) = state.request() else { return; };
     if !POPUP_VISIBLE.load(Ordering::SeqCst) {
@@ -167,7 +173,7 @@ fn service_with_events(
 }
 
 pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
-    let graceful_quit = adapter.platform_name() == "macos";
+    let graceful_quit = uses_reference_popup(&*adapter);
     let app = tauri::Builder::default()
         .manage(SettingsNavigation::default())
         .manage(QuitState::default())
@@ -257,8 +263,14 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             }));
             sync_popup_privacy_on_ui(app.handle(), false);
 
+            let (main_title, popup_title) = system_window_titles(adapter.system_locale().as_deref());
+            if let Some(popup) = app.get_webview_window("popup") {
+                let _ = popup.set_title(popup_title);
+            }
+
             // Configure native styles for both windows via the platform adapter
             if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_title(main_title);
                 if let Some(raw) = extract_raw_window_handle(&main_win) {
                     adapter.configure_popover_window_raw(raw);
                 }
@@ -276,6 +288,15 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                         let state = app_handle_for_blur.state::<SharedAppState>();
                         if let Some(w) = app_handle_for_blur.get_webview_window("main") {
                             hide_main_popover(&w, &*state.adapter);
+                        }
+                    }
+                    if let WindowEvent::Resized(_) = event {
+                        // "Show desktop" / "minimize all" can minimize the popover. Without a
+                        // taskbar button Windows would leave it as a caption strip on the desktop.
+                        if let Some(w) = app_handle_for_blur.get_webview_window("main") {
+                            if w.is_minimized().unwrap_or(false) && w.is_visible().unwrap_or(false) {
+                                hide_main_popover(&w, &*app_handle_for_blur.state::<SharedAppState>().adapter);
+                            }
                         }
                     }
                     if let WindowEvent::ThemeChanged(_) = event {
@@ -386,7 +407,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                             // current committed state, including after overflow recovery.
                             let snapshot = service_events.get_snapshot();
                             let next_preferences = (snapshot.preferences.language, snapshot.preferences.dnd_enabled);
-                            if adapter_events.platform_name() == "macos" && next_preferences != tray_preferences {
+                            if uses_menu_bar_tray_menu(adapter_events.platform_name()) && next_preferences != tray_preferences {
                                 tray_preferences = next_preferences;
                                 let app = app_handle_events.clone();
                                 let _ = app_handle_events.run_on_main_thread(move || {
@@ -624,7 +645,16 @@ mod navigation_tests {
     }
 
     #[test]
-    fn macos_menu_only_exposes_settings_current_dnd_action_and_quit() {
+    fn only_a_real_size_change_restores_the_popover_frame() {
+        use super::popover_size_drifted;
+        assert!(!popover_size_drifted((366.0, 482.0), (366.0, 482.0)));
+        assert!(!popover_size_drifted((365.714, 481.714), (366.0, 482.0)), "175% rounding");
+        assert!(popover_size_drifted((158.0 / 1.75, 26.0 / 1.75), (366.0, 482.0)), "minimized caption size");
+        assert!(popover_size_drifted((366.0, 470.0), (366.0, 482.0)));
+    }
+
+    #[test]
+    fn menu_bar_menu_only_exposes_settings_current_dnd_action_and_quit() {
         use super::tray_menu_entries;
         assert_eq!(tray_menu_entries(AppLanguage::Auto, Some("zh-CN"), "macos", false),
             [("toggle_dnd", "开启勿扰"), ("settings", "设置"), ("quit", "退出")]);
@@ -633,8 +663,10 @@ mod navigation_tests {
             [("toggle_dnd", "關閉勿擾"), ("settings", "設定"), ("quit", "結束")]);
         assert_eq!(tray_menu_entries(AppLanguage::En, Some("zh-CN"), "macos", false)[0], ("toggle_dnd", "Turn On Do Not Disturb"));
         assert_eq!(tray_menu_entries(AppLanguage::En, None, "macos", true)[0], ("toggle_dnd", "Turn Off Do Not Disturb"));
+        assert_eq!(tray_menu_entries(AppLanguage::Auto, Some("zh-CN"), "windows", true),
+            [("toggle_dnd", "关闭勿扰"), ("settings", "设置"), ("quit", "退出")], "Windows matches the Mac menu");
         for dnd in [false, true] {
-            assert_eq!(tray_menu_entries(AppLanguage::En, None, "windows", dnd),
+            assert_eq!(tray_menu_entries(AppLanguage::En, None, "linux", dnd),
                 [("open", "Open DearPing"), ("preview", "Preview Notification"), ("quit", "Quit DearPing")]);
         }
     }
@@ -756,15 +788,18 @@ mod navigation_tests {
 
 fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Result<()> {
     let preferences = app.state::<SharedAppState>().service.get_snapshot().preferences;
-    let menu = build_tray_menu(app, preferences.language, adapter.system_locale().as_deref(),
+    let locale = adapter.system_locale();
+    let menu = build_tray_menu(app, preferences.language, locale.as_deref(),
         adapter.platform_name(), preferences.dnd_enabled)?;
 
     let mut builder = TrayIconBuilder::with_id("dearping-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("DearPing · 心念");
+        .tooltip(system_window_titles(locale.as_deref()).0);
 
-    if let Some(png) = adapter.tray_icon_png() {
+    if let Some(artwork) = adapter.tray_artwork(preferences.dnd_enabled) {
+        builder = builder.icon(tauri::image::Image::new_owned(artwork.rgba, artwork.width, artwork.height));
+    } else if let Some(png) = adapter.tray_icon_png() {
         builder = builder.icon_templated(tauri::image::Image::from_bytes(png)?);
     } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -775,7 +810,7 @@ fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Resu
         .on_menu_event(|app, event| match event.id.as_ref() {
             "settings" => {
                 let state = app.state::<SharedAppState>();
-                if state.adapter.platform_name() != "macos" { return; }
+                if !uses_menu_bar_tray_menu(state.adapter.platform_name()) { return; }
                 let revision = app.state::<SettingsNavigation>().request();
                 if let Some(win) = app.get_webview_window("main") {
                     if let Ok(mut toggle) = app.state::<Mutex<PopoverTrayToggle>>().lock() {
@@ -787,7 +822,7 @@ fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Resu
             }
             "toggle_dnd" => {
                 let state = app.state::<SharedAppState>();
-                if state.adapter.platform_name() != "macos" { return; }
+                if !uses_menu_bar_tray_menu(state.adapter.platform_name()) { return; }
                 if let Err(error) = toggle_tray_dnd(&state.service) {
                     tracing::warn!(%error, "Could not change Do Not Disturb from the menu bar");
                 }
@@ -873,6 +908,11 @@ fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Resu
     }
     #[cfg(not(target_os = "macos"))]
     let _ = tray;
+    let artwork_app = app.clone();
+    adapter.set_tray_artwork_change_handler(Arc::new(move || {
+        let app = artwork_app.clone();
+        let _ = artwork_app.run_on_main_thread(move || refresh_tray_artwork(&app));
+    }));
     adapter.set_tray_dnd(preferences.dnd_enabled);
     if let Ok(mut applied) = app.state::<SharedAppState>().applied_tray_prefs.lock() {
         *applied = Some((preferences.language, preferences.dnd_enabled));
@@ -890,6 +930,23 @@ fn resolved_tray_language(language: AppLanguage, locale: Option<&str>) -> AppLan
         else if locale.starts_with("zh") { AppLanguage::ZhCn } else { AppLanguage::En }
 }
 
+fn system_window_titles(locale: Option<&str>) -> (&'static str, &'static str) {
+    match resolved_tray_language(AppLanguage::Auto, locale) {
+        AppLanguage::ZhCn | AppLanguage::ZhTw => ("心念", "心念通知"),
+        _ => ("DearPing", "DearPing Notification"),
+    }
+}
+
+#[test]
+fn system_window_titles_follow_simplified_traditional_and_english_fallback() {
+    for locale in ["zh-CN", "zh-SG", "zh-Hans", "zh-TW", "zh-HK", "zh-MO", "zh-Hant"] {
+        assert_eq!(system_window_titles(Some(locale)), ("心念", "心念通知"));
+    }
+    for locale in [Some("en-GB"), Some("fr-FR"), Some("ja-JP"), None] {
+        assert_eq!(system_window_titles(locale), ("DearPing", "DearPing Notification"));
+    }
+}
+
 fn tray_labels(language: AppLanguage, locale: Option<&str>) -> [&'static str; 3] {
     match resolved_tray_language(language, locale) {
         AppLanguage::ZhCn => ["打开心念面板", "预览顶部提醒弹窗", "退出心念"],
@@ -898,8 +955,14 @@ fn tray_labels(language: AppLanguage, locale: Option<&str>) -> [&'static str; 3]
     }
 }
 
+/// macOS and Windows share the menu-bar menu: current do-not-disturb action, settings, quit.
+/// Other hosts keep the original open / preview / quit menu.
+fn uses_menu_bar_tray_menu(platform: &str) -> bool {
+    matches!(platform, "macos" | "windows")
+}
+
 fn tray_menu_entries(language: AppLanguage, locale: Option<&str>, platform: &str, dnd: bool) -> [(&'static str, &'static str); 3] {
-    if platform == "macos" {
+    if uses_menu_bar_tray_menu(platform) {
         let labels = match resolved_tray_language(language, locale) {
             AppLanguage::ZhCn => ["设置", if dnd { "关闭勿扰" } else { "开启勿扰" }, "退出"],
             AppLanguage::ZhTw => ["設定", if dnd { "關閉勿擾" } else { "開啟勿擾" }, "結束"],
@@ -923,7 +986,7 @@ fn build_tray_menu(app: &AppHandle, language: AppLanguage, locale: Option<&str>,
     let first = MenuItemBuilder::with_id(entries[0].0, entries[0].1).build(app)?;
     let second = MenuItemBuilder::with_id(entries[1].0, entries[1].1).build(app)?;
     let quit = MenuItemBuilder::with_id(entries[2].0, entries[2].1).build(app)?;
-    if platform == "macos" {
+    if uses_menu_bar_tray_menu(platform) {
         MenuBuilder::new(app).items(&[&first, &second]).separator().item(&quit).build()
     } else {
         MenuBuilder::new(app).items(&[&first, &second, &quit]).build()
@@ -941,6 +1004,7 @@ pub(crate) fn apply_tray_language(app: &AppHandle, adapter: &dyn PlatformAdapter
         }
     }
     adapter.set_tray_dnd(prefs.dnd_enabled);
+    refresh_tray_artwork(app);
     match build_tray_menu(
         app,
         prefs.language,
@@ -956,6 +1020,18 @@ pub(crate) fn apply_tray_language(app: &AppHandle, adapter: &dyn PlatformAdapter
             }
         }
         Err(error) => tracing::warn!(%error, "Could not update tray language"),
+    }
+}
+
+/// Redraws host-drawn tray artwork for the saved do-not-disturb state. UI thread only.
+fn refresh_tray_artwork(app: &AppHandle) {
+    let Some(tray) = app.tray_by_id("dearping-tray") else { return; };
+    let state = app.state::<SharedAppState>();
+    let dnd = state.service.get_snapshot().preferences.dnd_enabled;
+    if let Some(artwork) = state.adapter.tray_artwork(dnd) {
+        if let Err(error) = tray.set_icon(Some(tauri::image::Image::new_owned(artwork.rgba, artwork.width, artwork.height))) {
+            tracing::warn!(%error, "Could not update the tray icon");
+        }
     }
 }
 
@@ -1204,7 +1280,8 @@ fn reconcile_popup_dismissal_on_ui(app: &AppHandle) {
         }
         let _ = app_clone.emit(EVENT_POPUP_DISMISSED, ());
         let app_for_hide = app_clone.clone();
-        let delay = if state.adapter.platform_name() == "macos" { Duration::from_secs(2) } else { Duration::from_millis(440) };
+        // Reference notifications report their own completed departure; this is only a fallback.
+        let delay = if uses_reference_popup(&*state.adapter) { Duration::from_secs(2) } else { Duration::from_millis(440) };
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
             let state = app_for_hide.state::<SharedAppState>();
@@ -1335,7 +1412,8 @@ pub(crate) fn is_main_popover_visible(win: &WebviewWindow, adapter: &dyn Platfor
     if let Some(visible) = extract_raw_window_handle(win).and_then(|raw| adapter.is_popover_visible_raw(raw)) {
         return visible;
     }
-    win.is_visible().unwrap_or(false)
+    // A minimized popover is not on screen: the next tray click must bring it back, not hide it.
+    win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false)
 }
 
 pub(crate) fn show_main_popover(
@@ -1366,6 +1444,7 @@ fn position_popover_window(
     tray_rect: Option<TrayRect>,
 ) {
     if extract_raw_window_handle(win).is_some_and(|raw| adapter.position_popover_window_raw(raw, tray_rect)) { return; }
+    restore_popover_frame(win);
     let monitor = tray_rect.and_then(|rect| win.monitor_from_point(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0).ok().flatten())
         .or_else(|| win.current_monitor().ok().flatten())
         .or_else(|| win.primary_monitor().ok().flatten());
@@ -1388,6 +1467,32 @@ fn position_popover_window(
         win_size.height,
     );
     let _ = win.set_position(position_on_screen(pos, origin));
+}
+
+/// The popover has a fixed configured size. If the system minimized it (e.g. "minimize all")
+/// and it was hidden meanwhile, Windows can bring it back at the 158×26 size of a minimized
+/// caption; restore the configured size before it is positioned and shown.
+fn restore_popover_frame(win: &WebviewWindow) {
+    if win.is_minimized().unwrap_or(false) {
+        // Hiding first keeps the following show a plain show wherever the runtime can leave
+        // the minimized state without restoring it.
+        let _ = win.hide();
+    }
+    // Restores whatever is still minimized. Once the platform adapter has left the minimize,
+    // this only clears the runtime's cached minimized state, which would otherwise skip focusing.
+    let _ = win.unminimize();
+    let config = win.app_handle().config();
+    let Some(window) = config.app.windows.iter().find(|window| window.label == win.label()) else { return; };
+    let (Ok(size), Ok(scale)) = (win.inner_size(), win.scale_factor()) else { return; };
+    let size = size.to_logical::<f64>(scale);
+    if popover_size_drifted((size.width, size.height), (window.width, window.height)) {
+        let _ = win.set_size(tauri::LogicalSize::new(window.width, window.height));
+    }
+}
+
+/// Physical-pixel rounding at fractional scales moves the logical size by under one point.
+fn popover_size_drifted(current: (f64, f64), configured: (f64, f64)) -> bool {
+    (current.0 - configured.0).abs() > 1.0 || (current.1 - configured.1).abs() > 1.0
 }
 
 fn position_popup_window(win: &WebviewWindow, adapter: &dyn PlatformAdapter) {

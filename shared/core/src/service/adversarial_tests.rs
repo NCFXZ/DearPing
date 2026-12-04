@@ -193,7 +193,7 @@ fn service() -> DearPingService {
 }
 fn room(secret: &str) -> String { derive_room_keys(secret).unwrap().room_id }
 fn wire() -> WireStateSnapshot {
-    WireStateSnapshot { sender_user_id: None, contact_approval: None, notification_receipts: vec![], reminder_versions: Default::default(), deleted_reminders: Default::default(), sender_device_id:"peer".into(), sender_name:"Peer".into(), sender_avatar_id:"boy_beanie".into(), sender_custom_avatar_url:None, sender_dnd_enabled:false, reminders:vec![],recent_pings:vec![],updated_at_ms:Utc::now().timestamp_millis() }
+    WireStateSnapshot { sender_user_id: None, contact_approval: None, notification_receipts: vec![], reminder_versions: Default::default(), deleted_reminders: Default::default(), sender_device_id:"peer".into(), sender_name:"Peer".into(), sender_avatar_id:"boy_beanie".into(), sender_custom_avatar_url:None,sender_animated_avatar_url:None, sender_dnd_enabled:false, reminders:vec![],recent_pings:vec![],updated_at_ms:Utc::now().timestamp_millis() }
 }
 fn ack(id: &str) -> WireLiveEvent {
     WireLiveEvent::Ack { sender_user_id:None,ref_id:id.into(),source_kind:Some(PopupSourceKind::InstantPing),occurrence_key:None,responder_name:"Peer".into(),timestamp_ms:Utc::now().timestamp_millis() }
@@ -232,7 +232,7 @@ fn duplicate_and_old_replayed_pings_do_not_grow_records_or_queues() {
     assert_eq!(svc.get_snapshot().instant_pings.len(),1000);
     let queued=svc.inner.lock().unwrap().persisted.pending_popups.len(); assert!(queued<=MAX_PENDING_POPUPS);
     svc.handle_sync_inbound(SyncInbound::StateSnapshot{room_id:room("test-default-room"),contact_id:"partner-default".into(),snapshot});
-    svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,ping:WireInstantPing{id:"ping-0".into(),content:"replayed".into(),created_at_ms:0}}});
+    svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,ping:WireInstantPing{id:"ping-0".into(),content:"replayed".into(),created_at_ms:0}}});
     assert_eq!(svc.get_snapshot().instant_pings.len(),1000);
     assert_eq!(svc.inner.lock().unwrap().persisted.pending_popups.len(),queued);
     assert!(svc.get_snapshot().history.len()<=MAX_HISTORY_ITEMS);
@@ -282,7 +282,7 @@ fn failed_live_event_save_keeps_notifications_and_receipts_retryable() {
     store.value.0.lock().unwrap().contacts.iter_mut().find(|c|c.id=="partner-default").unwrap().pairing_secret="test-default-room".into();
     let svc=DearPingService::new(store.clone(),tx.clone()).unwrap();
     let out=svc.send_instant_ping(SendInstantPingInput{content:"Outgoing".into(),target_contact_id:"partner-default".into()}).unwrap().instant_pings[0].id.clone();
-    let incoming=WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,
+    let incoming=WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,
         ping:WireInstantPing{id:"retryable-incoming".into(),content:"Retry after storage recovers".into(),created_at_ms:Utc::now().timestamp_millis()}};
     let before=serde_json::to_value(svc.get_snapshot()).unwrap();
     tx.states.lock().unwrap().clear();let mut events=svc.subscribe();store.fail.store(true,Ordering::SeqCst);
@@ -439,7 +439,7 @@ fn snooze_wire_preserves_the_actual_choice_and_receipt_titles_support_old_peers(
     let mut state=PersistedState::new_default();state.contacts.iter_mut().find(|c|c.id=="partner-default").unwrap().pairing_secret="test-default-room".into();
     let tx=Arc::new(RecordingTransport::default());let svc=DearPingService::new(Arc::new(MemoryStore(Mutex::new(state))),tx.clone()).unwrap();
     svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{
-        sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,
+        sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,
         ping:WireInstantPing{id:"snoozed-incoming".into(),content:"Incoming".into(),created_at_ms:Utc::now().timestamp_millis()}}});
     svc.snooze_popup(Some(5)).unwrap();
     assert!(matches!(tx.live.lock().unwrap().last(),Some(WireLiveEvent::Snooze{snooze_minutes:Some(5),..})));
@@ -451,7 +451,8 @@ fn snooze_wire_preserves_the_actual_choice_and_receipt_titles_support_old_peers(
         let event:WireLiveEvent=serde_json::from_value(json).unwrap();
         svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event});
         let snapshot=svc.get_snapshot();let receipt=snapshot.history.iter().find(|h|h.ref_id==id&&h.status==HistoryStatus::Snoozed).unwrap();
-        assert_eq!(receipt.title,format!("Peer 选择了稍后 {expected} 分钟"));
+        // Receipts name the responder by my remark for the contact ("TA"), not the wire name.
+        assert_eq!(receipt.title,format!("TA 选择了稍后 {expected} 分钟"));
         if until==i64::MAX{assert_eq!(receipt.detail,"将于 120 分钟后 再次提醒");}
     }
 }

@@ -1,4 +1,4 @@
-﻿param([string]$Version = '1.0.0')
+﻿param([string]$Version = '1.1.1')
 
 $ErrorActionPreference = 'Stop'
 $qaRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))

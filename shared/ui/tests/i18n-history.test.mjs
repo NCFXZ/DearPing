@@ -176,6 +176,7 @@ test("friend request and acceptance text preserves names and localizes every rel
 test("all friend-request failure codes produce the selected language instead of exposing raw backend codes",()=>{
   for(const lang of ["zh-CN","zh-TW","en"]){
     const ctx=i18n(lang);
+    assert.match(ctx.t.friends.errors.invalid_friend_code, /\bDPF2\b/);
     for(const code of ["invalid_friend_code","own_friend_code","friend_request_pending","friend_request_not_found","invalid_relation"]){
       assert.ok(ctx.t.friends.errors[code]);
       assert.equal(ctx.localizeError(code,"fallback"),ctx.t.friends.errors[code]);

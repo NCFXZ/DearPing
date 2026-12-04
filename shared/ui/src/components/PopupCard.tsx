@@ -1675,6 +1675,8 @@ const PopupCardInner: React.FC = () => {
   const relativeTimeLabel = payload
     ? formatPopupRelativeTime(payload.created_at_ms, nowTick)
     : "";
+  // Self reminders and previews come from this user; the stored nickname is no longer edited.
+  const senderName = !payload ? "" : payload.origin_contact_id === "self" ? t.relations.self_user : payload.sender_name;
   const senderLabel = !payload
     ? ""
     : actionFailed
@@ -1683,7 +1685,7 @@ const PopupCardInner: React.FC = () => {
     ? t.friends.popupHeader
     : localizePopupHeader(
         payload.header_label,
-        payload.sender_name,
+        senderName,
         payload.is_snooze_followup,
         payload.source_kind === "scheduled_reminder"
       );
@@ -1794,14 +1796,14 @@ const PopupCardInner: React.FC = () => {
                 return <button key={side} ref={side === "left" ? leftWingRef : rightWingRef} type="button" data-camera-wing={side}
                   className="dp-island-camera-wing"
                   tabIndex={islandMode === "compact" ? 0 : -1}
-                  aria-label={t.popupCompactAria(payload.sender_name)}
+                  aria-label={t.popupCompactAria(senderName)}
                   onClick={handleExpandFromCompact}
                   style={{ left: wing.x, top: wing.y, width: wing.width, height: wing.height,
                     pointerEvents: islandMode === "compact" ? "auto" : "none" }}>
                   {side === "left" ? <>
                     <span className="dp-island-camera-avatar"><CharacterAvatar avatarId={payload.avatar_id}
                       customAvatarUrl={payload.custom_avatar_url} size={24} animated={mac} active={islandMode === "compact"} seamless /></span>
-                    <span ref={senderLabelRef} className="dp-island-compact-name">{payload.sender_name}</span>
+                    <span ref={senderLabelRef} className="dp-island-compact-name">{senderName}</span>
                   </> : <span className="dp-island-compact-right">
                     <span className="dp-island-compact-dot" aria-hidden="true" />
                     <span ref={noticeLabelRef}>{queuedRemaining > 0 ? t.popupCompactNewMsgs(queuedRemaining + 1)
@@ -1816,7 +1818,7 @@ const PopupCardInner: React.FC = () => {
               className="dp-island-compact"
               role="button"
               tabIndex={islandMode === "compact" ? 0 : -1}
-              aria-label={t.popupCompactAria(payload.sender_name)}
+              aria-label={t.popupCompactAria(senderName)}
               onClick={handleExpandFromCompact}
               onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
@@ -1839,7 +1841,7 @@ const PopupCardInner: React.FC = () => {
                   <CharacterAvatar avatarId={payload.avatar_id} customAvatarUrl={payload.custom_avatar_url} size={layout.shape === "plain" || layout.shape === "capsule" ? 24 : 30} animated={mac} active={islandMode === "compact"} seamless />
                 </div>
                 <span ref={senderLabelRef} className="dp-island-compact-name">
-                  {payload.sender_name}
+                  {senderName}
                 </span>
               </div>
               <div className="dp-island-compact-right">

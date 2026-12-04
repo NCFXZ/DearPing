@@ -48,6 +48,15 @@ pub struct TrayRect {
     pub height: f64,
 }
 
+/// Tray artwork a host draws itself for the current state, as straight (not premultiplied)
+/// RGBA rows of `width × height` pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayArtwork {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Independent display signals. A second desktop in extended mode has
 /// neither signal unless a screen-sharing session is also active.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -82,6 +91,15 @@ pub struct PopupLayout {
     pub camera_width: f64,
     pub camera_height: f64,
     pub camera_top: f64,
+}
+
+impl PopupLayout {
+    /// Mirrors the shared UI's reference-motion rule: plain screens and camera-aware layouts use
+    /// the 1.1.0 notification interaction (native hover/click input, in-place queue handoff and
+    /// UI-timed dismissal). Only the legacy camera-less notch default keeps the old spring path.
+    pub fn uses_reference_motion(&self) -> bool {
+        self.shape == PopupShape::Plain || self.camera_width > 0.0
+    }
 }
 
 /// Visible popup geometry in the same logical top-left canvas as pointer events.
@@ -209,6 +227,14 @@ pub trait PlatformAdapter: Send + Sync {
     /// Reflect the saved do-not-disturb preference in the native menu-bar artwork.
     fn set_tray_dnd(&self, _enabled: bool) {}
 
+    /// Hosts that draw the tray icon per state return it here; it takes precedence over
+    /// `tray_icon_png` and the application icon. Called on the UI thread.
+    fn tray_artwork(&self, _dnd_enabled: bool) -> Option<TrayArtwork> { None }
+
+    /// The host calls this when its tray artwork must be redrawn for a reason it observes
+    /// itself, such as a taskbar theme change.
+    fn set_tray_artwork_change_handler(&self, _handler: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
     /// Development hosts and platforms without a verified installer use the release page.
     fn supports_in_app_updates(&self) -> bool { true }
 
@@ -290,6 +316,14 @@ mod popup_input_tests {
         let decoded: PopupInputRegion = serde_json::from_str(&encoded).unwrap();
         assert!(decoded.is_valid_for_canvas(520.0, 224.0));
         assert_eq!(decoded.menu.unwrap().width, 120.0);
+    }
+
+    #[test]
+    fn only_plain_or_camera_layouts_use_the_reference_motion() {
+        assert!(!PopupLayout::default().uses_reference_motion());
+        assert!(PopupLayout { shape: PopupShape::Plain, ..Default::default() }.uses_reference_motion());
+        assert!(PopupLayout { camera_width: 185.0, ..Default::default() }.uses_reference_motion());
+        assert!(!PopupLayout { shape: PopupShape::Capsule, ..Default::default() }.uses_reference_motion());
     }
 
     #[test]

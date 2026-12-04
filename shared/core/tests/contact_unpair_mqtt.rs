@@ -111,7 +111,7 @@ async fn many_active_and_revoked_rooms_do_not_deadlock_mqtt_preflight(){
     use dearping_core::storage::{JsonFileStore,StateStore};
     let broker=mqtt_broker::Broker::start(0).unwrap();let dir=std::env::temp_dir().join(format!("dearping-many-rooms-{}",uuid::Uuid::new_v4()));
     let mut state=PersistedState::new_default();
-    for i in 0..40 {state.contacts.push(Contact{id:format!("contact-{i}"),name:format!("Peer {i}"),relation:RelationKind::Friend,avatar_id:"girl_warm".into(),custom_avatar_url:None,pairing_secret:format!("active-{i}"),is_self:false,remote_dnd_enabled:false,avatar_synced:false,pending_request:None,request_approval:None});}
+    for i in 0..40 {state.contacts.push(Contact{id:format!("contact-{i}"),name:format!("Peer {i}"),name_is_remark:true,peer_nickname:None,relation:RelationKind::Friend,avatar_id:"girl_warm".into(),custom_avatar_url:None,pairing_secret:format!("active-{i}"),is_self:false,remote_dnd_enabled:false,avatar_synced:false,pending_request:None,request_approval:None});}
     let mut revoked=Vec::new();
     for i in 0..48 {let secret=format!("revoked-{i}");let room=derive_room_keys(&secret).unwrap().room_id;state.revoked_pairings.insert(room.clone(),secret);revoked.push(room);}
     let id=state.profile.device_id.clone();JsonFileStore::new(dir.join("many.json")).save(&state).unwrap();

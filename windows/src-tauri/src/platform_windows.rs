@@ -1,6 +1,9 @@
+use crate::popup_native::{self, popup_input};
 use dearping_core::platform::{
-    PlatformAdapter, SystemAppearance, TrayRect, WindowBackdrop, WindowPosition,
+    PlatformAdapter, PopupInputRegion, PopupLayout, PopupPrivacyState, PopupShape, SystemAppearance,
+    TrayArtwork, TrayRect, WindowBackdrop, WindowPosition,
 };
+use std::sync::Arc;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -8,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, S_OK};
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -21,10 +24,11 @@ use windows_sys::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    GWL_EXSTYLE, HWND_TOPMOST, SM_REMOTESESSION, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsWindowVisible, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    SM_REMOTESESSION, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPLACEMENT,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZE,
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -84,7 +88,9 @@ impl PlatformAdapter for WindowsPlatformAdapter {
 
     fn system_locale(&self) -> Option<String> {
         let mut buffer = [0u16; 85];
-        let length = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        let length = unsafe {
+            LCIDToLocaleName(GetUserDefaultUILanguage() as u32, buffer.as_mut_ptr(), buffer.len() as i32, 0)
+        };
         (length > 1).then(|| String::from_utf16_lossy(&buffer[..length as usize - 1]))
     }
 
@@ -145,6 +151,15 @@ impl PlatformAdapter for WindowsPlatformAdapter {
             return;
         }
         let hwnd = raw_window_handle as HWND;
+        // Keep the current routing of an already-layered surface; a new one starts click-through
+        // until the sampler sees the cursor over the visible shell.
+        let click_through = if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
+            & windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED != 0
+        {
+            popup_native::is_click_through(hwnd)
+        } else {
+            popup_input().default_click_through()
+        };
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let next_style = (ex_style & !(WS_EX_APPWINDOW as isize))
@@ -152,6 +167,7 @@ impl PlatformAdapter for WindowsPlatformAdapter {
                 | (WS_EX_NOACTIVATE as isize)
                 | (WS_EX_TOPMOST as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+            popup_native::set_click_through(hwnd, click_through);
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -162,6 +178,58 @@ impl PlatformAdapter for WindowsPlatformAdapter {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
+    }
+
+    /// The notification uses the shared plain-screen shell on every Windows display: no notch or
+    /// capsule geometry, and no camera cutout to wrap.
+    fn popup_layout(&self) -> PopupLayout {
+        PopupLayout { shape: PopupShape::Plain, ..PopupLayout::default() }
+    }
+
+    /// Shown without activation and without tao's style reset, which would drop the layered,
+    /// tool-window and no-activate bits that keep the surface out of focus and click-through.
+    fn show_popup_window_raw(&self, raw: usize) -> bool {
+        if raw == 0 { return false; }
+        let hwnd = raw as HWND;
+        unsafe {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        popup_input().shown(hwnd);
+        true
+    }
+
+    fn hide_popup_window_raw(&self, raw: usize) -> bool {
+        if raw == 0 { return false; }
+        unsafe { ShowWindow(raw as HWND, SW_HIDE); }
+        popup_input().hidden();
+        true
+    }
+
+    fn set_popup_input_region(&self, region: &PopupInputRegion) {
+        popup_input().set_region(region);
+    }
+
+    fn set_popup_pointer_handler(&self, handler: Arc<dyn Fn(f64, f64, bool) + Send + Sync>) {
+        popup_input().set_pointer_handler(handler);
+    }
+
+    fn set_popup_click_handler(&self, handler: Arc<dyn Fn(f64, f64, bool) + Send + Sync>) {
+        popup_input().set_click_handler(handler);
+    }
+
+    fn set_popup_display_change_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        popup_input().set_display_handler(handler);
+    }
+
+    /// The macOS menu-bar double heart in the taskbar's ink color; the front heart turns the
+    /// do-not-disturb color while it is on.
+    fn tray_artwork(&self, dnd_enabled: bool) -> Option<TrayArtwork> {
+        crate::tray_artwork::artwork(dnd_enabled, crate::tray_artwork::taskbar_is_light())
+    }
+
+    fn set_tray_artwork_change_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        crate::tray_artwork::watch_taskbar_theme(handler);
     }
 
     fn configure_popover_window_raw(&self, raw_window_handle: usize) {
@@ -183,6 +251,15 @@ impl PlatformAdapter for WindowsPlatformAdapter {
                 std::mem::size_of_val(&corner) as u32,
             );
         }
+    }
+
+    /// Placement stays with the shared host (returns false); this only takes a hidden popover out
+    /// of a system minimize first, so every opening is the same plain show.
+    fn position_popover_window_raw(&self, raw: usize, _tray: Option<TrayRect>) -> bool {
+        if raw != 0 {
+            leave_system_minimize(raw as HWND);
+        }
+        false
     }
 
     fn is_autostart_enabled(&self) -> bool {
@@ -285,7 +362,20 @@ impl PlatformAdapter for WindowsPlatformAdapter {
             // handled separately with WDA_EXCLUDEFROMCAPTURE; respect explicit RDP/presentation states.
             let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
             let notification_state = (SHQueryUserNotificationState(&mut state) == S_OK).then_some(state);
-            notification_suppressed(GetSystemMetrics(SM_REMOTESESSION) != 0, notification_state)
+            // "Busy" is also reported for invisible always-on-top overlays (e.g. GPU overlays) that
+            // fill a monitor without being the app the user is looking at; require a real one.
+            let foreground_full_screen = matches!(notification_state, Some(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN))
+                && foreground_fills_its_monitor();
+            notification_suppressed(GetSystemMetrics(SM_REMOTESESSION) != 0, notification_state, foreground_full_screen)
+        }
+    }
+
+    /// Duplicated displays always defer the notification (keeping it unread); RDP, presentation
+    /// and full-screen states follow the user's hide-while-sharing preference.
+    fn popup_privacy_state(&self) -> PopupPrivacyState {
+        PopupPrivacyState {
+            display_mirrored: popup_native::displays_mirrored(),
+            sharing_active: self.is_screen_sharing_or_presenting(),
         }
     }
 
@@ -371,8 +461,61 @@ impl PlatformAdapter for WindowsPlatformAdapter {
     }
 }
 
-fn notification_suppressed(remote_session: bool, state: Option<QUERY_USER_NOTIFICATION_STATE>) -> bool {
-    remote_session || matches!(state, Some(QUNS_PRESENTATION_MODE | QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN))
+fn notification_suppressed(remote_session: bool, state: Option<QUERY_USER_NOTIFICATION_STATE>, foreground_full_screen: bool) -> bool {
+    remote_session || matches!(state, Some(QUNS_PRESENTATION_MODE))
+        || (foreground_full_screen && matches!(state, Some(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN)))
+}
+
+/// True when the active application (not the desktop shell) covers its whole monitor, as a
+/// slideshow, video or game does.
+fn foreground_fills_its_monitor() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() { return false; }
+        let mut class = [0u16; 32];
+        let length = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        if matches!(String::from_utf16_lossy(&class[..length]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut rect = std::mem::zeroed();
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 || GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        covers(rect, info.rcMonitor)
+    }
+}
+
+fn covers(window: windows_sys::Win32::Foundation::RECT, monitor: windows_sys::Win32::Foundation::RECT) -> bool {
+    window.left <= monitor.left && window.top <= monitor.top && window.right >= monitor.right && window.bottom >= monitor.bottom
+}
+
+/// "Show desktop" and "minimize all" also minimize the popover, which the shared host then hides.
+/// Restoring that iconic window while the notification-area overflow flyout is handling the tray
+/// click hands focus straight back to the flyout, so the popover closes again on that blur.
+/// Leaving the minimized state while still hidden, at the normal frame, turns the next opening
+/// into the same plain show as any other.
+fn leave_system_minimize(hwnd: HWND) {
+    unsafe {
+        // A visible window is left to the shared host, which hides it through the runtime first.
+        if IsIconic(hwnd) == 0 || IsWindowVisible(hwnd) != 0 {
+            return;
+        }
+        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_MINIMIZE as isize));
+        let frame = placement.rcNormalPosition;
+        SetWindowPos(hwnd, std::ptr::null_mut(), frame.left, frame.top, frame.right - frame.left,
+            frame.bottom - frame.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
 }
 
 /// Reads a raw registry value (any type) into a byte buffer.
@@ -485,10 +628,23 @@ mod tests {
 
     #[test]
     fn ordinary_desktop_is_not_suppressed_but_explicit_privacy_and_focus_states_are() {
-        assert!(!notification_suppressed(false, None));
-        assert!(!notification_suppressed(false, Some(windows_sys::Win32::UI::Shell::QUNS_ACCEPTS_NOTIFICATIONS)));
-        assert!(notification_suppressed(true, None));
-        for state in [QUNS_PRESENTATION_MODE, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN] { assert!(notification_suppressed(false, Some(state))); }
+        assert!(!notification_suppressed(false, None, false));
+        assert!(!notification_suppressed(false, Some(windows_sys::Win32::UI::Shell::QUNS_ACCEPTS_NOTIFICATIONS), true));
+        assert!(notification_suppressed(true, None, false));
+        assert!(notification_suppressed(false, Some(QUNS_PRESENTATION_MODE), false));
+        for state in [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN] {
+            assert!(notification_suppressed(false, Some(state), true), "a real full-screen app");
+            assert!(!notification_suppressed(false, Some(state), false), "an overlay reporting busy over a normal desktop");
+        }
+    }
+
+    #[test]
+    fn full_screen_means_the_window_covers_its_monitor() {
+        use windows_sys::Win32::Foundation::RECT;
+        let monitor = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert!(covers(monitor, monitor));
+        assert!(covers(RECT { left: -1928, top: -8, right: 8, bottom: 1088 }, monitor), "maximized-style overhang");
+        assert!(!covers(RECT { left: -1920, top: 0, right: 0, bottom: 1032 }, monitor), "work area above the taskbar");
     }
 
     #[test]

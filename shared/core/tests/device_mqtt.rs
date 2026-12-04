@@ -7,6 +7,57 @@ async fn wait(mut condition:impl FnMut()->bool){
     assert!(condition(),"timed out waiting for MQTT device synchronization");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_large_gif_records_fit_one_device_snapshot_and_preserve_avatars() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use dearping_core::storage::{JsonFileStore, StateStore};
+
+    let broker = mqtt_broker::Broker::start(0).unwrap();
+    let dir = std::env::temp_dir().join(format!("dearping-gif-mqtt-test-{}", uuid::Uuid::new_v4()));
+    let store = JsonFileStore::new(dir.join("gif-source.json"));
+    // Legal GIF comment sub-blocks give this tiny raster a near-limit upload size.
+    let mut image = STANDARD.decode("R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=").unwrap();
+    assert_eq!(image.pop(), Some(0x3b));
+    image.extend([0x21, 0xfe]);
+    for _ in 0..1518 {
+        image.push(255);
+        image.extend([b'g'; 255]);
+    }
+    image.extend([0, 0x3b]);
+    let gif = format!("data:image/gif;base64,{}", STANDARD.encode(image));
+    let mut state = PersistedState::new_default();
+    state.profile.custom_avatar_url = Some(gif.clone());
+    for index in 0..15 {
+        state.instant_pings.push(InstantPing {
+            id: format!("history-{index}"), content: format!("History {index}"),
+            sender_device_id: state.profile.device_id.clone(), sender_name: state.profile.display_name.clone(),
+            sender_avatar_id: state.profile.avatar_id.clone(), sender_custom_avatar_url: Some(gif.clone()),
+            target_contact_id: "partner-default".into(), target_name: "Contact".into(),
+            direction: MessageDirection::Outgoing, created_at_ms: index,
+            acknowledged_at_ms: None, snoozed_until_ms: None,
+        });
+    }
+    assert!(gif.len() * (state.instant_pings.len() + 1) * 4 / 3 > 8 * 1024 * 1024);
+    store.save(&state).unwrap();
+    let mut a = lab_device::LabDevice::new(&dir.join("gif-source.json"), broker.port, "GIF source");
+    let mut b = lab_device::LabDevice::new(&dir.join("gif-receiver.json"), broker.port, "GIF receiver");
+    let code = a.service.create_my_device_code("GIF source".into()).unwrap();
+    b.service.join_my_devices(code, "GIF receiver".into()).unwrap();
+    wait(|| {
+        let incoming = b.service.get_snapshot();
+        incoming.device_sync.ready && incoming.profile.custom_avatar_url.as_ref() == Some(&gif)
+            && incoming.instant_pings.len() == 15
+            && incoming.instant_pings.iter().all(|ping| ping.sender_custom_avatar_url.as_ref() == Some(&gif))
+    }).await;
+    a.service.send_instant_ping(SendInstantPingInput { content: "GIF on another device".into(), target_contact_id: "self".into() }).unwrap();
+    wait(|| b.service.get_active_popup().is_some_and(|popup| popup.custom_avatar_url.as_ref() == Some(&gif))).await;
+    b.service.acknowledge_popup().unwrap();
+    wait(|| a.service.get_active_popup().is_none()).await;
+    a.shutdown().await;
+    b.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=4)]
 async fn real_mqtt_pair_read_and_offline_reconnect_do_not_replay_read_messages(){
     let broker=mqtt_broker::Broker::start(0).unwrap();

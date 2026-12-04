@@ -515,6 +515,7 @@ async fn activate_ready_contacts(active:&ActiveSession, cache:&Arc<Mutex<HashMap
 async fn publish_device_hello(client: &AsyncClient, device_id: &str, room: &RoomSubscription, snapshot: &DeviceWireSnapshot) {
     let mut hello = snapshot.clone();
     hello.records.clear();
+    hello.animated_avatars.clear();
     hello.membership_only = true;
     publish_device_snapshot(client, device_id, room, &hello).await;
 }

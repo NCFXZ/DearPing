@@ -43,7 +43,7 @@ export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCa
     <div className="dp-avatar-stage" aria-label={customUrl ? t.avatarEditor.customAvatar : t.avatarLabels[presetId]}><div className="dp-avatar-stage-figure"><AvatarFigure presetId={presetId} customAvatarUrl={customUrl} active={active} /></div></div>
     {error && <div className="dp-error-msg dp-avatar-upload-error" role="alert">{error}</div>}
     <div className="dp-settings-body"><div className="dp-settings-section"><div className="dp-avatar-grid">
-      <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" aria-label={t.avatarEditor.upload} hidden onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (file) void upload(file); }} />
+      <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label={t.avatarEditor.upload} hidden onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (file) void upload(file); }} />
       <button type="button" className={`dp-avatar-option${customUrl ? " selected" : ""}`} aria-pressed={!!customUrl} disabled={saving || uploading} onClick={() => { setError(null); if (uploadedUrl && !customUrl) setCustomUrl(uploadedUrl); else fileRef.current?.click(); }}>
         {uploadedUrl ? <CharacterAvatar avatarId={presetId} customAvatarUrl={uploadedUrl} size={46} /> : <span className="dp-avatar-upload-placeholder"><IconPlus size={16} /></span>}
         <span>{uploading ? t.processing : customUrl ? t.avatarEditor.replace : uploadedUrl ? t.avatarEditor.customAvatar : t.avatarEditor.upload}</span>

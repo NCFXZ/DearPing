@@ -3,13 +3,12 @@
 //! are authenticated against that exact request. No room secret crosses the inbox.
 use super::*;
 use crate::crypto::{derive_friend_inbox_keys, normalize_friend_code};
-use crate::domain::{OutgoingContactRequest, SendContactRequestInput, StoredContactRequest, StoredRequestControl};
+use crate::domain::{OutgoingContactRequest, SendContactRequestInput, StoredContactRequest, StoredRequestControl, MAX_NAME_CHARS};
 use crate::friend_crypto::{self, ControlKind, Identity};
 use crate::sync::{WireContactRequest, CONTACT_INBOX};
 use serde::{Deserialize, Serialize};
 
 const MAX_PENDING_REQUESTS: usize = 50;
-const MAX_NAME_CHARS: usize = 40;
 // A supported custom avatar is at most 512 KiB including its base64 prefix.
 // Leave room for profile fields, without persisting megabytes of ignored JSON.
 const MAX_REQUEST_METADATA_BYTES: usize = 512 * 1024 + 4096;
@@ -20,6 +19,9 @@ struct RequestMetadata {
     sender_name: String,
     sender_avatar_id: String,
     sender_custom_avatar_url: Option<String>,
+    /// GIF avatar; see `validation::split_animated_avatar`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_animated_avatar_url: Option<String>,
     relation: RelationKind,
     sent_at_ms: i64,
 }
@@ -152,9 +154,8 @@ impl DearPingService {
     }
 
     pub fn send_contact_request(&self, input: SendContactRequestInput) -> Result<AppStateSnapshot, String> {
-        let name = input.name.trim().to_string();
-        if name.is_empty() { return Err("提醒对象名称不能为空".into()); }
-        if name.chars().count() > MAX_NAME_CHARS || input.relation == RelationKind::SelfUser { return Err("invalid_relation".into()); }
+        let remark = input.name.trim();
+        if remark.chars().count() > MAX_NAME_CHARS || input.relation == RelationKind::SelfUser { return Err("invalid_relation".into()); }
         let code = normalize_friend_code(&input.friend_code).ok_or("invalid_friend_code")?;
         let now_ms = Utc::now().timestamp_millis();
         let snapshot = {
@@ -163,9 +164,11 @@ impl DearPingService {
             if guard.persisted.contacts.iter().any(|c| c.pending_request.as_ref().map_or(false, |p| p.friend_code == code) && input.contact_id.as_deref() != Some(c.id.as_str())) { return Err("friend_request_pending".into()); }
             let checkpoint = guard.clone();
             let request_id = uuid::Uuid::new_v4().to_string();
+            let (sender_custom_avatar_url, sender_animated_avatar_url) =
+                crate::validation::split_animated_avatar(&guard.persisted.profile.custom_avatar_url);
             let metadata = RequestMetadata { sender_user_id: guard.persisted.device_sync.user_id.clone(),
                 sender_name: guard.persisted.profile.display_name.clone(), sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
-                sender_custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(), relation: input.relation.clone(), sent_at_ms: now_ms };
+                sender_custom_avatar_url, sender_animated_avatar_url, relation: input.relation.clone(), sent_at_ms: now_ms };
             let plain = serde_json::to_vec(&metadata).map_err(|_| "invalid_friend_code")?;
             let (secure, _) = friend_crypto::create_request(&code, &request_id, &plain).map_err(|_| "invalid_friend_code")?;
             let credentials = friend_crypto::restore_outgoing(&request_id, &secure).map_err(|_| "invalid_friend_code")?;
@@ -177,10 +180,14 @@ impl DearPingService {
                     remember_withdrawal(&mut guard.persisted, &old);
                     if let Ok(keys) = derive_room_keys(&old.pairing_secret) { guard.persisted.revoked_pairings.insert(keys.room_id, old.pairing_secret.clone()); }
                     let c = guard.persisted.contacts.iter_mut().find(|c| c.id == id).unwrap();
-                    c.name = name; c.relation = input.relation; c.pairing_secret = credentials.room_secret;
+                    c.peer_nickname = None;
+                    c.set_remark(remark);
+                    c.relation = input.relation; c.pairing_secret = credentials.room_secret;
                     c.pending_request = Some(pending); c.request_approval = None; c.avatar_synced = false;
                 }
-                None => guard.persisted.contacts.push(Contact { id: uuid::Uuid::new_v4().to_string(), name,
+                None => guard.persisted.contacts.push(Contact { id: uuid::Uuid::new_v4().to_string(),
+                    name: if remark.is_empty() { UNKNOWN_PEER_NAME } else { remark }.to_string(),
+                    name_is_remark: !remark.is_empty(), peer_nickname: None,
                     avatar_id: default_avatar_for_relation(&input.relation).into(), relation: input.relation, custom_avatar_url: None,
                     pairing_secret: credentials.room_secret, is_self: false, remote_dnd_enabled: false, avatar_synced: false,
                     pending_request: Some(pending), request_approval: None }),
@@ -193,7 +200,14 @@ impl DearPingService {
     }
 
     pub fn accept_contact_request(&self, request_id: &str) -> Result<AppStateSnapshot, String> {
+        self.accept_contact_request_as(request_id, None)
+    }
+
+    /// A new contact starts with the requester's nickname. A provided remark overrides it.
+    /// On an existing contact, an omitted remark preserves the user's current choice.
+    pub fn accept_contact_request_as(&self, request_id: &str, remark: Option<&str>) -> Result<AppStateSnapshot, String> {
         let now_ms = Utc::now().timestamp_millis();
+        let remark = remark.map(|name| name.trim().chars().take(MAX_NAME_CHARS).collect::<String>());
         let (snapshot, contact_id, closed, next) = {
             let mut guard = self.inner.lock().unwrap();
             let req = guard.persisted.contact_requests.iter().find(|r| r.id == request_id).cloned().ok_or("friend_request_not_found")?;
@@ -205,19 +219,30 @@ impl DearPingService {
             remember_handled(&mut guard.persisted, request_id);
             guard.persisted.secure_request_controls.insert(request_id.to_string(), removal);
             let existing = guard.persisted.contacts.iter().find(|c| !c.is_self && c.pairing_secret == req.pairing_secret).map(|c| c.id.clone());
-            let contact_id = if let Some(id) = existing { id } else if let Some(c) = guard.persisted.contacts.iter_mut().find(|c| c.id == "partner-default" && req.relation == RelationKind::Partner && c.pairing_secret.is_empty() && c.pending_request.is_none()) {
-                c.name = req.sender_name.clone(); c.avatar_id = req.sender_avatar_id.clone(); c.custom_avatar_url = req.sender_custom_avatar_url.clone();
-                c.pairing_secret = req.pairing_secret.clone(); c.request_approval = Some(approval.clone()); c.avatar_synced = false;
-                let id = c.id.clone();
-                for r in guard.persisted.reminders.iter_mut().filter(|r| r.target_contact_id == id) { r.target_name = req.sender_name.clone(); }
-                id
+            let (contact_id, adopted_default) = if let Some(id) = existing { (id, false) } else if let Some(c) = guard.persisted.contacts.iter_mut().find(|c| c.id == "partner-default" && req.relation == RelationKind::Partner && c.pairing_secret.is_empty() && c.pending_request.is_none()) {
+                if c.name == UNKNOWN_PEER_NAME { c.set_remark(""); }
+                c.avatar_id = req.sender_avatar_id.clone(); c.custom_avatar_url = req.sender_custom_avatar_url.clone();
+                c.pairing_secret = req.pairing_secret.clone(); c.avatar_synced = false;
+                (c.id.clone(), true)
             } else {
                 let id = uuid::Uuid::new_v4().to_string();
-                guard.persisted.contacts.push(Contact { id: id.clone(), name: req.sender_name.clone(), relation: req.relation.clone(),
+                guard.persisted.contacts.push(Contact { id: id.clone(), name: req.sender_name.clone(),
+                    name_is_remark: false, peer_nickname: None, relation: req.relation.clone(),
                     avatar_id: req.sender_avatar_id.clone(), custom_avatar_url: req.sender_custom_avatar_url.clone(), pairing_secret: req.pairing_secret.clone(),
-                    is_self: false, remote_dnd_enabled: false, avatar_synced: false, pending_request: None, request_approval: Some(approval.clone()) }); id
+                    is_self: false, remote_dnd_enabled: false, avatar_synced: false, pending_request: None, request_approval: None });
+                (id, false)
             };
-            if let Some(c) = guard.persisted.contacts.iter_mut().find(|c| c.id == contact_id) { c.request_approval = Some(approval); }
+            let contact = guard.persisted.contacts.iter_mut().find(|c| c.id == contact_id).unwrap();
+            contact.request_approval = Some(approval);
+            contact.remember_nickname(&req.sender_name, 0);
+            if let Some(remark) = &remark { contact.set_remark(remark); }
+            let name = contact.name.clone();
+            if adopted_default {
+                for r in guard.persisted.reminders.iter_mut().filter(|r| r.target_contact_id == contact_id) {
+                    r.target_name = name.clone();
+                }
+            }
+            relabel_incoming(&mut guard.persisted, &contact_id, &name);
             let (closed, next) = close_request_notice(&mut guard, request_id, now_ms);
             self.save_transaction(&mut guard, checkpoint)?;
             (build_snapshot(&guard), contact_id, closed, next)
@@ -284,7 +309,8 @@ impl DearPingService {
                     let Ok(identity) = Identity::from_secret_hex(&guard.persisted.friend_identity_secret) else { return; };
                     let Ok((plain, credentials)) = friend_crypto::open_request(&identity, &request_id, &sealed) else { return; };
                     if plain.len() > MAX_REQUEST_METADATA_BYTES { return; }
-                    let Ok(w) = serde_json::from_slice::<RequestMetadata>(&plain) else { return; };
+                    let Ok(mut w) = serde_json::from_slice::<RequestMetadata>(&plain) else { return; };
+                    w.sender_custom_avatar_url = crate::validation::join_animated_avatar(w.sender_custom_avatar_url.take(), w.sender_animated_avatar_url.take());
                     let name: String = w.sender_name.trim().chars().take(MAX_NAME_CHARS).collect();
                     let valid = !name.is_empty() && w.relation != RelationKind::SelfUser && w.sender_user_id != guard.persisted.device_sync.user_id &&
                         (1..=64).contains(&w.sender_user_id.len()) && w.sender_user_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') &&

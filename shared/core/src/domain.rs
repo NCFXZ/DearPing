@@ -196,7 +196,13 @@ pub struct UserProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Contact {
     pub id: String,
+    /// Effective display name for list, notification and history labels.
     pub name: String,
+    /// Older data only saved the name. Preserve it as a remark until the user clears it.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub name_is_remark: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_nickname: Option<PeerNickname>,
     pub relation: RelationKind,
     pub avatar_id: String,
     #[serde(default)]
@@ -218,6 +224,43 @@ pub struct Contact {
     /// Explicit approval bound to a secure friend request; ordinary room state is not approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_approval: Option<crate::friend_crypto::SealedControlWire>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerNickname {
+    pub name: String,
+    pub updated_at_ms: i64,
+}
+
+pub(crate) const MAX_NAME_CHARS: usize = 40;
+pub(crate) const UNKNOWN_PEER_NAME: &str = "TA";
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Contact {
+    pub(crate) fn set_remark(&mut self, remark: &str) {
+        self.name_is_remark = !remark.is_empty();
+        self.name = if self.name_is_remark {
+            remark.to_string()
+        } else {
+            self.peer_nickname.as_ref().map_or(UNKNOWN_PEER_NAME, |nickname| &nickname.name).to_string()
+        };
+    }
+
+    pub(crate) fn remember_nickname(&mut self, name: &str, updated_at_ms: i64) -> bool {
+        let name: String = name.trim().chars().take(MAX_NAME_CHARS).collect();
+        if name.is_empty() || self.peer_nickname.as_ref().is_some_and(|known| known.updated_at_ms > updated_at_ms) {
+            return false;
+        }
+        let label_changed = !self.name_is_remark && self.name != name;
+        if label_changed {
+            self.name = name.clone();
+        }
+        self.peer_nickname = Some(PeerNickname { name, updated_at_ms });
+        label_changed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -536,6 +579,8 @@ impl PersistedState {
                 Contact {
                     id: "self".to_string(),
                     name: "我".to_string(),
+                    name_is_remark: true,
+                    peer_nickname: None,
                     relation: RelationKind::SelfUser,
                     avatar_id: "girl_warm".to_string(),
                     custom_avatar_url: None,
@@ -549,6 +594,8 @@ impl PersistedState {
                 Contact {
                     id: "partner-default".to_string(),
                     name: "TA".to_string(),
+                    name_is_remark: true,
+                    peer_nickname: None,
                     relation: RelationKind::Partner,
                     avatar_id: "boy_beanie".to_string(),
                     custom_avatar_url: None,
@@ -650,6 +697,7 @@ pub struct UpsertContactInput {
 pub struct SendContactRequestInput {
     #[serde(default)]
     pub contact_id: Option<String>,
+    #[serde(default)]
     pub name: String,
     pub relation: RelationKind,
     pub friend_code: String,

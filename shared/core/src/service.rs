@@ -17,6 +17,7 @@ use crate::domain::{
     HistoryStatus, InstantPing, MessageDirection, PersistedState, PopupPayload, PopupSourceKind,
     PreferencesPatch, RelationKind, Reminder, ReminderView, ScheduleRule, SendInstantPingInput, SyncSettings,
     SyncStatusInfo, UpdateProfileInput, UpdateReminderInput, UpdateStatusInfo, UpsertContactInput,
+    UNKNOWN_PEER_NAME,
 };
 use crate::scheduler::{
     check_reminder_due, format_trigger_label, local_timezone_label, next_trigger_local,
@@ -36,6 +37,8 @@ const MAX_HISTORY_ITEMS: usize = 300;
 const MAX_SEEN_PING_IDS: usize = 500;
 const MAX_PENDING_POPUPS: usize = 50;
 const MAX_SNAPSHOT_UNACKED_PINGS: usize = 30;
+// A peer with a badly skewed clock must not freeze nickname changes until that future date.
+const MAX_NICKNAME_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 const DAILY_REMINDER_BACKLOG_MAX_AGE_MS: i64 = 2 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone)]
@@ -90,6 +93,8 @@ impl DearPingService {
                 Contact {
                     id: "self".to_string(),
                     name: persisted.profile.display_name.clone(),
+                    name_is_remark: true,
+                    peer_nickname: None,
                     relation: RelationKind::SelfUser,
                     avatar_id: persisted.profile.avatar_id.clone(),
                     custom_avatar_url: persisted.profile.custom_avatar_url.clone(),
@@ -622,12 +627,15 @@ impl DearPingService {
 
             let maybe_live = if !contact.is_self {
                 room_subscription_for_contact(&contact).map(|room| {
+                    let (sender_custom_avatar_url, sender_animated_avatar_url) =
+                        crate::validation::split_animated_avatar(&guard.persisted.profile.custom_avatar_url);
                     let event = WireLiveEvent::InstantPing {
                         sender_user_id: Some(guard.persisted.device_sync.user_id.clone()),
                         sender_device_id: guard.persisted.profile.device_id.clone(),
                         sender_name: guard.persisted.profile.display_name.clone(),
                         sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
-                        sender_custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(),
+                        sender_custom_avatar_url,
+                        sender_animated_avatar_url,
                         ping: WireInstantPing {
                             id: ping.id.clone(),
                             content: ping.content.clone(),
@@ -780,15 +788,13 @@ impl DearPingService {
 
     pub fn upsert_contact(&self, input: UpsertContactInput) -> Result<AppStateSnapshot, String> {
         if !crate::validation::valid_custom_avatar(&input.custom_avatar_url) { return Err("invalid_custom_avatar".into()); }
-        let name = input.name.trim().to_string();
-        if name.is_empty() {
-            return Err("提醒对象名称不能为空".to_string());
-        }
+        let remark = input.name.trim();
+        let pairing_secret = input.pairing_secret.trim();
 
         let (snapshot, target_contact_id) = {
             let mut guard = self.inner.lock().unwrap();
             let checkpoint=guard.clone();
-            if derive_room_keys(input.pairing_secret.trim()).map_or(false, |keys| guard.persisted.revoked_pairings.contains_key(&keys.room_id)) { return Err("pairing_code_revoked".into()); }
+            if derive_room_keys(pairing_secret).map_or(false, |keys| guard.persisted.revoked_pairings.contains_key(&keys.room_id)) { return Err("pairing_code_revoked".into()); }
             let cid = if let Some(existing_id) = input.id.filter(|s| !s.trim().is_empty()) {
                 if let Some(existing) = guard
                     .persisted
@@ -796,35 +802,43 @@ impl DearPingService {
                     .iter_mut()
                     .find(|c| c.id == existing_id)
                 {
-                    if !existing.is_self && !existing.pairing_secret.trim().is_empty() && existing.pairing_secret != input.pairing_secret.trim() { return Err("pairing_change_requires_unpair".into()); }
-                    existing.name = name.clone();
                     if !existing.is_self {
-                        let next_secret = input.pairing_secret.trim().to_string();
-                        let secret_changed = existing.pairing_secret != next_secret;
+                        if !existing.pairing_secret.trim().is_empty() && existing.pairing_secret != pairing_secret { return Err("pairing_change_requires_unpair".into()); }
+                        if remark.is_empty() && pairing_secret.is_empty() && existing.pending_request.is_none() {
+                            return Err("提醒对象名称不能为空".into());
+                        }
+                        let secret_changed = existing.pairing_secret != pairing_secret;
                         existing.relation = input.relation.clone();
-                        existing.pairing_secret = next_secret;
+                        existing.pairing_secret = pairing_secret.to_string();
                         if secret_changed {
                             // Pairing changed or cleared: wait for the new peer to sync avatar & DND state.
                             existing.avatar_synced = false;
                             existing.remote_dnd_enabled = false;
+                            existing.peer_nickname = None;
                         }
+                        existing.set_remark(remark);
                         // Preserve peer-controlled avatar once synced; only update unsynced placeholder if explicitly set.
                         if !existing.avatar_synced && !input.avatar_id.trim().is_empty() {
                             existing.avatar_id = input.avatar_id.clone();
                         }
                     } else {
+                        if remark.is_empty() { return Err("提醒对象名称不能为空".into()); }
+                        existing.name = remark.to_string();
                         if !input.avatar_id.trim().is_empty() {
                             existing.avatar_id = input.avatar_id.clone();
                         }
                         existing.custom_avatar_url = input.custom_avatar_url.clone();
                         let next_avatar_id = existing.avatar_id.clone();
-                        guard.persisted.profile.display_name = name;
+                        guard.persisted.profile.display_name = remark.to_string();
                         guard.persisted.profile.avatar_id = next_avatar_id;
                         guard.persisted.profile.custom_avatar_url = input.custom_avatar_url;
                     }
                 } else { return Err("未找到对应的提醒对象".into()); }
                 existing_id
             } else {
+                if remark.is_empty() && pairing_secret.is_empty() {
+                    return Err("提醒对象名称不能为空".into());
+                }
                 let new_id = uuid::Uuid::new_v4().to_string();
                 let default_avatar = if input.avatar_id.trim().is_empty() {
                     default_avatar_for_relation(&input.relation).to_string()
@@ -833,11 +847,13 @@ impl DearPingService {
                 };
                 guard.persisted.contacts.push(Contact {
                     id: new_id.clone(),
-                    name,
+                    name: if remark.is_empty() { UNKNOWN_PEER_NAME } else { remark }.to_string(),
+                    name_is_remark: !remark.is_empty(),
+                    peer_nickname: None,
                     relation: input.relation,
                     avatar_id: default_avatar,
                     custom_avatar_url: None,
-                    pairing_secret: input.pairing_secret.trim().to_string(),
+                    pairing_secret: pairing_secret.to_string(),
                     is_self: false,
                     remote_dnd_enabled: false,
                     avatar_synced: false,
@@ -846,6 +862,8 @@ impl DearPingService {
                 });
                 new_id
             };
+            let name = guard.persisted.contacts.iter().find(|c| c.id == cid && !c.is_self).map(|c| c.name.clone());
+            if let Some(name) = name { relabel_incoming(&mut guard.persisted, &cid, &name); }
 
             self.save_transaction(&mut guard,checkpoint)?;
             (build_snapshot(&guard), cid)
@@ -1391,6 +1409,7 @@ impl DearPingService {
                 room_id,
                 snapshot: wire,
             } => {
+                let wire = wire.with_animated_avatar();
                 {
                     let inner = self.inner.lock().unwrap();
                     if !inner.persisted.contacts.iter().any(|c| c.id == contact_id && !c.is_self && contact_requests::validates_approval(c, wire.contact_approval.as_ref())) ||
@@ -1407,6 +1426,7 @@ impl DearPingService {
                     let auto_expand = guard.persisted.preferences.auto_expand_popup;
                     let unacked_before = guard.persisted.instant_pings.iter().filter(|p| p.direction == MessageDirection::Outgoing && p.acknowledged_at_ms.is_none()).count();
 
+                    remember_contact_nickname(&mut guard.persisted, &contact_id, &wire.sender_name, wire.updated_at_ms, now_ms);
                     // Sync the peer's own avatar & DND status live onto the local contact card.
                     if let Some(c) = guard
                         .persisted
@@ -1425,13 +1445,7 @@ impl DearPingService {
                     let accepted = contact_requests::mark_request_accepted(&mut guard, &contact_id, &wire.sender_name,
                         &wire.sender_avatar_id, &wire.sender_custom_avatar_url, wire.contact_approval.as_ref(), now_ms);
 
-                    let contact_name = guard
-                        .persisted
-                        .contacts
-                        .iter()
-                        .find(|c| c.id == contact_id)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| wire.sender_name.clone());
+                    let contact_name = contact_label(&guard.persisted, &contact_id, &wire.sender_name);
 
                     // Record-level versions prevent one computer's older snapshot from erasing
                     // reminders written on another computer. Legacy snapshots are scoped to their sender.
@@ -1463,7 +1477,7 @@ impl DearPingService {
                         guard.persisted.reminders.retain(|r| !(r.id == wrem.id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
                         guard.persisted.reminders.push(Reminder {
                             id: wrem.id, title: wrem.title, sender_device_id: wire.sender_device_id.clone(),
-                            sender_name: wire.sender_name.clone(), sender_avatar_id: wire.sender_avatar_id.clone(),
+                            sender_name: contact_name.clone(), sender_avatar_id: wire.sender_avatar_id.clone(),
                             sender_custom_avatar_url: wire.sender_custom_avatar_url.clone(), target_contact_id: contact_id.clone(),
                             target_name: contact_name.clone(), direction: MessageDirection::Incoming, schedule: wrem.schedule,
                             enabled: wrem.enabled, created_at_ms: wrem.created_at_ms, updated_at_ms: wrem.updated_at_ms,
@@ -1506,7 +1520,7 @@ impl DearPingService {
                             id: wping.id.clone(),
                             content: wping.content.clone(),
                             sender_device_id: wire.sender_device_id.clone(),
-                            sender_name: wire.sender_name.clone(),
+                            sender_name: contact_name.clone(),
                             sender_avatar_id: wire.sender_avatar_id.clone(),
                             sender_custom_avatar_url: wire.sender_custom_avatar_url.clone(),
                             target_contact_id: contact_id.clone(),
@@ -1524,15 +1538,15 @@ impl DearPingService {
                                 id: uuid::Uuid::new_v4().to_string(),
                                 ref_id: wping.id.clone(),
                                 title: wping.content.clone(),
-                                peer_name: wire.sender_name.clone(),
+                                peer_name: contact_name.clone(),
                                 direction: MessageDirection::Incoming,
                                 kind: HistoryKind::Instant,
                                 status: HistoryStatus::Delivered,
                                 timestamp_ms: now_ms,
                                 detail: if suppressed {
-                                    format!("已暂存待补发 · 来自 {}", wire.sender_name)
+                                    format!("已暂存待补发 · 来自 {contact_name}")
                                 } else {
-                                    format!("收到来自 {} 的即时消息", wire.sender_name)
+                                    format!("收到来自 {contact_name} 的即时消息")
                                 },
                             },
                         );
@@ -1541,11 +1555,11 @@ impl DearPingService {
                             id: wping.id,
                                 occurrence_key: None,
                             source_kind: PopupSourceKind::InstantPing,
-                            header_label: format!("来自 {}", wire.sender_name),
+                            header_label: format!("来自 {contact_name}"),
                             message: wping.content,
                             avatar_id: wire.sender_avatar_id.clone(),
                             custom_avatar_url: wire.sender_custom_avatar_url.clone(),
-                            sender_name: wire.sender_name.clone(),
+                            sender_name: contact_name.clone(),
                             created_at_ms: wping.created_at_ms,
                             is_snooze_followup: false,
                             origin_contact_id: Some(contact_id.clone()),
@@ -1592,6 +1606,7 @@ impl DearPingService {
                 self.emit_state_changed(app_snapshot);
             }
             SyncInbound::LiveEvent { contact_id, room_id, event } => {
+                let event = event.with_animated_avatar();
                 {
                     let inner = self.inner.lock().unwrap();
                     if !inner.persisted.contacts.iter().any(|c| c.id == contact_id && !c.is_self && c.pending_request.is_none() && !c.pairing_secret.trim().is_empty()) { return; }
@@ -1618,8 +1633,11 @@ impl DearPingService {
                             sender_name,
                             sender_avatar_id,
                             sender_custom_avatar_url,
+                            sender_animated_avatar_url: _,
                             ping,
                         } => {
+                            remember_contact_nickname(&mut guard.persisted, &contact_id, &sender_name, ping.created_at_ms, now_ms);
+                            let sender_name = contact_label(&guard.persisted, &contact_id, &sender_name);
                             // Keep peer avatar fresh even from live instant pings.
                             if let Some(c) = guard
                                 .persisted
@@ -1700,11 +1718,14 @@ impl DearPingService {
                         }
                         WireLiveEvent::ProfileUpdated {
                             sender_user_id: _,
+                            sender_name,
                             sender_avatar_id,
                             sender_custom_avatar_url,
                             sender_dnd_enabled,
+                            updated_at_ms,
                             ..
                         } => {
+                            remember_contact_nickname(&mut guard.persisted, &contact_id, &sender_name, updated_at_ms, now_ms);
                             if let Some(c) = guard
                                 .persisted
                                 .contacts
@@ -1738,6 +1759,7 @@ impl DearPingService {
                             timestamp_ms,
                         } => {
                             if !peer_receipt_allowed(&guard.persisted, &contact_id, &ref_id, &source_kind.clone().unwrap_or(PopupSourceKind::InstantPing)) { return; }
+                            let responder_name = contact_label(&guard.persisted, &contact_id, &responder_name);
                             let changed = devices::merge_peer_receipt(&mut guard.persisted, device_sync::NotificationReceipt {
                                 ref_id: ref_id.clone(), source_kind: source_kind.unwrap_or(PopupSourceKind::InstantPing), occurrence_key,
                                 status: ReceiptStatus::Acknowledged, timestamp_ms, snoozed_until_ms: None,
@@ -1783,6 +1805,7 @@ impl DearPingService {
                             snooze_minutes,
                         } => {
                             if !peer_receipt_allowed(&guard.persisted, &contact_id, &ref_id, &source_kind.clone().unwrap_or(PopupSourceKind::InstantPing)) { return; }
+                            let responder_name = contact_label(&guard.persisted, &contact_id, &responder_name);
                             let changed = devices::merge_peer_receipt(&mut guard.persisted, device_sync::NotificationReceipt {
                                 ref_id: ref_id.clone(), source_kind: source_kind.unwrap_or(PopupSourceKind::InstantPing), occurrence_key,
                                 status: ReceiptStatus::Snoozed, timestamp_ms: now_ms, snoozed_until_ms: Some(snoozed_until_ms),
@@ -1939,6 +1962,8 @@ fn build_room_state_for_contact(
         })
         .collect();
 
+    let (sender_custom_avatar_url, sender_animated_avatar_url) =
+        crate::validation::split_animated_avatar(&persisted.profile.custom_avatar_url);
     let snapshot = WireStateSnapshot {
         contact_approval: contact.request_approval.clone(),
         sender_user_id: Some(persisted.device_sync.user_id.clone()),
@@ -1948,7 +1973,8 @@ fn build_room_state_for_contact(
         sender_device_id: persisted.profile.device_id.clone(),
         sender_name: persisted.profile.display_name.clone(),
         sender_avatar_id: persisted.profile.avatar_id.clone(),
-        sender_custom_avatar_url: persisted.profile.custom_avatar_url.clone(),
+        sender_custom_avatar_url,
+        sender_animated_avatar_url,
         sender_dnd_enabled: persisted.preferences.dnd_enabled,
         reminders,
         recent_pings,
@@ -1968,13 +1994,61 @@ fn peer_receipt_allowed(state: &PersistedState, contact_id: &str, ref_id: &str, 
     }
 }
 
+/// Resolve the user's remark first, then the nickname shared by the peer.
+fn contact_label(state: &PersistedState, contact_id: &str, fallback: &str) -> String {
+    state.contacts.iter().find(|c| c.id == contact_id && !c.is_self)
+        .filter(|c| c.name_is_remark || c.peer_nickname.is_some())
+        .map(|c| c.name.trim()).filter(|name| !name.is_empty())
+        .map_or_else(|| fallback.to_string(), str::to_string)
+}
+
+fn remember_contact_nickname(state: &mut PersistedState, contact_id: &str, name: &str, updated_at_ms: i64, now_ms: i64) {
+    let cutoff = now_ms.saturating_add(MAX_NICKNAME_CLOCK_SKEW_MS);
+    if updated_at_ms > cutoff { return; }
+    let Some(contact) = state.contacts.iter_mut().find(|c| c.id == contact_id && !c.is_self) else { return; };
+    if let Some(previous) = &mut contact.peer_nickname {
+        if previous.updated_at_ms > cutoff { previous.updated_at_ms = i64::MIN; }
+    }
+    if contact.remember_nickname(name, updated_at_ms) {
+        let label = contact.name.clone();
+        relabel_incoming(state, contact_id, &label);
+    }
+}
+
+/// Stored incoming reminders and pings follow the contact's effective name.
+fn relabel_incoming(state: &mut PersistedState, contact_id: &str, name: &str) {
+    for r in state.reminders.iter_mut().filter(|r| r.direction == MessageDirection::Incoming && r.target_contact_id == contact_id) {
+        r.sender_name = name.to_string();
+    }
+    for p in state.instant_pings.iter_mut().filter(|p| p.direction == MessageDirection::Incoming && p.target_contact_id == contact_id) {
+        p.sender_name = name.to_string();
+    }
+    for popup in state.pending_popups.iter_mut().filter(|p| p.origin_contact_id.as_deref() == Some(contact_id)) {
+        match popup.source_kind {
+            PopupSourceKind::InstantPing => {
+                popup.sender_name = name.to_string();
+                popup.header_label = if popup.is_snooze_followup {
+                    format!("来自 {name} · 稍后提醒")
+                } else {
+                    format!("来自 {name}")
+                };
+            }
+            PopupSourceKind::ScheduledReminder => popup.sender_name = name.to_string(),
+            _ => {}
+        }
+    }
+}
+
 fn build_profile_live_event(persisted: &PersistedState, now_ms: i64) -> WireLiveEvent {
+    let (sender_custom_avatar_url, sender_animated_avatar_url) =
+        crate::validation::split_animated_avatar(&persisted.profile.custom_avatar_url);
     WireLiveEvent::ProfileUpdated {
         sender_user_id: Some(persisted.device_sync.user_id.clone()),
         sender_device_id: persisted.profile.device_id.clone(),
         sender_name: persisted.profile.display_name.clone(),
         sender_avatar_id: persisted.profile.avatar_id.clone(),
-        sender_custom_avatar_url: persisted.profile.custom_avatar_url.clone(),
+        sender_custom_avatar_url,
+        sender_animated_avatar_url,
         sender_dnd_enabled: persisted.preferences.dnd_enabled,
         updated_at_ms: now_ms,
     }
@@ -2294,6 +2368,7 @@ mod tests {
                 sender_name: "老公".to_string(),
                 sender_avatar_id: "shiba_cute".to_string(),
                 sender_custom_avatar_url: None,
+                sender_animated_avatar_url: None,
                 ping: WireInstantPing {
                     id: "ping-dnd-1".to_string(),
                     content: "晚安".to_string(),
@@ -2304,6 +2379,12 @@ mod tests {
         let after_ping = svc.get_snapshot();
         assert!(after_ping.active_popup.is_none());
         assert_eq!(after_ping.instant_pings.len(), 1);
+        // Incoming pings carry my remark for the contact, not the nickname the peer publishes.
+        assert_eq!(after_ping.instant_pings[0].sender_name, "Peer");
+        assert_eq!(after_ping.history[0].peer_name, "Peer");
+        svc.upsert_contact(UpsertContactInput { id: Some("partner-default".into()), name: "宝宝".into(), relation: RelationKind::Partner,
+            avatar_id: "boy_beanie".into(), custom_avatar_url: None, pairing_secret: "test-profile-room".into() }).unwrap();
+        assert_eq!(svc.get_snapshot().instant_pings[0].sender_name, "宝宝");
 
         // Live ProfileUpdated updates partner avatar & remote DND flag
         svc.handle_sync_inbound(SyncInbound::LiveEvent {
@@ -2315,6 +2396,7 @@ mod tests {
                 sender_name: "老公".to_string(),
                 sender_avatar_id: "cat_peach".to_string(),
                 sender_custom_avatar_url: Some("data:image/png;base64,YQ==".to_string()),
+                sender_animated_avatar_url: None,
                 sender_dnd_enabled: true,
                 updated_at_ms: Utc::now().timestamp_millis(),
             },
@@ -2337,6 +2419,40 @@ mod tests {
         let preview = svc.trigger_preview_popup(None);
         assert!(preview.is_preview);
         assert!(!preview.auto_expand);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif_avatars_reach_new_peers_without_breaking_old_ones() {
+        let dir = std::env::temp_dir().join(format!("dearping-gif-{}", uuid::Uuid::new_v4()));
+        let svc = DearPingService::new(Arc::new(JsonFileStore::new(dir.join("state.json"))), Arc::new(NoopSyncTransport)).unwrap();
+        svc.upsert_contact(UpsertContactInput { id: Some("partner-default".into()), name: "Peer".into(), relation: RelationKind::Partner,
+            avatar_id: "boy_beanie".into(), custom_avatar_url: None, pairing_secret: "test-gif-room".into() }).unwrap();
+        let gif = "data:image/gif;base64,R0lGODlhAQABAAAAACw=".to_string();
+        svc.update_profile(UpdateProfileInput { display_name: "我".into(), avatar_id: "custom".into(), custom_avatar_url: Some(gif.clone()) }).unwrap();
+
+        // Outgoing: the legacy field stays empty, which peers without GIF support accept.
+        let (_, wire) = build_room_state_for_contact(&svc.inner.lock().unwrap().persisted, "partner-default").unwrap();
+        let json = serde_json::to_value(&wire).unwrap();
+        assert!(json["sender_custom_avatar_url"].is_null());
+        assert_eq!(json["sender_animated_avatar_url"], gif.as_str());
+        let profile = serde_json::to_value(build_profile_live_event(&svc.inner.lock().unwrap().persisted, 0)).unwrap();
+        assert!(profile["sender_custom_avatar_url"].is_null());
+        assert_eq!(profile["sender_animated_avatar_url"], gif.as_str());
+
+        // Incoming: the animated field becomes the contact's avatar.
+        svc.handle_sync_inbound(SyncInbound::LiveEvent {
+            room_id: derive_room_keys("test-gif-room").unwrap().room_id,
+            contact_id: "partner-default".to_string(),
+            event: WireLiveEvent::ProfileUpdated {
+                sender_user_id: None, sender_device_id: "peer-dev".into(), sender_name: "Peer".into(),
+                sender_avatar_id: "custom".into(), sender_custom_avatar_url: None, sender_animated_avatar_url: Some(gif.clone()),
+                sender_dnd_enabled: false, updated_at_ms: Utc::now().timestamp_millis(),
+            },
+        });
+        let partner = svc.get_snapshot().contacts.into_iter().find(|c| c.id == "partner-default").unwrap();
+        assert_eq!(partner.custom_avatar_url, Some(gif));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2371,6 +2487,7 @@ mod tests {
                 sender_name: "老公".to_string(),
                 sender_avatar_id: "boy_beanie".to_string(),
                 sender_custom_avatar_url: None,
+                sender_animated_avatar_url: None,
                 sender_dnd_enabled: false,
                 reminders: Vec::new(),
                 recent_pings: vec![
@@ -2397,6 +2514,8 @@ mod tests {
         assert_eq!(first.id, "offline-1");
         assert_eq!(first.created_at_ms, three_days_ago);
         assert_eq!(first.queued_remaining, 1);
+        assert_eq!(first.sender_name, "Peer");
+        assert_eq!(first.header_label, "来自 Peer");
 
         // Acknowledge first -> second pops immediately with queued_remaining == 0
         svc.acknowledge_popup().unwrap();

@@ -49,6 +49,9 @@ pub struct WireStateSnapshot {
     pub sender_avatar_id: String,
     #[serde(default)]
     pub sender_custom_avatar_url: Option<String>,
+    /// GIF avatar; `sender_custom_avatar_url` then stays empty for peers without GIF support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_animated_avatar_url: Option<String>,
     #[serde(default)]
     pub sender_dnd_enabled: bool,
     pub reminders: Vec<WireReminder>,
@@ -67,6 +70,9 @@ pub enum WireLiveEvent {
         sender_avatar_id: String,
         #[serde(default)]
         sender_custom_avatar_url: Option<String>,
+        /// GIF avatar; `sender_custom_avatar_url` then stays empty for peers without GIF support.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_animated_avatar_url: Option<String>,
         ping: WireInstantPing,
     },
     ProfileUpdated {
@@ -77,6 +83,9 @@ pub enum WireLiveEvent {
         sender_avatar_id: String,
         #[serde(default)]
         sender_custom_avatar_url: Option<String>,
+        /// GIF avatar; `sender_custom_avatar_url` then stays empty for peers without GIF support.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_animated_avatar_url: Option<String>,
         #[serde(default)]
         sender_dnd_enabled: bool,
         updated_at_ms: i64,
@@ -106,6 +115,28 @@ pub enum WireLiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snooze_minutes: Option<i64>,
     },
+}
+
+impl WireStateSnapshot {
+    /// Folds a received GIF avatar into `sender_custom_avatar_url`.
+    pub fn with_animated_avatar(mut self) -> Self {
+        self.sender_custom_avatar_url = crate::validation::join_animated_avatar(
+            self.sender_custom_avatar_url.take(), self.sender_animated_avatar_url.take());
+        self
+    }
+}
+
+impl WireLiveEvent {
+    /// Folds a received GIF avatar into `sender_custom_avatar_url`.
+    pub fn with_animated_avatar(mut self) -> Self {
+        if let WireLiveEvent::InstantPing { sender_custom_avatar_url, sender_animated_avatar_url, .. }
+            | WireLiveEvent::ProfileUpdated { sender_custom_avatar_url, sender_animated_avatar_url, .. } = &mut self
+        {
+            *sender_custom_avatar_url = crate::validation::join_animated_avatar(
+                sender_custom_avatar_url.take(), sender_animated_avatar_url.take());
+        }
+        self
+    }
 }
 
 /// Only sealed data may travel through the publicly discoverable friend inbox.

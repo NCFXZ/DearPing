@@ -71,7 +71,7 @@ pub fn set_popup_input_region(
     region: PopupInputRegion,
 ) -> Result<(), String> {
     if window.label() != "popup" { return Err("Popup input geometry belongs to the popup window".into()); }
-    if state.adapter.platform_name() != "macos" { return Ok(()); }
+    if !crate::uses_reference_popup(&*state.adapter) { return Ok(()); }
     // This canvas is configured non-resizable. Read its logical config rather
     // than round-trip to WindowServer twice for every animation sample.
     let config = window.app_handle().config();
@@ -89,7 +89,7 @@ pub fn present_next_pending_popup(
     state: State<'_, SharedAppState>,
     expected: dearping_core::domain::NotificationRef,
 ) -> Result<bool, String> {
-    if state.adapter.platform_name() != "macos" { return Ok(false); }
+    if !crate::uses_reference_popup(&*state.adapter) { return Ok(false); }
     state.service.present_next_pending_popup(expected)
 }
 
@@ -177,8 +177,12 @@ pub fn send_contact_request(
 }
 
 #[tauri::command]
-pub fn accept_contact_request(state: State<'_, SharedAppState>, request_id: String) -> Result<AppStateSnapshot, String> {
-    state.service.accept_contact_request(&request_id)
+pub fn accept_contact_request(
+    state: State<'_, SharedAppState>,
+    request_id: String,
+    name: Option<String>,
+) -> Result<AppStateSnapshot, String> {
+    state.service.accept_contact_request_as(&request_id, name.as_deref())
 }
 
 #[tauri::command]

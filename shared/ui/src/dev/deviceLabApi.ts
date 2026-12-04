@@ -52,7 +52,7 @@ export function withDeviceLab<T extends object>(base: T): T {
     deleteHistory: ["delete_history", ["id"]],
     updateProfile: ["update_profile", ["input"]], upsertContact: ["upsert_contact", ["input"]], deleteContact: ["delete_contact", ["id"]],
     generatePairingCode: ["generate_pairing_code", []],
-    sendContactRequest: ["send_contact_request", ["input"]], acceptContactRequest: ["accept_contact_request", ["requestId"]],
+    sendContactRequest: ["send_contact_request", ["input"]], acceptContactRequest: ["accept_contact_request", ["requestId", "name"]],
     ignoreContactRequest: ["ignore_contact_request", ["requestId"]], resetFriendCode: ["reset_friend_code", []], updatePreferences: ["update_preferences", ["preferences"]],
     patchPreferences: ["patch_preferences", ["patch"]],
     setAutostartEnabled: ["set_autostart_enabled", ["enabled"]], previewPopup: ["preview_popup", ["reminderId"]],

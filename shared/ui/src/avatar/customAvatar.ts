@@ -1,10 +1,13 @@
-const AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
+const GIF_TYPE = "image/gif";
+const AVATAR_TYPES = new Set(["image/png", "image/jpeg", "image/webp", GIF_TYPE]);
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const AVATAR_SIZE = 512;
 const MAX_IMAGE_PIXELS = 40_000_000;
 const MAX_AVATAR_SOURCE_LENGTH = 512 * 1024;
+/** Re-encoding would drop the animation, so a GIF is kept as uploaded and must fit the synced bound. */
+export const MAX_GIF_BYTES = Math.floor((MAX_AVATAR_SOURCE_LENGTH - `data:${GIF_TYPE};base64,`.length) / 4) * 3;
 
-export type AvatarUploadFailure = "unsupported" | "tooLarge" | "unreadable";
+export type AvatarUploadFailure = "unsupported" | "tooLarge" | "gifTooLarge" | "unreadable";
 export class AvatarUploadError extends Error {
   readonly reason: AvatarUploadFailure;
   constructor(reason: AvatarUploadFailure) { super(reason); this.reason = reason; }
@@ -44,6 +47,9 @@ export function avatarImageDimensions(bytes: Uint8Array, type: string): { width:
       width = (bytes[26] + bytes[27] * 256) & 0x3fff;
       height = (bytes[28] + bytes[29] * 256) & 0x3fff;
     }
+  } else if (type === "gif" && bytes.length >= 10 && (ascii(0, "GIF87a") || ascii(0, "GIF89a"))) {
+    width = bytes[6] + bytes[7] * 256;
+    height = bytes[8] + bytes[9] * 256;
   }
   return width > 0 && height > 0 && width * height <= MAX_IMAGE_PIXELS ? { width, height } : null;
 }
@@ -51,7 +57,7 @@ export function avatarImageDimensions(bytes: Uint8Array, type: string): { width:
 /** Only bounded embedded rasters with a matching image header are decoded. */
 export function customAvatarSource(value?: string | null): string | null {
   if (typeof value !== "string" || value.length > MAX_AVATAR_SOURCE_LENGTH) return null;
-  const match = /^data:image\/(png|jpeg|webp);base64,([a-z\d+/]+={0,2})$/i.exec(value);
+  const match = /^data:image\/(png|jpeg|webp|gif);base64,([a-z\d+/]+={0,2})$/i.exec(value);
   if (!match) return null;
   try {
     const bytes = Uint8Array.from(atob(match[2]), char => char.charCodeAt(0));
@@ -62,10 +68,18 @@ export function customAvatarSource(value?: string | null): string | null {
 export function validateAvatarFile(file: Pick<File, "type" | "size">): void {
   if (!AVATAR_TYPES.has(file.type)) throw new AvatarUploadError("unsupported");
   if (file.size > MAX_FILE_BYTES) throw new AvatarUploadError("tooLarge");
+  if (file.type === GIF_TYPE && file.size > MAX_GIF_BYTES) throw new AvatarUploadError("gifTooLarge");
   if (!file.size) throw new AvatarUploadError("unreadable");
 }
 
-/** Decode locally, crop the centre square, and keep the persisted/synced image small. */
+function base64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(binary);
+}
+
+/** Decode locally, crop the centre square, and keep the persisted/synced image small.
+ *  GIFs keep their original bytes (and animation); the avatar frame covers the centre square. */
 export async function prepareCustomAvatar(file: File): Promise<string> {
   validateAvatarFile(file);
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -81,6 +95,7 @@ export async function prepareCustomAvatar(file: File): Promise<string> {
     if (!image.naturalWidth || !image.naturalHeight || image.naturalWidth * image.naturalHeight > MAX_IMAGE_PIXELS) {
       throw new AvatarUploadError("unreadable");
     }
+    if (file.type === GIF_TYPE) return `data:${GIF_TYPE};base64,${base64(bytes)}`;
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = AVATAR_SIZE;
     const ctx = canvas.getContext("2d");

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { version as previewVersion } from "../package.json";
 import { withDeviceLab } from "./dev/deviceLabApi";
 import type {
   AppPreferences,
@@ -83,7 +84,7 @@ const mockState: AppStateSnapshot = {
     display_name: "CR",
     avatar_id: "girl_warm",
     custom_avatar_url: null,
-    friend_code: "DPF-8K2M-Q7XA-4HNP",
+    friend_code: "DPF2-" + "8A90F72C6BE4213D".repeat(4),
   },
   contacts: [
     {
@@ -111,6 +112,7 @@ const mockState: AppStateSnapshot = {
     {
       id: "family-mom",
       name: "妈妈",
+      peer_nickname: { name: "妈妈", updated_at_ms: 0 },
       relation: "family",
       avatar_id: "family_elder",
       custom_avatar_url: null,
@@ -122,6 +124,7 @@ const mockState: AppStateSnapshot = {
     {
       id: "friend-yu",
       name: "小宇",
+      peer_nickname: { name: "小宇", updated_at_ms: 0 },
       relation: "friend",
       avatar_id: "bestie_star",
       custom_avatar_url: null,
@@ -155,10 +158,10 @@ const mockState: AppStateSnapshot = {
     hide_popup_when_screen_sharing: true,
     auto_download_updates: true,
   },
-  app_version: "1.1.0",
+  app_version: previewVersion,
   update_status: {
     state: "idle",
-    current_version: "1.1.0",
+    current_version: previewVersion,
     latest_version: null,
     release_notes: null,
     release_url: "https://github.com/NCFXZ/DearPing/releases/latest",
@@ -186,18 +189,15 @@ const mockState: AppStateSnapshot = {
 };
 
 function previewFriendCode(): string {
-  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const pick = () => Array.from({ length: 4 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
-  return `DPF-${pick()}-${pick()}-${pick()}`;
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  bytes[31] &= 0x7f;
+  return "DPF2-" + Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase();
 }
 
-/** 与 core 的 normalize_friend_code 一致：忽略大小写、空格与连字符 */
+/** 预览接受完整的 DPF2 地址，统一大小写及分隔符。 */
 function normalizePreviewFriendCode(raw: string): string | null {
   const compact = raw.replace(/[\s-]/g, "").toUpperCase();
-  if (!compact.startsWith("DPF")) return null;
-  const body = compact.slice(3);
-  if (!/^[A-HJ-NP-Z2-9]{12}$/.test(body)) return null;
-  return `DPF-${body.slice(0, 4)}-${body.slice(4, 8)}-${body.slice(8)}`;
+  return /^DPF2[0-9A-F]{64}$/.test(compact) ? "DPF2-" + compact.slice(4) : null;
 }
 
 const previewStateListeners = new Set<(state: AppStateSnapshot) => void>();
@@ -608,17 +608,19 @@ const baseApi = {
 
   async upsertContact(input: UpsertContactInput): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
+      const name = input.name.trim();
       if (input.id) {
         const existing = mockState.contacts.find((c) => c.id === input.id);
         if (existing) {
-          existing.name = input.name.trim();
+          existing.name_is_remark = Boolean(name);
+          existing.name = name || existing.peer_nickname?.name || "TA";
           existing.relation = input.relation;
           existing.pairing_secret = input.pairing_secret.trim();
         }
       } else {
         mockState.contacts.push({
           id: `preview-contact-${Date.now()}`,
-          name: input.name.trim(),
+          name,
           relation: input.relation,
           avatar_id: input.avatar_id || defaultAvatarForRelation(input.relation),
           custom_avatar_url: null,
@@ -650,8 +652,10 @@ const baseApi = {
       if (code === mockState.profile.friend_code) throw "own_friend_code";
       const pending = { request_id: `preview-out-${Date.now()}`, friend_code: code, sent_at_ms: Date.now() };
       const existing = input.contact_id ? mockState.contacts.find((c) => c.id === input.contact_id) : undefined;
+      const name = input.name.trim();
       if (existing) {
-        existing.name = input.name.trim();
+        existing.name_is_remark = Boolean(name);
+        existing.name = name || existing.peer_nickname?.name || "TA";
         existing.relation = input.relation;
         existing.pairing_secret ||= `DP-REQ-PREVIEW-${Date.now()}`;
         existing.pending_request = pending;
@@ -659,7 +663,8 @@ const baseApi = {
       } else {
         mockState.contacts.push({
           id: `preview-contact-${Date.now()}`,
-          name: input.name.trim(),
+          name: name || "TA",
+          name_is_remark: Boolean(name),
           relation: input.relation,
           avatar_id: defaultAvatarForRelation(input.relation),
           custom_avatar_url: null,
@@ -675,14 +680,18 @@ const baseApi = {
     return invoke<AppStateSnapshot>("send_contact_request", { input });
   },
 
-  async acceptContactRequest(requestId: string): Promise<AppStateSnapshot> {
+  /** `name` is the remark for the new contact; blank keeps the requester's own name. */
+  async acceptContactRequest(requestId: string, name?: string): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const req = mockState.contact_requests.find((r) => r.id === requestId);
       if (!req) throw "friend_request_not_found";
+      const remark = name?.trim();
       mockState.contact_requests = mockState.contact_requests.filter((r) => r.id !== requestId);
       mockState.contacts.push({
         id: `preview-contact-${Date.now()}`,
-        name: req.sender_name,
+        name: remark || req.sender_name,
+        name_is_remark: Boolean(remark),
+        peer_nickname: { name: req.sender_name, updated_at_ms: 0 },
         relation: req.relation,
         avatar_id: req.sender_avatar_id,
         custom_avatar_url: req.sender_custom_avatar_url ?? null,
@@ -693,7 +702,7 @@ const baseApi = {
       });
       return emitPreviewState();
     }
-    return invoke<AppStateSnapshot>("accept_contact_request", { requestId });
+    return invoke<AppStateSnapshot>("accept_contact_request", { requestId, name: name ?? null });
   },
 
   async ignoreContactRequest(requestId: string): Promise<AppStateSnapshot> {

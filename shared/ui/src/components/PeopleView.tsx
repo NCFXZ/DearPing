@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import { isComposingKey } from "../utils/keyboard";
 import type { AppStateSnapshot, BannerToast } from "../types";
+import { isComposingKey } from "../utils/keyboard";
 import { useFlip, usePresenceList } from "../utils/motion";
 import { avatarDisplayName, CharacterAvatar } from "./Avatars";
 import { ConfirmSheet } from "./ConfirmSheet";
@@ -22,8 +22,7 @@ interface PeopleViewProps {
   onOpenContact: (contactId: string | null) => void;
   onOpenAvatarEditor: () => void;
   onStateUpdated: (next: AppStateSnapshot) => void;
-  /** 「我的形象」昵称是否有未保存修改 */
-  onDirtyChange?: (dirty: boolean) => void;
+  onDirtyChange: (dirty: boolean) => void;
   /** 当前页面是否处于前台活跃态（退场过渡期间关闭角色实时动画） */
   active?: boolean;
 }
@@ -42,22 +41,25 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
 }) => {
   const { t, localizeError } = useI18n();
   const [myName, setMyName] = useState(state.profile.display_name);
-  const [saving, setSaving] = useState(false);
-  const lastSyncedNameRef = useRef(state.profile.display_name);
-
-  useEffect(() => {
-    const prevSynced = lastSyncedNameRef.current;
-    if (prevSynced === state.profile.display_name) return;
-    lastSyncedNameRef.current = state.profile.display_name;
-    setMyName((cur) =>
-      cur.trim() === prevSynced.trim() ? state.profile.display_name : cur
-    );
-  }, [state.profile.display_name]);
-
+  const [savingProfile, setSavingProfile] = useState(false);
+  const lastSyncedName = useRef(state.profile.display_name);
+  const mounted = useRef(false);
   const nameDirty = myName.trim() !== state.profile.display_name.trim();
+
   useEffect(() => {
-    onDirtyChange?.(nameDirty && !saving);
-  }, [nameDirty, saving, onDirtyChange]);
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  useEffect(() => {
+    const previous = lastSyncedName.current;
+    lastSyncedName.current = state.profile.display_name;
+    setMyName((current) =>
+      tab === "contacts" || current.trim() === previous.trim() ? state.profile.display_name : current
+    );
+  }, [state.profile.display_name, tab]);
+  useEffect(() => {
+    onDirtyChange(tab === "profile" && nameDirty && !savingProfile);
+  }, [tab, nameDirty, savingProfile, onDirtyChange]);
 
   const remoteContacts = state.contacts.filter((c) => !c.is_self);
   // 收到的请求单独成组置顶（需要处理）；自己发出的请求留在列表里标「等待对方同意」
@@ -77,19 +79,20 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [busyRequest, setBusyRequest] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [tabDir, setTabDir] = useState<-1 | 0 | 1>(0);
+  const [tabMotion, setTabMotion] = useState({ tab, initial: true });
+  if (tabMotion.tab !== tab) setTabMotion({ tab, initial: false });
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1800);
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  const handleRequest = async (id: string, accept: boolean, name: string) => {
+  const handleRequest = async (id: string, accept: boolean, nickname: string) => {
     setBusyRequest(id);
     try {
       const next = accept ? await api.acceptContactRequest(id) : await api.ignoreContactRequest(id);
       onStateUpdated(next);
-      if (accept) onToast({ title: t.friends.added(name) });
+      if (accept) onToast({ title: t.friends.added(nickname) });
     } catch (err) {
       onToast({ title: localizeError(err, t.feedbackUpdateFailed), variant: "error" });
     } finally {
@@ -116,40 +119,36 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     }
   };
 
-  const handleSwitchTab = (next: PeopleTab) => {
-    if (next !== tab) setTabDir(next === "profile" ? 1 : -1);
-    onToast(null);
-    onTabChange(next);
-  };
-
-  const tabSlideClass =
-    tabDir === 1 ? " dp-tab-slide-next" : tabDir === -1 ? " dp-tab-slide-prev" : "";
-
   const handleSaveProfile = async () => {
-    setSaving(true);
+    const displayName = myName.trim();
+    if (!displayName || !nameDirty || savingProfile) return;
+    setSavingProfile(true);
     try {
       const next = await api.updateProfile({
-        display_name: myName,
+        display_name: displayName,
         avatar_id: state.profile.avatar_id,
         custom_avatar_url: state.profile.custom_avatar_url ?? null,
       });
-      lastSyncedNameRef.current = next.profile.display_name;
-      onStateUpdated(next);
+      if (!mounted.current) return;
       setMyName(next.profile.display_name);
+      onStateUpdated(next);
       onToast({ title: t.feedbackProfileUpdated });
     } catch (err) {
-      onToast({ title: localizeError(err, t.feedbackUpdateFailed), variant: "error" });
+      if (mounted.current) onToast({ title: localizeError(err, t.feedbackUpdateFailed), variant: "error" });
     } finally {
-      setSaving(false);
+      if (mounted.current) setSavingProfile(false);
     }
   };
+
+  const tabSlideClass = tabMotion.initial ? "" : tab === "profile" ? " dp-tab-slide-next" : " dp-tab-slide-prev";
 
   return (
     <div className="dp-settings-view">
       <SegmentedPill
         className="dp-segment-2"
         value={tab}
-        onChange={handleSwitchTab}
+        onChange={(next) => { if (next !== tab) onTabChange(next); }}
+        disabled={savingProfile}
         options={[
           { value: "contacts", label: t.tabContacts },
           { value: "profile", label: t.tabProfile },
@@ -341,7 +340,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                   {t.peerPopupPreviewLabel}
                 </div>
                 <div className="dp-profile-preview-title">
-                  {t.fromPeer(myName.trim() || t.relations.self_user)}
+                  {t.fromPeer(t.relations.self_user)}
                 </div>
               </div>
               <button
@@ -358,13 +357,11 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
               <input
                 id="dp-my-name"
                 className="dp-text-input"
-                disabled={saving}
+                disabled={savingProfile}
                 value={myName}
                 onChange={(e) => setMyName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !isComposingKey(e.nativeEvent) && nameDirty && myName.trim()) {
-                    void handleSaveProfile();
-                  }
+                  if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) void handleSaveProfile();
                 }}
                 placeholder={t.myNicknamePlaceholder}
                 maxLength={16}
@@ -391,11 +388,11 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       </div>
 
       {tab === "profile" && (
-        <div className={`dp-settings-footer${tabDir !== 0 ? " dp-footer-fade" : ""}`}>
+        <div className={tabMotion.initial ? "dp-settings-footer" : "dp-settings-footer dp-footer-fade"}>
           <button
             type="button"
             className="dp-primary-btn"
-            disabled={!myName.trim() || !nameDirty || saving}
+            disabled={!myName.trim() || !nameDirty || savingProfile}
             onClick={() => void handleSaveProfile()}
           >
             {t.saveProfile}
@@ -412,6 +409,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
         onCancel={() => setConfirmReset(false)}
         onConfirm={() => void handleResetCode()}
       />
+
     </div>
   );
 };

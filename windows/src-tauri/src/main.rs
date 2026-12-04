@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod platform_windows;
+mod popup_native;
+mod tray_artwork;
 
 use std::sync::Arc;
 use dearping_core::platform::PlatformAdapter;

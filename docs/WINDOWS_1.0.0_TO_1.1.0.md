@@ -12,11 +12,11 @@
 
 1.0.0 已实现「现在／每天多时段／某天」、提醒编辑、历史与再次发送、未配对暂存、稍后与确认。已有 10 款人物角色、小白／小金毛、上传头像、最近三条消息、浅深主题以及简体、繁体、英文。它也已支持 DPF2 好友请求与明确同意、双向解除、DP-MY 我的设备、离线补发、跨设备已读和勿扰。以下章节描述这些功能的修订及 Windows 验证方法。
 
-该版的 X25519、HKDF-SHA256、AES-256-GCM 配对机制，以及旧短码失效迁移均已随 1.0.0 交付。1.0.0 还处理了每日时间回拨、临近午夜生成一次提醒、1–120 分钟稍后回执、自启落盘失败回滚和按资料目录的跨会话互斥。Windows 1.0.0 基线记录为 124 项 Rust、54 项前端测试。单独保存这次 Windows 1.1.0 的实际结果。[好友协议](SECURE_PAIRING_PROTOCOL.md) · [设备同步](shared/core/DEVICE_SYNC.md) · [1.0.0 验收](RELEASE_VALIDATION.md)
+该版的 X25519、HKDF-SHA256、AES-256-GCM 配对机制，以及旧短码失效迁移均已随 1.0.0 交付。1.0.0 还处理了每日时间回拨、临近午夜生成一次提醒、1–120 分钟稍后回执、自启落盘失败回滚和按资料目录的跨会话互斥。Windows 1.0.0 基线记录为 124 项 Rust、54 项前端测试。单独保存这次 Windows 1.1.0 的实际结果。[好友协议](SECURE_PAIRING_PROTOCOL.md) · [设备同步](../shared/core/DEVICE_SYNC.md) · [1.0.0 验收](RELEASE_VALIDATION.md)
 
 ## 2. 主窗口与视觉差异
 
-设计对照使用 418×534 逻辑画布、366×482 可见卡片、16px 内容边线。Windows 原生 `tauri.conf.json` 配置 **366×482**，适配器返回 `native_window_frame: true`，卡片铺满客户区，圆角和阴影交给 DWM。Mac 的 418×534 画布左右留 26、顶 0、底 52。418×534 的浏览器自绘 Windows 预览上下各留 26。截图时先注明原生还是预览、DPI 和实际客户区。[设计规范 §2、§9、§10、§14](UI设计规范.md) · [Windows 配置](windows/src-tauri/tauri.conf.json) · [Win32 适配](windows/src-tauri/src/platform_windows.rs)
+设计对照使用 418×534 逻辑画布、366×482 可见卡片、16px 内容边线。Windows 原生 `tauri.conf.json` 配置 **366×482**，适配器返回 `native_window_frame: true`，卡片铺满客户区，圆角和阴影交给 DWM。Mac 的 418×534 画布左右留 26、顶 0、底 52。418×534 的浏览器自绘 Windows 预览上下各留 26。截图时先注明原生还是预览、DPI 和实际客户区。[设计规范 §2、§9、§10、§14](UI设计规范.md) · [Windows 配置](../windows/src-tauri/tauri.conf.json) · [Win32 适配](../windows/src-tauri/src/platform_windows.rs)
 
 | 部位 | 1.1.0 共享行为 | Windows 操作与通过条件 |
 | --- | --- | --- |
@@ -37,7 +37,7 @@
 | 队列和身份 | 消息 ID 加发生时段 `occurrence_key` 区分同一每日提醒的多个时间槽。旧确认、稍后和延迟隐藏动作须对应当前通知。A 展开时到达 B，确认 A 后 B 可操作。对 A 的迟到动作不影响 B。预览插入时保留原未读，处理预览后原通知再现。 |
 | 通知布局与提示 | 完整卡片用本地化剩余条数和相对时间区分发件人及队列，稍后菜单可翻转并处理外点。Windows 复验既有顶部置顶、任务栏隐藏和无激活行为。关闭自动展开时点击、鼠标移出、外点及连续来信均需按 Windows 实际策略验收。Mac 专属微鼓、相机安全区和原地换条见下节。 |
 | 人物、SVG 和自定义头像 | 人物图集缓存、底层静态图和同步首帧减少切换黑闪。生产 CSS 的 `ms` 与 `s` 都能解析。小金毛待机回到连续的 80 帧原循环，四条小动物待机／收件 SVG 各有静止资源。上传支持 PNG/JPEG/WebP，先核格式、大小和尺寸，解码失败用本地头像回退。 |
-| 角色验收 | 在「编辑形象」检查 10 款人物及两款小动物的选择、取消、完成、替换和缩略图。观察小金毛连续几个 60fps 循环的首尾。收件动作、减少动画及隐藏后停帧分别验证。选取损坏或超限的测试图片应有本地化反馈，重复失败不重试同一张坏图。[角色清单](shared/ui/src/assets/avatars/svg-companions/manifest.json) |
+| 角色验收 | 在「编辑形象」检查 10 款人物及两款小动物的选择、取消、完成、替换和缩略图。观察小金毛连续几个 60fps 循环的首尾。收件动作、减少动画及隐藏后停帧分别验证。选取损坏或超限的测试图片应有本地化反馈，重复失败不重试同一张坏图。[角色清单](../shared/ui/src/assets/avatars/svg-companions/manifest.json) |
 | 三语系统文案 | 简体、繁体、英文的词条结构、插值、设备错误、关系、角标及稍后时长均有测试。旧记录的「已设定」占位在缺少下次时间时，英文与繁体只显示对象，简体沿用历史原文。姓名中自带「 · 下次 」亦完整保留。验证 5／15／60 分钟、超过一天的时间、空态，以及英文不会把系统短语混入用户姓名、消息。 |
 | 手动预览 | 新增可缺省的 `is_default_preview`。个人头像页的内置示例使用「记得喝水！／記得喝水！／Remember to drink water!」。手动预览真实提醒或收到原话完全相同的用户消息，均保留原文。将应用设成英文，对照上述两个入口。 |
 | 中文输入法 | 发送、昵称保存及主窗 Esc 识别候选组合态，兼容 WebKit 最终候选键值 229。设备名自动保存等到组合结束。分别用微软拼音／繁体输入法按 Enter 选词、Esc 取消，检查候选时没有误发送、误退出或保存半个名称。选词后再按普通 Enter 应正常提交。 |
@@ -53,7 +53,7 @@
 | 托盘、系统偏好与 IPC | 新的 `PlatformAdapter` 生命周期、输入区域和可见性方法提供兼容默认实现。偏好与自启写盘脱离 UI 主线程。主题、语言／勿扰、屏幕共享副作用按变化字段处理。托盘鼠标按下／松开与失焦的状态协调，避免第二次点击刚关又开。 | Windows 使用原有 Win32 托盘、DWM 与焦点机制。测快点／长按、切应用、复制好友码、退回未保存表单。在开关快速切换和磁盘慢时验证托盘、自启注册表和重启后状态。 |
 | 更新器与版本 | 设置、检查更新和更新状态采用宿主版本。新代码仅接受高于当前版本且含本平台有效资产的稳定发行，其下载 URL 须与发行标签一致。Mac 在最近 100 个发行中择最高匹配版本。Windows 使用仓库 Latest。下载校验 GitHub 资产大小、SHA-256 及来源，替换失败保留已验证旧文件。 | 验证只有 DMG 的发行、当前版本、带有效 Windows NSIS 的发行，以及损坏／不完整缓存。Windows 1.0.0 的旧检查器可能看到更高版本号并提供发行页，因此同一轮只有 Mac 资产时宜暂留 1.0.0 为 GitHub Latest。Windows 1.1.0 安装包就绪后再验证旧客户端升级链。 |
 
-实现和故障用例可从 [存储](shared/core/src/storage.rs)、[服务与调度](shared/core/src/service.rs)、[设备合并](shared/core/src/service/devices.rs)、[对抗性回归](shared/core/src/service/adversarial_tests.rs)、[运行回归](shared/core/src/service/runtime_tests.rs)、[更新器](shared/core/src/updater.rs) 和 [共享桌面宿主](shared/tauri-core/src/lib.rs) 定位。
+实现和故障用例可从 [存储](../shared/core/src/storage.rs)、[服务与调度](../shared/core/src/service.rs)、[设备合并](../shared/core/src/service/devices.rs)、[对抗性回归](../shared/core/src/service/adversarial_tests.rs)、[运行回归](../shared/core/src/service/runtime_tests.rs)、[更新器](../shared/core/src/updater.rs) 和 [共享桌面宿主](../shared/tauri-core/src/lib.rs) 定位。
 
 ## 5. macOS 新增的能力与实机边界
 
@@ -64,13 +64,13 @@
 | SMAppService 登录启动和 Mac 资料锁。通知按系统主屏定位。Core Graphics 检查显示器镜像，macOS 系统 `screensharingd` 的活动远端观看者信号用于识别 Apple 屏幕共享。本机窗口录制和第三方会议分别验证。诊断入口先检查规范化资料路径并获得实例锁，六种拒绝路径已有原生回归。 | 使用 HKCU Run、自有资料互斥、RDP／presentation 模式和 `WDA_EXCLUDEFROMCAPTURE` 分别实测。普通扩展桌面在系统主屏显示，镜像始终隐藏，实际远程共享按用户的隐藏偏好处理。Windows 多屏与远程验收见 C14–C18。 |
 | macOS DMG 使用 660×280 逻辑窗口。蓝色箭头从 Finder 的真实 DearPing 应用图标指向 Applications 文件夹链接图标。暖灰底和白色圆角拖放区不含自定义文字。系统标题与两项文件名由 Finder 绘制，应用版本可在包名、元数据和发行页核对。 | Windows 保留 NSIS 安装、卸载、升级和注册表流程。Mac 的 AppKit、SMAppService、签名、公证、DMG 资源留在 `macos/`。 |
 
-**Windows 适配差距。** 共享 `position_popup_window` 已使用 Tauri 的 `primary_monitor()`。当前 Win32 适配器用 `SM_REMOTESESSION` 与 `SHQueryUserNotificationState` 报告远程、演示、忙碌或全屏状态。它沿用 `popup_privacy_state()` 的兼容默认值 `display_mirrored: false`，Windows 接手时须独立报告系统镜像拓扑并验证主屏变更。远程登录标志可能在观看者断开后保留，各种会议软件与窗口／桌面共享分别记录可观察信号。[平台契约](shared/core/src/platform.rs) · [Win32 状态检测](windows/src-tauri/src/platform_windows.rs)
+**Windows 适配差距。** 共享 `position_popup_window` 已使用 Tauri 的 `primary_monitor()`。当前 Win32 适配器用 `SM_REMOTESESSION` 与 `SHQueryUserNotificationState` 报告远程、演示、忙碌或全屏状态。它沿用 `popup_privacy_state()` 的兼容默认值 `display_mirrored: false`，Windows 接手时须独立报告系统镜像拓扑并验证主屏变更。远程登录标志可能在观看者断开后保留，各种会议软件与窗口／桌面共享分别记录可观察信号。[平台契约](../shared/core/src/platform.rs) · [Win32 状态检测](../windows/src-tauri/src/platform_windows.rs)
 
-Mac 本机实测内置刘海，其他尺寸和胶囊以运行时几何夹具验证。已知 DP-MAC-001 为点击墙纸进入「显示桌面」时的收回顿挫，返回后的操作和透明区域拖动已有单独结论。在 Windows 另测 Win+D 和恢复、睡眠／唤醒、实际会议共享、物理双机及长时间运行。[Mac 已知问题](macos/KNOWN_ISSUES.md) · [硬件验证范围](macos/SCREEN_COMPATIBILITY.md)
+Mac 本机实测内置刘海，其他尺寸和胶囊以运行时几何夹具验证。已知 DP-MAC-001 为点击墙纸进入「显示桌面」时的收回顿挫，返回后的操作和透明区域拖动已有单独结论。在 Windows 另测 Win+D 和恢复、睡眠／唤醒、实际会议共享、物理双机及长时间运行。[Mac 已知问题](../macos/KNOWN_ISSUES.md) · [硬件验证范围](../macos/SCREEN_COMPATIBILITY.md)
 
 ## 6. Windows 构建、覆盖升级、回退
 
-**版本与构建。** 在 Windows 工作树从这份共享源码开始。将 `windows/src-tauri/tauri.conf.json` 和 `windows/src-tauri/Cargo.toml` 的应用版本从 1.0.0 更新到 1.1.0，用 Cargo 刷新并审阅 `windows/src-tauri/Cargo.lock` 的 Windows 应用条目。共享内部 crate 自有版本。前端包为 1.1.0。保留 `com.dearping.app`、产品名、安装范围、数据路径和注册表项，以便安装程序找到旧版。记录实际构建提交和 WebView2 运行时版本。[Windows 打包入口](shared/ui/scripts/build-windows.mjs)
+**版本与构建。** 在 Windows 工作树从这份共享源码开始。将 `windows/src-tauri/tauri.conf.json` 和 `windows/src-tauri/Cargo.toml` 的应用版本从 1.0.0 更新到 1.1.0，用 Cargo 刷新并审阅 `windows/src-tauri/Cargo.lock` 的 Windows 应用条目。共享内部 crate 自有版本。前端包为 1.1.0。保留 `com.dearping.app`、产品名、安装范围、数据路径和注册表项，以便安装程序找到旧版。记录实际构建提交和 WebView2 运行时版本。[Windows 打包入口](../shared/ui/scripts/build-windows.mjs)
 
 在仓库根目录的 PowerShell 7 执行。准备 Node.js 22.18+、稳定版 Rust MSVC（依赖至少 Rust 1.85）、Visual Studio C++ Build Tools、Windows SDK、WebView2 及 Tauri 的 NSIS 构建工具。首次获取依赖需正常网络。
 
@@ -90,7 +90,7 @@ pwsh -NoProfile -File windows/tools/test-installed.ps1 -Version 1.1.0
 
 1. 在 Windows 测试账号或虚拟机先安装公开的 x64 1.0.0，建立有头像、偏好、联系人、定时、历史和未读项的测试资料。完成时退出包括托盘在内的所有实例，备份整个 `%APPDATA%\DearPing` 到当前用户私有目录。可记录文件哈希、记录数及公开 ID 供对照。该目录的 JSON 含明文密钥，不随截图、日志或发行资产上传。独立实例用测试子进程的 `APPDATA`、`LOCALAPPDATA` 和 `WEBVIEW2_USER_DATA_FOLDER` 隔离。Windows 适配器通过 APPDATA 确定路径。
 2. 在同一测试账号、安装范围和原路径运行 1.1.0 NSIS 覆盖安装。核对设置版本、联系人及原好友码、提醒和回执、头像、语言、勿扰、自启，以及旧未读恢复。确认两个实例争同一资料时只保留一个。再验证程序退出与重新登录。1.0.0 有效 DPF2 关系按原身份继续使用，无须批量重置好友码。
-3. 运行仓库的安装烟测，它检查 NSIS、30 秒进程存活、同资料互斥、卸载以及对自启项和资料的保留。该脚本会创建自己的最小化资料。上一步的真实 1.0.0→1.1.0 有数据覆盖升级须单独执行。[安装烟测](windows/tools/test-installed.ps1) · [卸载钩子](windows/src-tauri/installer-hooks.nsh)
+3. 运行仓库的安装烟测，它检查 NSIS、30 秒进程存活、同资料互斥、卸载以及对自启项和资料的保留。该脚本会创建自己的最小化资料。上一步的真实 1.0.0→1.1.0 有数据覆盖升级须单独执行。[安装烟测](../windows/tools/test-installed.ps1) · [卸载钩子](../windows/src-tauri/installer-hooks.nsh)
 4. 试回退时退出 1.1.0、备份其刚产生的数据，再使用 1.0.0 原安装包恢复程序。需要恢复升级前状态时才在私有测试资料目录恢复第 1 步备份。回退到旧快照会失去备份之后的修改。恢复后检查相同身份、资料、Run 项和旧未读。使用隔离测试账号或临时断网，可防止旧快照意外影响线上设备。
 
 **发布和验收。** 产物预期为 `windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`。核对版本资源、安装签名状态与哈希，附上匹配的发行源码提交。Windows 元数据若在 Mac 标签发布后提交，发行说明应另列 Windows 的构建提交、精确差异和校验和，保留原标签历史。两平台资产同处一页时保留原 DMG 及其摘要。Windows 下载后重新计算 SHA-256，并用 1.0.0 客户端验证实际取得 NSIS。[Windows 1.0.0 安装包与校验值](RELEASE_VALIDATION.md)
@@ -181,7 +181,7 @@ Get-AuthenticodeSignature -LiteralPath $setup
 - [ ] **C15 Windows 待验 · 更改主屏**。在系统设置切换主屏，再触发消息。新主屏独占通知。移除外屏后通知回到实际主屏，覆盖不同 DPI、左右排列及负坐标。
 - [ ] **C16 Windows 待验 · 镜像**。分别在「屏幕共享时隐藏」开启和关闭时切到「复制／镜像」并发消息，两次都应隐藏通知并保留未读。退出镜像后，仅在其他抑制条件也解除时恢复。
 - [ ] **C17 Windows 待验 · 远程共享**。单屏及扩展桌面分别开启 RDP、会议软件的整屏共享并从第二端观察。对每种软件记录名称、共享范围、系统可观测信号和实际结果。分别开关用户隐藏偏好，检查抑制和恢复，普通扩展不应产生同一判定。
-- [ ] **C18 Windows 待验 · 捕获可见性**。分别测试本应用窗口录制、其他应用窗口共享及整块显示器实际共享。记录本用户是否看到通知、远端是否捕获它，区分窗口排除与整屏共享抑制。[Win32 适配](windows/src-tauri/src/platform_windows.rs)
+- [ ] **C18 Windows 待验 · 捕获可见性**。分别测试本应用窗口录制、其他应用窗口共享及整块显示器实际共享。记录本用户是否看到通知、远端是否捕获它，区分窗口排除与整屏共享抑制。[Win32 适配](../windows/src-tauri/src/platform_windows.rs)
 
 ## 附录 D　本轮发布验证发现的问题与回归方法
 
@@ -205,5 +205,5 @@ Get-AuthenticodeSignature -LiteralPath $setup
 - [ ] **D18 原生测试的紧凑换条断言**。旧 `verify-quit.mjs` 要求 A 完全收回并回执后 B 再出现。规范第 54 次更新要求原地轻捏换条。修正测试为身份只换一次、两个未读保留、壳全程可见、不露完整内容并包住相机。最后一条关闭及退出仍须收回并回执。
 - [ ] **D19 焦点与截图时序**。原生焦点回归原先在系统提交键盘焦点前取样，现等待系统焦点稳定。Chromium 另有 22 个后台页节流导致未完成动画，在单活动页逐个复验同一断言已通过。Windows 记录可交互后的真实焦点、页面尺寸和系统是否节流。
 - [ ] **D20 尚待硬件验证**。Mac 的 DP-MAC-001 桌面墙纸触发收回顿挫仍保留。Windows 用 Win+D、实际扩展／镜像、会议远端、唤醒和多机跨平台实测，分别附上已观察与待测项。
-- [ ] **D21 状态文件和链接**。载入旧资料、收紧 Unix 权限时曾跟随 `state.json` 链接并修改目标权限，断链也可能被误认为首次启动并生成新身份。Mac 现在检查文件身份和硬链接数并以 `O_NOFOLLOW` 打开，Windows 分支使用 `FILE_FLAG_OPEN_REPARSE_POINT`。Windows 用隔离的正常旧资料、文件符号链接、断链、硬链接和目录联接复验。比对启动前后原文件内容和 ACL，确认异常路径不会被当作空资料启动或覆盖原身份。[状态文件与回归](shared/core/src/storage.rs)
+- [ ] **D21 状态文件和链接**。载入旧资料、收紧 Unix 权限时曾跟随 `state.json` 链接并修改目标权限，断链也可能被误认为首次启动并生成新身份。Mac 现在检查文件身份和硬链接数并以 `O_NOFOLLOW` 打开，Windows 分支使用 `FILE_FLAG_OPEN_REPARSE_POINT`。Windows 用隔离的正常旧资料、文件符号链接、断链、硬链接和目录联接复验。比对启动前后原文件内容和 ACL，确认异常路径不会被当作空资料启动或覆盖原身份。[状态文件与回归](../shared/core/src/storage.rs)
 - [ ] **D22 录制与共享断言**。旧烟测把录制应用自己的窗口视为正在远程观看，期望通知隐藏。新的 Mac 断言要求自有窗口本地录制期间保持可见，另用可控的活动观看者信号验证远程隐藏。远程登录会话标志在断开后可能保留。Windows 分别记录本地、对端和实际连接状态。

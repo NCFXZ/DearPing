@@ -8,8 +8,8 @@
 
 ```text
 请在 macOS 上接手 DearPing（心念）1.0.0 的原生适配，直接完成实现、实际测试与可安装产物。
-仓库：https://github.com/NCFXZ/DearPing 。先获取 main 和 v1.0.0，记录实际 commit，阅读根目录 MACOS_CODEX_HANDOFF.md 全文，再按其中清单执行。
-先读 AGENTS.md、UI设计规范.md、RELEASE_VALIDATION.md、SECURE_PAIRING_PROTOCOL.md 和 shared/core/DEVICE_SYNC.md。
+仓库为 https://github.com/NCFXZ/DearPing 。先获取 main 和 v1.0.0，记录实际 commit，阅读 docs/MACOS_CODEX_HANDOFF.md 全文，再按其中清单执行。
+先读 AGENTS.md、docs/UI设计规范.md、docs/RELEASE_VALIDATION.md、docs/SECURE_PAIRING_PROTOCOL.md 和 shared/core/DEVICE_SYNC.md。
 macos/ 目前只有说明文件；Windows 发行已获授权，windows/ 在 Mac 上严格只读，不覆盖 Windows 资产。
 复用 shared/core、shared/tauri-core 和 shared/ui，不复制业务代码、不重新设计 UI；新增密码依赖最低要求 Rust 1.85。
 保留 DPF2 公钥申请、私密 DP-MY 设备组、snooze_minutes 可选字段、未来默认日期、写盘失败完整回滚和现有已读/移除门禁。
@@ -24,7 +24,7 @@ macos/ 目前只有说明文件；Windows 发行已获授权，windows/ 在 Mac 
 
 ## 先阅读与边界
 
-1. 阅读根目录 `AGENTS.md`、`UI设计规范.md`、`PROGRESS.md`、`RELEASE_VALIDATION.md`、`SECURE_PAIRING_PROTOCOL.md`、`shared/core/DEVICE_SYNC.md`。最终验证以 `RELEASE_VALIDATION.md` 为准，其他测试文档中的旧计数只代表对应阶段。
+1. 阅读 `AGENTS.md`、`docs/UI设计规范.md`、`docs/PROGRESS.md`、`docs/RELEASE_VALIDATION.md`、`docs/SECURE_PAIRING_PROTOCOL.md` 和 `shared/core/DEVICE_SYNC.md`。最终验证以 `docs/RELEASE_VALIDATION.md` 为准，其他测试文档中的旧计数只代表对应阶段。
 2. **在 Mac 上 `windows/` 严格只读**。只读参考 Windows 宿主；实现放在 `macos/`，共用逻辑放在 `shared/`，变更记录放根目录。不要移动、删除或重写 Windows 文件，不覆盖其已发布安装包。
 3. 目前 `macos/` 仅有 README，**没有已完成的 Mac 原生宿主**。请创建 `macos/src-tauri/` 及必要构建配置，不把 Windows 宿主改名后直接交付。
 4. 保持精简改动、复用现有 UI 和协议。不要重新设计界面、捏脸、重生成图片或替换已认可的动画。UI 修改先遵循规范及 `shared/ui/src/styles.css` 的令牌、`components/Icons.tsx` 的图标。

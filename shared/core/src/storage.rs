@@ -33,7 +33,7 @@ impl JsonFileStore {
     }
 
     fn existing_state(&self) -> io::Result<Option<fs::Metadata>> {
-        match fs::symlink_metadata(&self.path) {
+        match retry_state_contention(|| fs::symlink_metadata(&self.path)) {
             Ok(metadata) => {
                 check_state_file(&metadata)?;
                 Ok(Some(metadata))
@@ -48,9 +48,18 @@ impl StateStore for JsonFileStore {
     fn load(&self) -> Result<PersistedState, StorageError> {
         // A concurrent save can atomically replace the directory entry between
         // lookup and open. Retry that race without following a replacement link.
+        let mut found_state = false;
         for _ in 0..16 {
-            let Some(entry) = self.existing_state()? else { return Ok(PersistedState::new_default()); };
-            let mut file = open_existing_state(&self.path)?;
+            let Some(entry) = self.existing_state()? else {
+                if found_state { continue; }
+                return Ok(PersistedState::new_default());
+            };
+            found_state = true;
+            let mut file = match retry_state_contention(|| open_existing_state(&self.path)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
             let opened = file.metadata()?;
             check_state_file(&opened)?;
             if !same_state_file(&entry, &opened) { continue; }
@@ -84,7 +93,7 @@ impl StateStore for JsonFileStore {
         let serialized = serde_json::to_string_pretty(state)?;
         // Earlier releases reused this slot. Unlink a leftover entry without
         // opening it, so its old contents and permissions cannot be reused.
-        match fs::remove_file(self.path.with_extension("json.tmp")) {
+        match retry_state_contention(|| fs::remove_file(self.path.with_extension("json.tmp"))) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -114,12 +123,41 @@ impl StateStore for JsonFileStore {
             temporary.sync_all()?;
             drop(temporary);
             // Only a complete private file may replace the last good state.
-            self.existing_state()?;
-            fs::rename(&tmp_path, &self.path)
+            retry_state_contention(|| {
+                // Recheck the name on every attempt while keeping the first complete
+                // temporary file untouched for an atomic replacement.
+                match fs::symlink_metadata(&self.path) {
+                    Ok(metadata) => check_state_file(&metadata)?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+                fs::rename(&tmp_path, &self.path)
+            })
         })();
         if result.is_err() { let _ = fs::remove_file(&tmp_path); }
         result.map_err(StorageError::Io)
     }
+}
+
+#[cfg(windows)]
+fn retry_state_contention<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    // On Windows, another reader or rename can transiently deny an atomic replacement.
+    // Never unlink the destination or fall back to copying when contention persists.
+    const DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 64];
+    for delay in DELAYS_MS {
+        match operation() {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
+#[cfg(not(windows))]
+fn retry_state_contention<T>(operation: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    operation()
 }
 
 fn check_state_file(metadata: &fs::Metadata) -> io::Result<()> {
@@ -267,6 +305,38 @@ mod tests {
         });
         let last = JsonFileStore::new(&path).load().unwrap();
         assert!(last.profile.display_name.ends_with("-24"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_temporarily_busy_state_file_can_be_replaced_without_losing_the_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("dearping-busy-{}", uuid::Uuid::new_v4()));
+        let store = JsonFileStore::new(dir.join("state.json"));
+        let mut state = PersistedState::new_default();
+        store.save(&state).unwrap();
+        const FILE_SHARE_READ_WRITE: u32 = 0x0000_0003;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(store.path())
+            .unwrap();
+        let old_name = state.profile.display_name.clone();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut contents = String::new();
+            let mut held = held;
+            held.read_to_string(&mut contents).unwrap();
+            assert_eq!(serde_json::from_str::<PersistedState>(&contents).unwrap().profile.display_name, old_name);
+        });
+        state.profile.display_name = "Saved after busy reader".into();
+        store.save(&state).unwrap();
+        reader.join().unwrap();
+        assert_eq!(store.load().unwrap().profile.display_name, "Saved after busy reader");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

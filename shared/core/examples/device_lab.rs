@@ -29,7 +29,7 @@ fn command(device:&LabDevice,name:&str,args:Value)->Result<Value,String>{
         "delete_history"=>svc.delete_history(text(&args,"id"))?,
         "generate_pairing_code"=>return Ok(json!(svc.generate_pairing_code())),
         "send_contact_request"=>svc.send_contact_request(decode(argument(&args,"input"))?)?,
-        "accept_contact_request"=>svc.accept_contact_request(&text(&args,"requestId"))?,
+        "accept_contact_request"=>svc.accept_contact_request_as(&text(&args,"requestId"),args["name"].as_str())?,
         "ignore_contact_request"=>svc.ignore_contact_request(&text(&args,"requestId"))?,
         "reset_friend_code"=>svc.reset_friend_code()?,
         "update_preferences"=>svc.update_preferences(decode(argument(&args,"preferences"))?)?,

@@ -11,6 +11,7 @@ type Request = (RoomSubscription, String, Option<WireContactRequest>);
 struct Wire {
     requests: Mutex<Vec<Request>>,
     states: Mutex<Vec<(RoomSubscription, WireStateSnapshot)>>,
+    live: Mutex<Vec<WireLiveEvent>>,
     inboxes: Mutex<Vec<String>>,
     devices: Mutex<Option<DeviceWireSnapshot>>,
 }
@@ -19,7 +20,7 @@ impl SyncTransport for Wire {
         *self.inboxes.lock().unwrap() = rooms.into_iter().filter(|r| r.contact_id == CONTACT_INBOX).map(|r| r.room_id).collect();
     }
     fn publish_state(&self, room: RoomSubscription, snapshot: WireStateSnapshot) { self.states.lock().unwrap().push((room, snapshot)); }
-    fn publish_live(&self, _: RoomSubscription, _: WireLiveEvent) {}
+    fn publish_live(&self, _: RoomSubscription, event: WireLiveEvent) { self.live.lock().unwrap().push(event); }
     fn publish_devices(&self, _: RoomSubscription, snapshot: DeviceWireSnapshot) { *self.devices.lock().unwrap() = Some(snapshot); }
     fn publish_contact_request(&self, inbox: RoomSubscription, id: String, request: Option<WireContactRequest>) {
         self.requests.lock().unwrap().push((inbox, id, request));
@@ -317,6 +318,137 @@ fn invalid_sealed_request_inputs_and_unproved_removal_do_not_change_pending_requ
 }
 
 #[test]
+fn accepting_with_a_remark_names_the_contact_and_blank_keeps_the_requester_name() {
+    let a = User::new("我"); let c = User::new("Sender C"); let b = User::new("Receiver");
+    a.ask(&b, RelationKind::Partner).unwrap(); c.ask(&b, RelationKind::Friend).unwrap();
+    let (from_a, from_c) = (waiting(&a), waiting(&c));
+    b.receive(a.last_request()); b.receive(c.last_request());
+    b.svc.accept_contact_request_as(&a.last_request().1, Some("  宝宝  ")).unwrap();
+    let accepted = b.svc.accept_contact_request_as(&c.last_request().1, Some("   ")).unwrap();
+    let contact = |secret: &str| accepted.contacts.iter().find(|x| x.pairing_secret == secret).unwrap();
+    assert_eq!(contact(&from_a.pairing_secret).name, "宝宝");
+    assert!(contact(&from_a.pairing_secret).name_is_remark);
+    assert_eq!(contact(&from_c.pairing_secret).name, "Sender C");
+    assert!(!contact(&from_c.pairing_secret).name_is_remark);
+}
+
+#[test]
+fn friend_request_and_notifications_use_nickname_when_remark_is_empty() {
+    let a = User::new("小甲");
+    let b = User::new("小乙");
+    a.svc.send_contact_request(SendContactRequestInput {
+        contact_id: None, name: " ".into(), relation: RelationKind::Friend, friend_code: b.code(),
+    }).unwrap();
+    let pending = waiting(&a);
+    assert!(!pending.name_is_remark);
+    b.receive(a.last_request());
+    let request = b.svc.get_active_popup().unwrap();
+    assert_eq!(request.sender_name, "小甲");
+
+    let accepted = b.svc.accept_contact_request_as(&request.id, Some("老友")).unwrap();
+    let friend = accepted.contacts.iter().find(|c| c.pairing_secret == pending.pairing_secret).unwrap().clone();
+    let room = room_id(&friend.pairing_secret);
+    a.svc.handle_sync_inbound(SyncInbound::StateSnapshot {
+        contact_id: pending.id.clone(), room_id: room.clone(), snapshot: b.state_for(&friend.pairing_secret),
+    });
+    assert_eq!(a.svc.get_active_popup().unwrap().sender_name, "小乙");
+    a.svc.acknowledge_popup().unwrap();
+
+    let deliver_to_b = || b.svc.handle_sync_inbound(SyncInbound::StateSnapshot {
+        contact_id: friend.id.clone(), room_id: room.clone(), snapshot: a.state_for(&friend.pairing_secret),
+    });
+    let send_from_a = |content: &str| {
+        a.svc.send_instant_ping(SendInstantPingInput {
+            content: content.into(), target_contact_id: pending.id.clone(),
+        }).unwrap();
+        deliver_to_b();
+    };
+    let confirm_on_b = |expected_peer_name: &str| {
+        let id = b.svc.get_active_popup().unwrap().id;
+        b.svc.acknowledge_popup().unwrap();
+        let receipt = b.wire.live.lock().unwrap().iter().find(|event| {
+            matches!(event, WireLiveEvent::Ack { ref_id, .. } if ref_id == &id)
+        }).unwrap().clone();
+        a.svc.handle_sync_inbound(SyncInbound::LiveEvent {
+            contact_id: pending.id.clone(), room_id: room.clone(), event: receipt,
+        });
+        let state = a.svc.get_snapshot();
+        assert!(state.history.iter().any(|entry|
+            entry.ref_id == id && entry.status == HistoryStatus::Acknowledged && entry.peer_name == expected_peer_name));
+    };
+    a.svc.update_profile(UpdateProfileInput {
+        display_name: "新昵称".into(), avatar_id: "boy_sunny".into(), custom_avatar_url: None,
+    }).unwrap();
+    send_from_a("第一条");
+    assert_eq!(b.svc.get_active_popup().unwrap().sender_name, "老友");
+    confirm_on_b("小乙");
+
+    b.svc.patch_preferences(PreferencesPatch { dnd_enabled: Some(true), ..Default::default() }).unwrap();
+    send_from_a("第二条");
+    assert!(b.svc.get_active_popup().is_none());
+    b.svc.upsert_contact(UpsertContactInput {
+        id: Some(friend.id.clone()), name: "   ".into(), relation: friend.relation,
+        avatar_id: friend.avatar_id, custom_avatar_url: None, pairing_secret: friend.pairing_secret.clone(),
+    }).unwrap();
+    b.svc.patch_preferences(PreferencesPatch { dnd_enabled: Some(false), ..Default::default() }).unwrap();
+    let popup = b.svc.get_active_popup().unwrap();
+    assert_eq!((popup.message.as_str(), popup.sender_name.as_str()), ("第二条", "新昵称"));
+    a.svc.upsert_contact(UpsertContactInput {
+        id: Some(pending.id.clone()), name: "小伙伴".into(), relation: pending.relation,
+        avatar_id: pending.avatar_id, custom_avatar_url: None, pairing_secret: pending.pairing_secret.clone(),
+    }).unwrap();
+    confirm_on_b("小伙伴");
+    let stored = JsonFileStore::new(b.dir.join("state.json")).load().unwrap();
+    let saved = stored.contacts.iter().find(|c| c.id == friend.id).unwrap();
+    assert!(!saved.name_is_remark);
+    assert_eq!(saved.name, "新昵称");
+    assert_eq!(saved.pairing_secret, friend.pairing_secret);
+}
+
+#[test]
+fn a_repeated_current_nickname_sets_a_new_barrier_against_delayed_names() {
+    let mut contact = PersistedState::new_default().contacts.pop().unwrap();
+    contact.set_remark("");
+    assert!(contact.remember_nickname("当前昵称", 100));
+    assert!(!contact.remember_nickname("当前昵称", 300));
+    assert!(!contact.remember_nickname("延迟的旧昵称", 200));
+    assert_eq!(contact.name, "当前昵称");
+}
+
+#[test]
+fn a_future_peer_clock_does_not_block_normal_nickname_updates_after_it_is_fixed() {
+    let mut state = PersistedState::new_default();
+    let contact_id = "partner-default";
+    let contact = state.contacts.iter_mut().find(|contact| contact.id == contact_id).unwrap();
+    contact.set_remark("");
+    contact.remember_nickname("Old saved nickname", i64::MAX);
+    remember_contact_nickname(&mut state, contact_id, "Current nickname", 20, 30);
+    remember_contact_nickname(&mut state, contact_id, "Misdated nickname", i64::MAX, 31);
+    assert_eq!(contact_label(&state, contact_id, "Fallback"), "Current nickname");
+    remember_contact_nickname(&mut state, contact_id, "Latest nickname", 40, 41);
+    assert_eq!(contact_label(&state, contact_id, "Fallback"), "Latest nickname");
+}
+
+#[test]
+fn legacy_contact_names_remain_remarks_and_local_contacts_still_need_names() {
+    let raw = serde_json::json!({
+        "id": "old-friend", "name": "原来的备注", "relation": "friend", "avatar_id": "boy_sunny",
+    });
+    let old: Contact = serde_json::from_value(raw).unwrap();
+    assert!(old.name_is_remark);
+    assert_eq!(old.name, "原来的备注");
+    assert!(old.peer_nickname.is_none());
+
+    let user = User::new("小甲");
+    for id in [None, Some("partner-default".to_string())] {
+        assert!(user.svc.upsert_contact(UpsertContactInput {
+            id, name: " ".into(), relation: RelationKind::Partner,
+            avatar_id: "boy_sunny".into(), custom_avatar_url: None, pairing_secret: String::new(),
+        }).is_err());
+    }
+}
+
+#[test]
 fn approval_for_another_request_cannot_approve_a_pending_contact() {
     let a = User::new("Sender A"); let c = User::new("Sender C"); let b = User::new("Receiver");
     a.ask(&b, RelationKind::Friend).unwrap(); c.ask(&b, RelationKind::Friend).unwrap();
@@ -364,7 +496,7 @@ fn cleared_and_replaced_contacts_reject_old_room_state_and_profile_events() {
         a.svc.handle_sync_inbound(SyncInbound::StateSnapshot { room_id: room_id(&mine.pairing_secret), contact_id: mine.id.clone(), snapshot: old.clone() });
         a.svc.handle_sync_inbound(SyncInbound::LiveEvent { room_id: room_id(&mine.pairing_secret), contact_id: mine.id.clone(),
             event: WireLiveEvent::ProfileUpdated { sender_user_id: old.sender_user_id.clone(), sender_device_id: old.sender_device_id.clone(),
-                sender_name: old.sender_name.clone(), sender_avatar_id: old.sender_avatar_id.clone(), sender_custom_avatar_url: None,
+                sender_name: old.sender_name.clone(), sender_avatar_id: old.sender_avatar_id.clone(), sender_custom_avatar_url: None, sender_animated_avatar_url: None,
                 sender_dnd_enabled: true, updated_at_ms: Utc::now().timestamp_millis() } });
         assert_eq!(serde_json::to_value(a.svc.get_snapshot()).unwrap(), before, "old room packets cannot restore cleared status or affect a replacement pairing");
         assert!(a.svc.get_active_popup().is_none());

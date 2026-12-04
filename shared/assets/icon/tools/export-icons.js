@@ -5,6 +5,7 @@
 // Usage:  node export-icons.js <outDir> [allSizesDir]
 //   outDir       receives 32x32.png, 128x128.png and icon.ico
 //   allSizesDir  optional: also dump every rendered size as <size>.png
+//         node export-icons.js --png <size> <outputFile>
 // Env:    CHROME=<path to chrome/msedge> overrides browser detection.
 //
 // Sizes <= SMALL_MAX use app-icon-small.svg (no blur/gloss, outlined front heart),
@@ -13,6 +14,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFileSync } = require("child_process");
+const { pathToFileURL } = require("url");
 
 const ICON_DIR = path.resolve(__dirname, "..");
 const MAIN_SVG = path.join(ICON_DIR, "app-icon.svg");
@@ -67,7 +69,7 @@ window.addEventListener("load", () => {
     const dom = execFileSync(
       findBrowser(),
       ["--headless=new", "--disable-gpu", "--dump-dom", "--virtual-time-budget=10000",
-       `--user-data-dir=${path.join(tmp, "profile")}`, "file:///" + page.replace(/\\/g, "/")],
+       `--user-data-dir=${path.join(tmp, "profile")}`, pathToFileURL(page).href],
       { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }
     );
     const m = dom.match(/<pre id="out">([^<]+)<\/pre>/);
@@ -129,7 +131,15 @@ function buildIco(entries) {
 }
 
 function main() {
-  const [outDir, allDir] = process.argv.slice(2);
+  const [outDir, allDir, pngFile] = process.argv.slice(2);
+  if (outDir === "--png") {
+    const size = Number(allDir);
+    if (!pngFile || !Number.isInteger(size) || size < 1 || size > 1024) {
+      throw new Error("usage: node export-icons.js --png <size 1–1024> <outputFile>");
+    }
+    fs.writeFileSync(pngFile, render([size])[size].png);
+    return;
+  }
   if (!outDir) {
     console.error("usage: node export-icons.js <outDir> [allSizesDir]");
     process.exit(1);

@@ -3,7 +3,7 @@ import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { AppStateSnapshot, Contact, RelationKind } from "../types";
 import { usePresence } from "../utils/motion";
-import { contactSaveIntent, isContactPaired } from "../utils/contactState";
+import { contactRemark, contactSaveIntent, isContactPaired } from "../utils/contactState";
 import { Collapse } from "./Collapse";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { IconClock } from "./Icons";
@@ -20,7 +20,7 @@ interface ContactEditorProps {
 /**
  * 「我们 › 伴侣与亲友 › 编辑对象」三级页：返回 / Esc 由顶栏统一处理。
  * 新对象与未配对对象填对方的好友码发出请求，对方同意后双方自动配对；
- * 已配对对象只改称呼与关系。
+ * 已配对对象只改备注名与关系。
  */
 export const ContactEditor: React.FC<ContactEditorProps> = ({
   contact,
@@ -34,7 +34,8 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
   const initialRelation: RelationKind =
     contact && contact.relation !== "self_user" ? contact.relation : "partner";
   const initialCode = pending?.friend_code ?? "";
-  const [name, setName] = useState(contact?.name ?? "");
+  const initialName = contactRemark(contact);
+  const [name, setName] = useState(initialName);
   const [relation, setRelation] = useState<RelationKind>(initialRelation);
   const [code, setCode] = useState(initialCode);
   const [saving, setSaving] = useState(false);
@@ -60,7 +61,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
     [t]
   );
 
-  const nameChanged = name.trim() !== (contact?.name ?? "").trim();
+  const nameChanged = name.trim() !== initialName.trim();
   const relationChanged = relation !== initialRelation;
   const codeChanged = code.trim() !== initialCode;
   const dirty = nameChanged || relationChanged || codeChanged;
@@ -68,7 +69,9 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
     onDirtyChange?.(dirty && !saving);
   }, [dirty, saving, onDirtyChange]);
 
-  // 主操作：填了好友码就发 / 重发请求；等待中仅改称呼时原地保存，不打扰对方
+  // 只有好友才有昵称可用作默认名称。
+  const remarkOptional = paired || Boolean(pending || code.trim());
+  // 主操作：填了好友码就发 / 重发请求；等待中仅改备注时原地保存，不打扰对方
   const saveIntent = contactSaveIntent(contact, { name, relation, friendCode: code });
   const sendsRequest = saveIntent === "request";
   const primaryLabel = sendsRequest ? (pending ? t.friends.resend : t.friends.send) : t.saveContact;
@@ -137,7 +140,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
               className="dp-text-input"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={t.contactNamePlaceholder}
+              placeholder={remarkOptional ? t.contactRemarkPlaceholder : t.contactNamePlaceholder}
               maxLength={16}
               disabled={saving}
             />
@@ -196,7 +199,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
           <button
             type="button"
             className="dp-primary-btn"
-            disabled={!name.trim() || saving}
+            disabled={saving || (!remarkOptional && !name.trim())}
             onClick={() => void handleSave()}
           >
             {primaryLabel}

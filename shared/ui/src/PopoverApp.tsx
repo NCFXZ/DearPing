@@ -92,7 +92,7 @@ const PopoverContent: React.FC<{
 }> = ({ state, setState }) => {
   const { t, localizeNextTrigger } = useI18n();
   const cardRef = useRef<HTMLDivElement>(null);
-  useScrollFades(cardRef, document.documentElement.dataset.platform === "macos");
+  useScrollFades(cardRef);
   const [popoverVisible, setPopoverVisible] = useState(true);
   const [stack, setStack] = useState<Route[]>([ROOT]);
   const [navDir, setNavDir] = useState<NavDir>("none");
@@ -655,7 +655,11 @@ const PopoverContent: React.FC<{
                   <PeopleView
                     state={state}
                     tab={peopleTab}
-                    onTabChange={setPeopleTab}
+                    onTabChange={(tab) => guard(() => {
+                      setDirty(false);
+                      setToast(null);
+                      setPeopleTab(tab);
+                    })}
                     toast={toast}
                     onToast={setToast}
                     onOpenContact={openContact}

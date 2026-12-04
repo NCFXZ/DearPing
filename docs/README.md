@@ -12,15 +12,15 @@
 | 平台 | 下载 |
 | --- | --- |
 | macOS 13 及以上，Apple Silicon | [心念 1.1.0 · DMG](https://github.com/NCFXZ/DearPing/releases/download/v1.1.0/DearPing_1.1.0_aarch64.dmg) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0) |
-| Windows x64 | [心念 1.0.0 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.0.0/DearPing_1.0.0_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.0.0) |
+| Windows x64 | [心念 1.1.1 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.1.1/DearPing_1.1.1_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.1) |
 
 Mac 上打开 DMG，将心念拖到「应用程序」，启动后点击菜单栏的双心图标。此版本采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
 
-验收记录见 [macOS 1.1.0](MACOS_TESTING.md) 和 [Windows 1.0.0](RELEASE_VALIDATION.md)。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](macos/KNOWN_ISSUES.md)。Windows 的逐项改动和升级验收说明见 [1.0.0 → 1.1.0 移交文档](WINDOWS_1.0.0_TO_1.1.0.md)。
+验收记录见 [macOS 1.1.0](MACOS_TESTING.md) 和 [Windows 1.1.1](RELEASE_VALIDATION_1.1.1.md)。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](../macos/KNOWN_ISSUES.md)。1.1.1 的逐项同步说明见 [macOS 交接](MACOS_1.1.1_HANDOFF.md)。
 
 ## 本地构建
 
-macOS 的开发运行和 Apple Silicon DMG 打包步骤见 [macOS 构建说明](macos/README.md)。
+macOS 的开发运行和 Apple Silicon DMG 打包步骤见 [macOS 构建说明](../macos/README.md)。
 
 需要 Windows、Rust MSVC stable 工具链（新增密码依赖最低要求 Rust 1.85）、Visual Studio C++ Build Tools、Node.js 22.18 或更高版本以及 WebView2。在仓库根目录运行：
 
@@ -44,8 +44,8 @@ npm.cmd --prefix shared/ui run build:windows
 
 好友协议和迁移规则见 [SECURE_PAIRING_PROTOCOL.md](SECURE_PAIRING_PROTOCOL.md)。公钥地址与设备组秘密不能互换使用。
 
-移除设备会让更新后的客户端停止同步，不擦除旧电脑已有记录，也不撤销它曾持有的共享密钥。详情与离线边界见 [设备同步说明](shared/core/DEVICE_SYNC.md)。
+移除设备会让更新后的客户端停止同步，不擦除旧电脑已有记录，也不撤销它曾持有的共享密钥。详情与离线边界见 [设备同步说明](../shared/core/DEVICE_SYNC.md)。
 
 ## 开发与验证
 
-目录和平台边界见 [AGENTS.md](AGENTS.md)，界面令牌与尺寸见 [UI设计规范.md](UI设计规范.md)，实施记录见 [PROGRESS.md](PROGRESS.md)，macOS 宿主和安装包说明见 [macOS 开发文档](macos/README.md)。
+目录和平台边界见 [AGENTS.md](AGENTS.md)，界面令牌与尺寸见 [UI设计规范.md](UI设计规范.md)，实施记录见 [PROGRESS.md](PROGRESS.md)，macOS 宿主和安装包说明见 [macOS 开发文档](../macos/README.md)。

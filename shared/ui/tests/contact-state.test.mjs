@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { contactSaveIntent, isContactPaired } from "../src/utils/contactState.ts";
+import { contactRemark, contactSaveIntent, isContactPaired } from "../src/utils/contactState.ts";
 import { isResendRecipientAvailable } from "../src/utils/historyActions.ts";
 
 const code="DPF-ABCD-EFGH-JKLM";
@@ -25,6 +25,15 @@ test("clearing a pending friend code cannot silently save the old request or cha
   for(const patch of [{friendCode:""},{friendCode:"  ",name:"New name"},{friendCode:"",relation:"partner"}]){
     assert.equal(contactSaveIntent(pending(),draft(patch)),"invalidCode");
   }
+});
+
+test("a fallback nickname does not count as a remark or suppress resending", () => {
+  const contact = { ...pending(), name_is_remark: false };
+  assert.equal(contactRemark(pending()), "Alex");
+  assert.equal(contactRemark(contact), "");
+  assert.equal(contactSaveIntent(contact, draft({ name: "" })), "request");
+  assert.equal(contactSaveIntent(contact, draft({ name: "Local alias" })), "save");
+  assert.equal(contactSaveIntent(pending(), draft({ name: "" })), "save");
 });
 
 test("new blank-code contacts still save locally and accepted contacts preserve normal editing",()=>{

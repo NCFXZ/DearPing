@@ -60,6 +60,9 @@ export interface UserProfile {
 export interface Contact {
   id: string;
   name: string;
+  /** Older saved contacts used name as the remark. */
+  name_is_remark?: boolean;
+  peer_nickname?: { name: string; updated_at_ms: number } | null;
   relation: RelationKind;
   avatar_id: string;
   custom_avatar_url?: string | null;

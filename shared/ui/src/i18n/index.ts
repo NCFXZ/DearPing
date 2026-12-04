@@ -10,7 +10,7 @@ import type {
   ThemeMode,
 } from "../types";
 
-export interface AvatarEditorMessages { upload: string; replace: string; customAvatar: string; unsupported: string; tooLarge: string; unreadable: string; }
+export interface AvatarEditorMessages { upload: string; replace: string; customAvatar: string; unsupported: string; tooLarge: string; gifTooLarge: string; unreadable: string; }
 
 export interface MyDeviceMessages {
   title: string; description: string; name: string; addAnother: string;
@@ -34,6 +34,7 @@ export interface FriendMessages {
   /** 请求卡片副标题，如「想添加你为挚友」 */
   wantsToAdd: (relation: RelationKind) => string;
   accept: string; ignore: string; waiting: string;
+  /** 同意请求时填写对方称呼的浮层 */
   inputLabel: string; inputHint: string; send: string; resend: string;
   withdraw: string; withdrawTitle: (name: string) => string; withdrawDesc: string;
   sent: string; added: (name: string) => string; withdrawn: string;
@@ -220,6 +221,7 @@ export interface Messages {
   addContact: string;
   contactNameLabel: string;
   contactNamePlaceholder: string;
+  contactRemarkPlaceholder: string;
   relationLabel: string;
   copied: string;
   cancel: string;
@@ -238,11 +240,11 @@ export interface Messages {
   feedbackPrefsFailed: string;
 
   // Profile tab
-  peerPopupPreviewLabel: string;
-  previewBtn: string;
   myNicknameLabel: string;
   myNicknamePlaceholder: string;
   saveProfile: string;
+  peerPopupPreviewLabel: string;
+  previewBtn: string;
   avatarLabels: Record<string, string>;
 
   // General settings categories & items
@@ -500,8 +502,9 @@ const ZH_CN: Messages = {
   confirmUnpairBtn: "确认解除",
   feedbackUnpairedContact: "已解除配对",
   addContact: "添加伴侣或亲友",
-  contactNameLabel: "对方称呼",
+  contactNameLabel: "备注名",
   contactNamePlaceholder: "例如：老公 / 老婆 / 妈妈",
+  contactRemarkPlaceholder: "留空时使用对方昵称",
   relationLabel: "关系分类",
   copied: "已复制",
   cancel: "取消",
@@ -519,11 +522,11 @@ const ZH_CN: Messages = {
   feedbackAutostartFailed: "设置开机自启失败",
   feedbackPrefsFailed: "保存偏好设置失败",
 
-  peerPopupPreviewLabel: "对方弹窗显示效果",
-  previewBtn: "预览",
   myNicknameLabel: "我的昵称",
   myNicknamePlaceholder: "例如：CR / do",
   saveProfile: "保存资料",
+  peerPopupPreviewLabel: "对方弹窗显示效果",
+  previewBtn: "预览",
   avatarLabels: {
     girl_warm: "温柔女孩",
     boy_beanie: "冷帽男生",
@@ -631,14 +634,14 @@ const ZH_CN: Messages = {
     popupLater: "稍后",
     popupCompact: "好友请求",
     errors: {
-      invalid_friend_code: "好友码格式不正确，请复制完整的 DPF 好友码。",
+      invalid_friend_code: "好友码格式不正确，请复制完整的 DPF2 好友码。",
       own_friend_code: "这是你自己的好友码。",
       friend_request_pending: "已向这个好友码发送请求，正在等待对方同意。",
       friend_request_not_found: "这条请求已失效。",
       invalid_relation: "请选择关系分类。",
     },
   },
-  avatarEditor: { upload: "上传头像", replace: "更换头像", customAvatar: "自定义头像", unsupported: "请选择 PNG、JPG 或 WebP 图片。", tooLarge: "图片不能超过 10MB。", unreadable: "无法读取此图片，请换一张重试。" },
+  avatarEditor: { upload: "上传头像", replace: "更换头像", customAvatar: "自定义头像", unsupported: "请选择 PNG、JPG、WebP 或 GIF 图片。", tooLarge: "图片不能超过 10MB。", gifTooLarge: "GIF 动图不能超过 380KB。", unreadable: "无法读取此图片，请换一张重试。" },
 };
 
 const ZH_TW: Messages = {
@@ -826,8 +829,9 @@ const ZH_TW: Messages = {
   confirmUnpairBtn: "確認解除",
   feedbackUnpairedContact: "已解除配對",
   addContact: "新增伴侶或親友",
-  contactNameLabel: "對方稱呼",
+  contactNameLabel: "備註名",
   contactNamePlaceholder: "例如：老公 / 老婆 / 媽媽",
+  contactRemarkPlaceholder: "留空時使用對方暱稱",
   relationLabel: "關係分類",
   copied: "已複製",
   cancel: "取消",
@@ -845,11 +849,11 @@ const ZH_TW: Messages = {
   feedbackAutostartFailed: "設定開機自動啟動失敗",
   feedbackPrefsFailed: "儲存偏好設定失敗",
 
-  peerPopupPreviewLabel: "對方彈窗顯示效果",
-  previewBtn: "預覽",
   myNicknameLabel: "我的暱稱",
   myNicknamePlaceholder: "例如：CR / do",
   saveProfile: "儲存資料",
+  peerPopupPreviewLabel: "對方彈窗顯示效果",
+  previewBtn: "預覽",
   avatarLabels: {
     girl_warm: "溫柔女孩",
     boy_beanie: "冷帽男生",
@@ -957,14 +961,14 @@ const ZH_TW: Messages = {
     popupLater: "稍後",
     popupCompact: "好友請求",
     errors: {
-      invalid_friend_code: "好友碼格式不正確，請複製完整的 DPF 好友碼。",
+      invalid_friend_code: "好友碼格式不正確，請複製完整的 DPF2 好友碼。",
       own_friend_code: "這是你自己的好友碼。",
       friend_request_pending: "已向這個好友碼傳送請求，正在等待對方同意。",
       friend_request_not_found: "這則請求已失效。",
       invalid_relation: "請選擇關係分類。",
     },
   },
-  avatarEditor: { upload: "上傳頭像", replace: "更換頭像", customAvatar: "自訂頭像", unsupported: "請選擇 PNG、JPG 或 WebP 圖片。", tooLarge: "圖片不能超過 10MB。", unreadable: "無法讀取此圖片，請換一張重試。" },
+  avatarEditor: { upload: "上傳頭像", replace: "更換頭像", customAvatar: "自訂頭像", unsupported: "請選擇 PNG、JPG、WebP 或 GIF 圖片。", tooLarge: "圖片不能超過 10MB。", gifTooLarge: "GIF 動圖不能超過 380KB。", unreadable: "無法讀取此圖片，請換一張重試。" },
 };
 
 const EN: Messages = {
@@ -1153,8 +1157,9 @@ const EN: Messages = {
   confirmUnpairBtn: "Unpair",
   feedbackUnpairedContact: "Pairing ended",
   addContact: "Add Partner or Loved One",
-  contactNameLabel: "Display name",
+  contactNameLabel: "Contact alias",
   contactNamePlaceholder: "e.g., Honey / Mom / Alex",
+  contactRemarkPlaceholder: "Leave blank to use their nickname",
   relationLabel: "Relationship",
   copied: "Copied",
   cancel: "Cancel",
@@ -1172,11 +1177,11 @@ const EN: Messages = {
   feedbackAutostartFailed: "Failed to update launch at startup",
   feedbackPrefsFailed: "Failed to save preference",
 
-  peerPopupPreviewLabel: "How they see your popup",
-  previewBtn: "Preview",
   myNicknameLabel: "My nickname",
   myNicknamePlaceholder: "e.g., Alex / CR",
   saveProfile: "Save Profile",
+  peerPopupPreviewLabel: "How they see your popup",
+  previewBtn: "Preview",
   avatarLabels: {
     girl_warm: "Cozy Girl",
     boy_beanie: "Beanie Boy",
@@ -1285,14 +1290,14 @@ const EN: Messages = {
     popupLater: "Later",
     popupCompact: "Request",
     errors: {
-      invalid_friend_code: "Enter the complete DPF friend code.",
+      invalid_friend_code: "Enter the complete DPF2 friend code.",
       own_friend_code: "That's your own friend code.",
       friend_request_pending: "A request to this code is already waiting for approval.",
       friend_request_not_found: "This request is no longer available.",
       invalid_relation: "Choose a relationship.",
     },
   },
-  avatarEditor: { upload: "Upload", replace: "Replace", customAvatar: "Custom", unsupported: "Choose a PNG, JPG or WebP image.", tooLarge: "Choose an image under 10MB.", unreadable: "Unable to read this image. Please try another." },
+  avatarEditor: { upload: "Upload", replace: "Replace", customAvatar: "Custom", unsupported: "Choose a PNG, JPG, WebP or GIF image.", tooLarge: "Choose an image under 10MB.", gifTooLarge: "Choose a GIF under 380KB.", unreadable: "Unable to read this image. Please try another." },
 };
 
 const DICT: Record<ResolvedLanguage, Messages> = {

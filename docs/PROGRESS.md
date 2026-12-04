@@ -6,8 +6,8 @@
 
 ## 当前状态
 
-- **阶段**：Windows **1.0.0** 已完成全量回归、隔离安装 / 卸载验收及 GitHub 源码 / 安装包发布，实际下载资产哈希回验通过；最新范围和限制见 `RELEASE_VALIDATION.md`
-- **macOS 发行范围**为 Apple Silicon 1.1.0，最低 macOS 13。[发行验收](MACOS_TESTING.md) 汇总本轮清理、修复和测试。Windows x64 维持 v1.0.0，下一版逐项变更与待验清单见 [Windows 升级交接](WINDOWS_1.0.0_TO_1.1.0.md)。
+- **Windows x64**　1.1.1 已完成全量回归、隔离安装、覆盖升级和卸载验收。范围、安装包哈希与测试证据见 [1.1.1 验收](RELEASE_VALIDATION_1.1.1.md)。
+- **macOS**　现有 Apple Silicon 发行版为 1.1.0，最低 macOS 13。后续原生构建、DMG 和跨端实机复验见 [1.1.1 交接](MACOS_1.1.1_HANDOFF.md)。
 - **目标平台**：Windows & macOS 双端
 - **技术栈**：Tauri v2（Rust + TypeScript / Vite / React）
 - **跨设备同步**：DPF2 公钥地址与 X25519 独立请求 / 审批证明、AES-256-GCM + HKDF-SHA256、公共 MQTT over TLS 通道（离线 Retained 同步，传输层解耦）
@@ -754,3 +754,110 @@
 - **验收（docs）**　168 项 Rust 与 MQTT 测试、147 项前端用例均通过。10 项显示隐私场景、5 轮本地采集、三种顶部形态、1,200 轮 AppKit、300 轮 ASan/UBSan 以及三语界面实图均已复验。实际主副屏切换和真实第二台设备远程观看仍待设备复验。[macOS 发行验收](MACOS_TESTING.md)
 - **发布复核（docs）**　[GitHub v1.1.0](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0) 已公开，源码提交为 `165cbe83851362cd54deedb0ed68ffc1db38a903`。匿名下载核对了 DMG、校验文件以及源码归档中全部 313 个文件的内容和模式。Mac 更新器从 1.0.0 找到 1.1.0 DMG，Mac 1.1.0 与 Windows 1.0.0 均显示已是最新版。GitHub 的 Latest 仍指向 Windows 1.0.0。
 - **测试收尾**　12:06 UTC 确认临时亮屏进程已退出，测试前后的系统电源配置逐字节一致。本轮独立构建和前端复验用的临时副本已清理。
+
+## 2026-12-04 · Windows 对齐 macOS 1.1.0（普通屏通知）
+
+- **范围**：`windows` / `shared` / `docs`（`macos/` 只读，未改动）。依据 [Windows 升级交接](WINDOWS_1.0.0_TO_1.1.0.md)。
+- **通知外形与动效（windows）**：Windows 适配器的 `popup_layout()` 固定返回 `PopupShape::Plain`，共享界面因此走与 Mac 相同的普通屏路径：紧凑态贴顶、悬停微鼓、点击展开、移出保留阅读、外点收回保留未读、稍后菜单、处理后原地换下一条及界面计时的收回。不使用刘海 / 胶囊，也不读取相机安全区。弹窗尺寸仍为 520×224，主窗仍为 366×482 原生框。
+- **Win32 输入层（windows，新文件 `src/popup_native.rs`）**：对应 Mac 的 NSPanel 输入轮廓。弹窗常驻 `WS_EX_LAYERED`，按指针是否在可见外壳 / 菜单上切换 `WS_EX_TRANSPARENT`，透明画布把点击和拖动交还下层窗口。后台线程每 16ms 上报画布坐标的指针位置；弹窗可见期间安装 `WH_MOUSE_LL` 钩子计数每次按下，短于一个采样周期的点按（触控板轻点、合成输入）也能触发外点收回。钩子在隐藏时卸载。弹窗显隐改由适配器 `ShowWindow(SW_SHOWNOACTIVATE / SW_HIDE)` 完成，避免 tao 重写扩展样式。输入区域与 Mac 相同：贴顶外壳只裁底部圆角，凹形耳朵不可点。
+- **镜像与隐私（windows）**：`popup_privacy_state()` 用 `QueryDisplayConfig` 报告复制 / 镜像拓扑（同一源驱动多个活动目标），镜像始终延后通知并保留未读；显示拓扑每 500ms 比对一次并通知宿主重新定位。修正 1.0.0 的误抑制：`SHQueryUserNotificationState` 在本机仅因 GPU 叠加层即返回 `QUNS_BUSY`，导致普通桌面上通知一直被延后。现在 `QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN` 只在前台窗口（不含桌面 / 任务栏）铺满所在显示器时才算全屏；RDP 与演示模式不变。
+- **共享宿主门控（shared，向后兼容）**：新增 `PopupLayout::uses_reference_motion()`（普通屏或带相机宽度）与 `tauri-core` 内部的 `uses_reference_popup()`（macOS 或上述布局）。输入区域上报、原地换条命令、退出前等待通知收回及收回兜底时长改用该判定；macOS 行为不变，其余仅 macOS 的分支（托盘菜单、材质、预热、初始捕获排除）未动。
+- **版本（windows）**：`tauri.conf.json`、`Cargo.toml` 与 `Cargo.lock` 的 Windows 应用条目升到 1.1.0；`com.dearping.app`、产品名、安装范围和数据路径保持不变。`windows/tools/test-installed.ps1` 默认版本改为 1.1.0。新增 windows-sys 特性 `Win32_Devices_Display`、`Win32_Graphics_Gdi`、`Win32_UI_HiDpi`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_System_LibraryLoader`，无新第三方依赖。
+- **关键文件**：`windows/src-tauri/src/{popup_native.rs,platform_windows.rs,main.rs}`、`windows/src-tauri/{Cargo.toml,Cargo.lock,tauri.conf.json}`、`shared/core/src/platform.rs`、`shared/tauri-core/src/{lib.rs,commands.rs}`、`windows/README.md`。
+- **验证**（Windows 11 Pro 10.0.26300 x64，WebView2 158.0.4370.45，Rust 1.100.1 MSVC，Node 24.23.0，基于提交 `9dac3d2` 的未提交工作树）：
+  - Rust 166/166：`dearping-core` 127 + MQTT 回环 14 + `dearping-tauri-core` 17 + `dearping-windows` 8。前端 147/147，`npm audit` 0 漏洞。`cargo clippy --all-targets` 仅 1 条警告，位于未改动的 1.0.0 注册表读取代码（Rust 1.100 新增的 `chunks_exact_to_as_chunks`）。
+  - NSIS：`windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`，10,482,007 字节，SHA-256 `A24FFFE3D0E187EFF5FA6BC345F52016A666390FE5FB01DB6529E1EAB5C2EA07`，未签名（已被下一条的重建包取代）。`DearPing.exe` 版本资源 1.1.0，SHA-256（含 NSIS 标记）`CC4217AC5333DCA062EFD125E52B77F68BC862C0219619A457543A834027A6CB`。
+  - 隔离资料（`APPDATA` / `LOCALAPPDATA` / `WEBVIEW2_USER_DATA_FOLDER` 均指向临时目录）实机：调试版逐项截图确认紧凑态贴顶居中、悬停、点击展开、稍后菜单、两次外点（先关菜单再收回且保留「新消息」）、知道啦后贴顶收回并隐藏窗口、两条连发显示「2 条新消息」及「还有 1 条」并原地换条、稍后 10 分钟收回；指针在透明画布时 `WS_EX_TRANSPARENT` 开启、在外壳上关闭。发行版直接运行 30 秒存活（约 39MB，响应正常），同资料第二实例以 0 退出。
+- **未执行 / 待办**：
+  - 未运行 `windows/tools/test-installed.ps1`：本机登记的 DearPing 是 `release-artifacts/native-acceptance/install-test` 下的 1.0.0，且真实资料在其安装后仍有写入，该脚本会在同一位置覆盖安装并两次卸载。需确认后再跑，或换一台测试机；1.0.0→1.1.0 带数据覆盖升级同样待做。
+  - 硬件与场景：C14–C18（扩展、改主屏、镜像、RDP / 会议共享、捕获可见性）、独占全屏游戏与视频、Win+D、锁屏 / 睡眠唤醒、不同 DPI 与负坐标多屏、两台物理设备互通。
+  - 共享 `title` 提示：紧凑态发件人名截断时悬停会出现 WebView2 原生提示框，展开后可能短暂停留在卡片上（Mac 非激活面板通常不显示）。属共享界面行为，未改。
+  - 未提交、未发布；GitHub Latest 仍为 Windows 1.0.0。
+- **另一端待同步事项（macOS）**：无需改动。共享判定对 macOS 恒为真，Mac 重建即可，行为与 1.1.0 一致。
+
+## 2026-12-04 · Windows 托盘对齐 macOS 菜单栏（双心图标、勿扰着色、右键菜单）
+
+- **范围**：`windows` / `shared` / `docs`（`macos/` 只读，未改动）。
+- **托盘图标（windows，新文件 `src/tray_artwork.rs`）**：复制 Mac 的三张菜单栏模板遮罩为 `windows/src-tauri/icons/tray-{template,back-template,front-template}.png`，按系统小图标尺寸（`SM_CXSMICON` @ 系统 DPI，最大 36px）面积平均缩放后着色。双心颜色跟随任务栏 `SystemUsesLightTheme`：浅色任务栏为黑、深色为白；勿扰开启时后心保持该色，前心使用共享 `styles.css` 中 `--dnd` 令牌（浅 `:root`、深 `:root[data-theme="dark"]`），与 Mac 前心着色一致。后台线程以 `RegNotifyChangeKeyValue` 监听任务栏深浅变化并重绘，不轮询。
+- **右键菜单（shared）**：`tray_menu_entries` / `build_tray_menu` / 菜单事件 / 偏好变更后的托盘重建改用 `uses_menu_bar_tray_menu`（macOS 与 Windows），Windows 右键菜单与 Mac 相同：「开启 / 关闭勿扰」「设置」、分隔线、「退出」，三语文案沿用 Mac。原「打开心念面板 / 预览顶部提醒弹窗 / 退出心念」仅保留给其他平台。左键仍为开关主窗。
+- **共享契约（shared，向后兼容）**：`PlatformAdapter` 新增默认空实现的 `tray_artwork(dnd) -> Option<TrayArtwork>` 与 `set_tray_artwork_change_handler`；宿主在建托盘、勿扰 / 语言变化和适配器通知时调用 `refresh_tray_artwork`。macOS 返回 `None`，继续使用原生模板图与前心叠层。
+- **关键文件**：`windows/src-tauri/src/{tray_artwork.rs,platform_windows.rs,main.rs}`、`windows/src-tauri/icons/tray-*.png`、`shared/core/src/platform.rs`、`shared/tauri-core/src/lib.rs`、`windows/README.md`。
+- **验证**：Rust 169/169（`dearping-core` 127 + MQTT 14 + `dearping-tauri-core` 17 + `dearping-windows` 11，新增前心着色像素、令牌解析和缩放覆盖率测试）；clippy 仍仅 1 条未改动代码的既有警告。隔离资料实机（浅色任务栏，175%）：关勿扰为黑色双心；以勿扰开启启动为黑后心 + `#5856d6` 前心；在设置里关 / 开勿扰，托盘图标即时切换。右键菜单由单测覆盖（桌面控制工具无法在任务栏右键），实机点按待用户确认；深色任务栏仅单测覆盖。
+- **安装包（重建）**：`windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`，10,511,820 字节，SHA-256 `D777D6FECF59404014D981861AF6596BDE6CD88A9D21B88560EB198D39F4D690`，未签名；`DearPing.exe` 版本 1.1.0，SHA-256（含 NSIS 标记）`7F75C79175614598FE578A3B903A4AFC6D9E4983BFF8A506680CE217E50A4362`（已被下一条的重建包取代）。
+- **测试中发现**：主窗被缩成 158×26 的细条，已在下一条修复。
+- **另一端待同步事项（macOS）**：无需改动；新钩子对 macOS 为空实现，菜单判定对 macOS 不变。可选：将 Mac 的菜单栏遮罩迁至 `shared/` 与 Windows 共用一份资源。
+
+## 2026-12-04 · Windows 主窗最小化后变成细条（修复）
+
+- **范围**：`windows` / `shared` / `docs`（`macos/` 只读，未改动）。
+- **现象与原因**：主窗没有任务栏按钮，被「显示桌面 / 全部最小化 / 系统菜单最小化」后，Windows 把它画成桌面左下角 158×26 的最小化标题条。1.0.0 的失焦收起在最小化途中隐藏窗口，tao 重写窗口样式时去掉了 `WS_MINIMIZE`，窗口以这个 158×26 的框退出最小化；下次从托盘打开只移动位置、不恢复尺寸，于是显示成细条。若窗口仍处于最小化，从托盘「隐藏的图标」浮层里还原（`SW_RESTORE`）时，焦点会被浮层立即抢回，主窗随失焦又被收起，看起来像点了没反应。
+- **修复（shared，`tauri-core/src/lib.rs`）**：主窗收到 `Resized` 且已最小化、仍可见时直接收起，桌面上不再留下标题条。显示前的 `restore_popover_frame`：仍最小化就先经 tao 隐藏，再 `unminimize()`；窗口已非最小化时这一步只清掉 tao 缓存的「已最小化」标记（不调用 Win32），否则 `set_focus` 会被跳过、主窗打开却拿不到焦点。尺寸与配置（380×490）相差超过 1 逻辑点就恢复配置尺寸。`is_main_popover_visible` 不再把最小化窗口算作可见，托盘点击会打开它而不是收起。
+- **修复（windows，`platform_windows.rs`）**：实现 `position_popover_window_raw`（仍返回 false，定位交给共享宿主）。窗口隐藏且仍最小化时，按 `GetWindowPlacement` 的常规框清除 `WS_MINIMIZE` 并 `SetWindowPos(SWP_NOACTIVATE)`，下次打开与普通打开同为 `SW_SHOW`，不经还原动画，不会被浮层抢回焦点。可见的最小化窗口交给共享宿主经 tao 隐藏，避免 tao 的可见标记与实际状态不一致而让 `show()` 变成空操作。`tauri.conf.json` 主窗加 `"minimizable": false, "maximizable": false`，去掉 `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX`。
+- **关键文件**：`shared/tauri-core/src/lib.rs`、`windows/src-tauri/src/platform_windows.rs`、`windows/src-tauri/tauri.conf.json`。共享契约无变化。
+- **验证**：Rust 170/170（新增尺寸漂移判定测试），clippy 仍仅 1 条未改动代码的既有警告。隔离资料实机（托盘图标位于「隐藏的图标」浮层，175%）逐帧追踪窗口状态与前台窗口：
+  - 打开后 `ShowWindow(SW_MINIMIZE)`：立即隐藏，桌面无标题条；托盘打开为 380×490，主窗取得前台。
+  - 打开后 `WM_SYSCOMMAND SC_MINIMIZE`（tao 记为已最小化）：隐藏且保持最小化；托盘打开经适配器退出最小化，380×490，主窗取得前台。
+  - 修复后的版本里，再点托盘收起、点桌面空白处收起均正常。
+  - 修复前的对照：最小化后托盘重开，主窗约 15–50ms 后被浮层抢回焦点并收起。
+- **安装包（重建）**：`windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`，10,515,018 字节，SHA-256 `DAD9BA3FAE2B183CEC911F27D238444181283AB22AA0727FB358B6DB9E4ADE0C`，未签名；`DearPing.exe` SHA-256（含 NSIS 标记）`FDCAEFB1FC2E9D9DE335E515E022FE8469F62DA5DF658FF79DE88AB75F42801B`。
+- **未验证**：真实 Win+D / Win+M 快捷键（桌面控制工具无系统快捷键权限，以上两种消息模拟其效果）；托盘图标固定在任务栏而非浮层时的同一流程；可见且被 tao 记为最小化的窗口在托盘打开时仍走 `SW_RESTORE`，在浮层里可能仍被抢回焦点（正常使用中失焦或 `Resized` 会先把它收起）。
+- **另一端待同步事项（macOS）**：无需改动。macOS 由原生面板定位和显示，不经过 `restore_popover_frame`；新增的 `Resized` 收起只对已最小化的主窗生效，Mac 面板不会进入该状态。
+
+## 2026-12-04 · 托盘图标放大、Windows 滚动渐隐、删除「我的昵称」、按备注显示对方、GIF 头像
+
+- **范围**：`windows` / `shared` / `docs`（`macos/` 只读，未改动）。
+- **托盘图标（windows，`tray_artwork.rs`）**：Mac 的 36px 遮罩四周有留白（双心实际约 30×25），直接缩到 16–32px 后显得偏小。现在先按双心内容外扩 1px 裁成正方形（36px 素材裁为 32px），再缩放着色，三张图层用同一裁切框保持对位。新增单测验证裁切框与覆盖列。
+- **滚动渐隐（shared，`styles.css` / `PopoverApp.tsx`）**：`useScrollFades` 与 `[data-scroll-fade]` 连续 mask 不再限定 macOS，Windows 的设置、编辑、列表、时间容器同样上下 24px 渐隐，通知长文 16px。旧的 `fade-top/bottom/both` 离散遮罩只在连续 mask 未挂载时兜底。
+- **我的形象（shared，`PeopleView.tsx` / `PopoverApp.tsx` / `i18n`）**：删除「我的昵称」输入框和底部保存栏，页面只剩预览卡和形象入口，因此离开页面不再有未保存的资料（原先切到「伴侣与亲友」再返回会找不到保存按钮）。预览标题固定为「来自 自己」。删除 `myNicknameLabel` / `myNicknamePlaceholder` / `saveProfile` 三语文案。形象编辑页的放弃修改确认保持不变。
+- **按备注显示对方（shared，`core/src/service.rs`）**：收到的即时消息、对方的定时提醒、离线补发、弹窗「来自 X」、历史记录，以及对方点「知道啦 / 稍后」的回执，都改用我给该联系人的备注（`Contact.name`）；只有找不到联系人时才用对方上报的名字。修改备注后，已存的收到提醒和消息同步改名。自己给自己的提醒和预览弹窗显示「来自 自己」（`PopupCard.tsx` 按 `origin_contact_id === "self"` 判断）。线上格式不变，对方仍会收到我的 `display_name`（旧值，默认「我」）。
+- **GIF 头像（shared）**：
+  - 界面（`customAvatar.ts` / `AvatarEditor.tsx` / `i18n`）：上传接受 GIF，读取 GIF 头部尺寸后按原文件保存（不经 canvas，保留动画），上限 393,198 字节，保证 data URL 不超过现有 512KB 同步上限；超过时提示「GIF 动图不能超过 380KB」。头像框用 `object-fit: cover` 显示中心区域。
+  - 核心（`validation.rs` / `sync/mod.rs` / `service.rs` / `contact_requests.rs`）：`valid_custom_avatar` 接受 `data:image/gif;base64,`。旧版对端校验失败会丢弃整条状态快照 / 即时消息 / 好友请求，所以 GIF 放在新的可选字段 `sender_animated_avatar_url`（`WireStateSnapshot`、`WireLiveEvent::InstantPing` / `ProfileUpdated`、好友请求元数据），原 `sender_custom_avatar_url` 此时为空；新版收到后合并回 `custom_avatar_url`。旧版对端会显示该用户的预设形象，消息照常送达。
+- **测试调整**：`snooze_wire_preserves_the_actual_choice_and_receipt_titles_support_old_peers` 的回执标题预期从线上名「Peer」改为本地备注「TA」。
+- **关键文件**：`windows/src-tauri/src/tray_artwork.rs`；`shared/ui/src/{styles.css,PopoverApp.tsx,components/PeopleView.tsx,components/PopupCard.tsx,components/AvatarEditor.tsx,avatar/customAvatar.ts,i18n/index.ts}`、`shared/ui/tests/custom-avatar.test.mjs`；`shared/core/src/{service.rs,validation.rs,sync/mod.rs,service/contact_requests.rs}` 及测试；`UI设计规范.md`（变更记录 64）。
+- **验证**：Rust 173/173（`dearping-core` 129 + MQTT 回环 14 + `dearping-tauri-core` 18 + `dearping-windows` 12；新增 GIF 线上拆分 / 合并、备注显示与改名同步断言），前端 148/148，`tsc --noEmit` 通过。Windows crate clippy 仍只有 1 条未改动代码的既有警告。安装包（重建）：`windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`，10,519,751 字节，SHA-256 `ECE4077693312A1235981A300556ACD2BF9F5944BDD1879273F6EAB40588CA6E`，未签名；`DearPing.exe` SHA-256（含 NSIS 标记）`38B5C4B0DAD43E5D9504ECCB8CB37128D59A9755C8EC52C162A5EA79FBD624F0`（已被下一条的重建包取代）。
+- **未验证**：按用户要求本轮不做桌面控制实机测试，界面改动（托盘图标观感、Windows 渐隐、「我的形象」页、GIF 上传与播放）没有截图验证，需要用户实机确认。两台设备之间的备注显示、GIF 传输和与旧版（Mac 1.1.0 / Windows 1.0.0）互通只有单测覆盖。
+- **另一端待同步事项（macOS）**：
+  - 重建即可获得上述共享改动（备注显示、GIF、渐隐 CSS 对 macOS 本来就开启，行为不变）。
+  - GIF 头像需要双方都升级后才能看到动画；本人的其他设备若仍是旧版，会跳过含 GIF 的资料同步记录（其余记录正常）。
+  - `macos/tools/verify-ui.swift` 第 268 行用超长 `display_name` 加预览弹窗检查发件人省略；预览现在固定显示「来自 自己」，该检查需改为用收到的消息或长备注触发。
+- **后续可做**：好友请求里显示的仍是对方的 `display_name`（多数用户为默认「我」），删除昵称后可考虑在接受请求时直接填写备注（已在下一条完成）。
+
+## 2026-12-04 · 同意好友请求时填写对方称呼
+
+- **范围**：`shared` / `docs`（`macos/`、`windows/` 代码未改动，仅重建 Windows 安装包）。
+- **背景**：删除「我的昵称」后，多数好友请求带的是默认名「我」，直接同意会生成一个叫「我」的联系人。
+- **界面（shared/ui）**：「伴侣与亲友」里点请求卡片的「同意」，先弹出确认浮层「同意好友请求」，内含一行对方称呼输入框（预填对方名字并全选，最多 16 字，占位沿用「例如：老公 / 老婆 / 妈妈」）。称呼为空时「同意」禁用；Enter 确认、Esc / 点遮罩取消。同意后的提示显示填写的称呼。`ConfirmSheet` 新增可选 `tone="primary"`、`confirmDisabled` 和 `children`（有输入框时聚焦并全选它），默认仍是危险确认，现有调用不变。三语新增 `friends.acceptTitle` / `friends.acceptDesc`。通知弹窗里的「同意」仍直接接受，联系人沿用对方名字，之后可在对象详情里改。
+- **核心与命令（shared，向后兼容）**：新增 `DearPingService::accept_contact_request_as(request_id, remark)`，原 `accept_contact_request` 等同于不带备注。备注去掉首尾空白、最多 40 字；为空则沿用对方名字。已有同一配对的联系人只在提供备注时改名，并同步已收到的提醒和消息。Tauri 命令 `accept_contact_request` 增加可选参数 `name`，旧前端不传时行为不变；`api.acceptContactRequest(id, name?)`、设备实验台映射与 `examples/device_lab.rs` 同步。
+- **关键文件**：`shared/ui/src/components/{PeopleView.tsx,ConfirmSheet.tsx}`、`shared/ui/src/{api.ts,i18n/index.ts,dev/deviceLabApi.ts}`、`shared/core/src/service/contact_requests.rs`（及测试）、`shared/core/examples/device_lab.rs`、`shared/tauri-core/src/commands.rs`、`UI设计规范.md`（§9.13、变更记录 65）。
+- **验证**：Rust 174/174（`dearping-core` 130 + MQTT 回环 14 + `dearping-tauri-core` 18 + `dearping-windows` 12；新增「带备注同意 / 空白备注沿用对方名字」测试），前端 148/148，`tsc --noEmit` 通过。安装包（重建）：`windows/src-tauri/target/release/bundle/nsis/DearPing_1.1.0_x64-setup.exe`，10,518,665 字节，SHA-256 `C40807B15759B905F46C4B53754C592F5C6D84F9C1E702D9835FB3D11558E089`，未签名；`DearPing.exe` SHA-256（含 NSIS 标记）`086D775533CF36E2B84F8AD7E637EBDB9B9CC47D6A9240B0FF560082ABF65166`。
+- **未验证**：按用户要求不做桌面控制实机测试，浮层外观、聚焦全选和中文输入法下的 Enter 都没有截图验证；两台设备真实互加只有单测覆盖。
+- **另一端待同步事项（macOS）**：重建即可，命令参数可选，Mac 前端与后端同源更新。
+
+## 2026-12-04 · Windows A / B 双用户交互点测
+
+- **范围**　Windows 本机验证。以两个独立资料目录运行 DearPing 1.1.0，A 为左侧浅色窗口，B 为右侧深色窗口，通过独立的本机 MQTT 中转同步。Windows 宿主来自 `windows/src-tauri/target/release/DearPing.exe`，中转复用 `shared/core/examples/support/mqtt_broker.rs`。
+- **验证**　确认双方已配对，分别发送 A → B 和 B → A。两次均由收件人的原生普通屏灵动岛在桌面顶部弹出，点击紧凑态后可查看正文，点击「知道啦」后弹窗收起，发送方收到回执。
+- **点测结束**　按用户要求关闭两个主窗和专用中转。测试资料保存在 `release-artifacts/ab-interaction-20261204-143111/`。
+
+## 2026-12-04 · 恢复个人昵称、独立好友备注与一键同意
+
+- **界面（shared）**　「我的形象」恢复旧版「我的昵称」输入框和「保存资料」底栏。切换页签或离开前可处理未保存的昵称草稿。「编辑对象」改用「备注名」，已配对联系人可清空备注。请求卡的「同意」直接添加好友并显示成功反馈，默认使用对方昵称，之后可在对象编辑页修改备注。三语界面及设计规范已同步。
+- **核心（shared）**　好友请求使用本人昵称；消息、提醒、灵动岛和回执读取接收方备注，空备注时回退到对方昵称。已存的名称沿用为备注，后续可清空。新增存储字段支持旧资料，沿用现有好友同步消息格式。
+- **关键文件**　`shared/ui/src/components/{PeopleView,ContactEditor}.tsx`、`shared/ui/src/PopoverApp.tsx`、`shared/ui/src/api.ts`、`shared/ui/src/i18n/index.ts`、`shared/core/src/{domain,service}.rs`、`shared/core/src/service/contact_requests.rs`、`UI设计规范.md` §9.13 与变更记录 66。
+- **验证（shared / windows）**　前端 149 项、Rust 177 项通过。单窗口浏览器核对 6 张 418×534 截图及昵称保存、输入法 Enter、离开确认、一键同意、填入和清空备注。Windows 本地构建位于 `windows/src-tauri/target/release/DearPing.exe`。A、B 互动点测保持结束状态。
+- **另一端待同步事项（macOS）**　重建共享前端和核心后验证原生主窗与灵动岛。
+
+## 2026-12-04 · 名称显示与头像上传复核
+
+- **名称显示（shared）**　核心回归验证收件方备注优先，清空备注后，消息弹窗和回执使用对方设置的昵称。好友请求携带发件人昵称，已有名称沿用为备注。
+- **头像上传（shared/ui）**　7 项上传测试通过。使用单窗口浏览器从「编辑形象」实际上传并保存 PNG 和两帧 GIF，核对保存后的 GIF 与上传文件字节一致，资料预览实测播放两帧。
+- **接收方灵动岛与时长（shared）**　从发送方头像页上传后，使用独立本机加密 MQTT 发送即时消息。接收方的紧凑态和展开态均实测播放 GIF 的红、蓝两帧，接收字节与上传文件一致。另用总时长 120 秒的样本验证上传、同步和接收端解码，两个 60 秒帧的时长均保留。头像上传校验尺寸、文件大小和解码结果，播放节奏与循环取自 GIF 原文件。
+
+## 2026-12-04 · DearPing 1.1.1 整理与发布验收
+
+- **整理（docs / windows）**　将根文档移至 `docs/`，保留协作入口和 Mac 旧构建路径。保存用于覆盖升级的旧安装包，清除测试浏览器缓存。Windows 与共享前端版本调到 1.1.1。
+- **测试中修复（shared）**　去重设备同步中重复的 GIF 数据，修正异常时钟阻塞昵称同步，处理 Windows 并发原子写盘的瞬时争用，同步 DPF2 三语提示与预览版本。各项问题均有对应回归。
+- **安装视觉和语言（windows / shared）**　安装器接入官方双心图标和自有页眉、侧栏。页眉和侧栏使用三倍密度的高清位图，并由 NSIS 等比显示，修复高 DPI 拉宽和模糊。简繁维护页及 Windows 开始菜单、安装登记和原生窗口使用「心念」，其他系统使用「DearPing」。
+- **最终复测（windows）**　在 175% 缩放的简体中文沙盒保留首次安装、覆盖升级和同版本维护的逐页原图。安装、升级退出码均为 0。旧资料、原生 WebView2 通知回执、两条最小化路径、托盘恢复、单实例、快捷方式和卸载隔离验证通过。
+- **发行记录**　[1.1.1 更新日志](CHANGELOG_1.1.1.md) · [验收报告](RELEASE_VALIDATION_1.1.1.md) · [macOS 1.1.1 交接](MACOS_1.1.1_HANDOFF.md)。
