@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { extractSparkle } from "./sparkle.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const platform = join(root, "macos");
@@ -18,8 +19,10 @@ const { buildSync } = require("esbuild");
 const args = new Set(process.argv.slice(2));
 if ([...args].some(arg => !["--prepare", "--build", "--dmg-only"].includes(arg))) throw new Error("Usage: node macos/tools/package.mjs [--prepare | --build | --dmg-only]");
 if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("This packaging profile requires an Apple Silicon Mac.");
-function run(command, parameters, cwd = root) {
-  const result = spawnSync(command, parameters, { cwd, stdio: "inherit", env: process.env });
+function run(command, parameters, cwd = root, environment = {}) {
+  const result = spawnSync(command, parameters, {
+    cwd, stdio: "inherit", env: { ...process.env, ...environment },
+  });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} exited ${result.status}`);
 }
@@ -70,7 +73,14 @@ try {
   console.log(`Prepared installer artwork and release overlay for ${base.version}.`);
   if (args.has("--build") || args.has("--dmg-only")) {
     if (process.env.CARGO_TARGET_DIR && !isAbsolute(process.env.CARGO_TARGET_DIR)) throw new Error("CARGO_TARGET_DIR must be absolute for repeatable package paths.");
-    if (args.has("--build")) run(process.execPath, [cli, "build", "--config", releaseConfig, "--", "--locked"], platform);
+    const sparkle = extractSparkle(join(temporary, "sparkle"));
+    // Tauri supplies the locked create-dmg helper. Only the second pass below
+    // styles the signed final content, so skip Finder in Tauri's first pass.
+    if (args.has("--build")) {
+      run(process.execPath, [cli, "build", "--config", releaseConfig, "--", "--locked"], platform, {
+        CI: "true", TAURI_BUNDLER_DMG_IGNORE_CI: "false",
+      });
+    }
     const target = process.env.CARGO_TARGET_DIR || join(tauri, "target");
     const bundle = join(target, "release/bundle");
     const appName = `${base.productName}.app`;
@@ -78,33 +88,81 @@ try {
     const dmgDirectory = join(bundle, "dmg");
     const script = join(dmgDirectory, "bundle_dmg.sh");
     const image = join(dmgDirectory, `${base.productName}_${base.version}_aarch64.dmg`);
-    if (!existsSync(script) || !existsSync(image)) throw new Error("Tauri did not produce its expected arm64 DMG and create-dmg helper.");
-    // Tauri exposes no icon-size setting. Reuse its generated helper rather than
-    // vendor a second DMG implementation; the real Finder icons must be 80pt.
-    // File Provider can add Finder metadata after signing. Stage only the bundle
-    // without those attributes, keeping the code and resource seals intact.
+    if (!existsSync(script) || !existsSync(app)) throw new Error("Tauri did not produce its expected app bundle and create-dmg helper.");
+    // File Provider may add Finder attributes inside the repository. Assemble
+    // and sign the complete application on a clean staging volume.
     const stagedBundle = join(temporary, "dmg-source");
     mkdirSync(stagedBundle);
     const stagedApp = join(stagedBundle, appName);
     run("ditto", ["--norsrc", "--noextattr", app, stagedApp]);
+    const frameworks = join(stagedApp, "Contents/Frameworks");
+    const embedded = join(frameworks, "Sparkle.framework");
+    mkdirSync(frameworks, { recursive: true });
+    if (existsSync(embedded)) rmSync(embedded, { recursive: true });
+    run("ditto", ["--norsrc", "--noextattr", sparkle.framework, embedded]);
+    cpSync(sparkle.license, join(stagedApp, "Contents/Resources/Sparkle-LICENSE.txt"));
+    // Keep the upstream framework and helpers sealed. The ad-hoc host needs a
+    // local library entitlement because it and Sparkle have no Developer ID.
+    run("codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements",
+      join(artwork, "sparkle-adhoc.entitlements"), stagedApp]);
     run("codesign", ["--verify", "--deep", "--strict", stagedApp]);
-    const styledImage = join(dmgDirectory, `.${base.productName}_${base.version}_styled.dmg`);
-    if (existsSync(styledImage)) rmSync(styledImage);
-    try {
-      run("bash", [script, "--volname", base.productName, "--volicon", join(tauri, "icons/icon.icns"),
-        "--background", join(artwork, "installer-background.png"), "--window-size", String(geometry.width), String(geometry.height),
-        "--icon-size", String(geometry.iconSize), "--text-size", String(px("fs-body")),
-        "--icon", appName, String(geometry.appX), String(geometry.iconY),
-        "--app-drop-link", String(geometry.targetX), String(geometry.iconY), "--hide-extension", appName,
-        styledImage, stagedBundle], dmgDirectory);
-    } catch (error) {
-      // Keep Tauri's original candidate intact if the styled rebuild fails.
-      if (existsSync(styledImage)) rmSync(styledImage);
-      throw error;
+    // Tauri exposes no icon-size setting. Reuse its generated helper rather than
+    // vendor a second DMG implementation; the real Finder icons must be 80pt.
+    const layoutTools = join(temporary, "create-dmg");
+    mkdirSync(layoutTools);
+    cpSync(join(bundle, "share/create-dmg/support"), join(layoutTools, "support"), { recursive: true });
+    writeFileSync(join(layoutTools, ".this-is-the-create-dmg-repo"), "");
+    const finderCall = 'if /usr/bin/osascript "${APPLESCRIPT_FILE}" "${VOLUME_NAME}"; then';
+    const finderFailure = 'echo >&2 "Failed running AppleScript"';
+    const createDmg = readFileSync(script, "utf8");
+    if (!createDmg.includes(finderCall) || !createDmg.includes(finderFailure)) {
+      throw new Error("The Tauri DMG helper changed its Finder invocation.");
     }
+    // Limit the exact AppleScript child so the upstream helper can still
+    // detach its own named image and retain its ordinary failure behavior.
+    const layoutScript = join(layoutTools, "bundle_dmg.sh");
+    writeFileSync(layoutScript, createDmg
+      .replace(finderCall, 'if "$DEARPING_DMG_NODE" "$DEARPING_DMG_FINDER_TOOL" "${APPLESCRIPT_FILE}" "${VOLUME_NAME}"; then')
+      .replace(finderFailure, 'rm -f "$APPLESCRIPT_FILE"\n\t\t\t\t' + finderFailure));
+    const styledImage = join(temporary, `${base.productName}_${base.version}_styled.dmg`);
+    run("bash", [layoutScript, "--volname", base.productName, "--volicon", join(tauri, "icons/icon.icns"),
+      "--background", join(artwork, "installer-background.png"), "--window-size", String(geometry.width), String(geometry.height),
+      "--icon-size", String(geometry.iconSize), "--text-size", String(px("fs-body")),
+      "--icon", appName, String(geometry.appX), String(geometry.iconY),
+      "--app-drop-link", String(geometry.targetX), String(geometry.iconY), "--hide-extension", appName,
+      styledImage, stagedBundle], dmgDirectory, {
+      DEARPING_DMG_NODE: process.execPath,
+      DEARPING_DMG_FINDER_TOOL: join(platform, "tools/run-layout-finder.mjs"),
+    });
     run("codesign", ["--force", "--sign", "-", styledImage]);
     run("hdiutil", ["verify", styledImage]);
-    renameSync(styledImage, image);
-    console.log(`Candidate app: ${app}\nCandidate DMG: ${image}\nAd-hoc signed; not notarized. No publication performed.`);
+    const imageStage = mkdtempSync(join(dmgDirectory, ".dearping-dmg-"));
+    try {
+      const candidateImage = join(imageStage, `${base.productName}_${base.version}_aarch64.dmg`);
+      cpSync(styledImage, candidateImage);
+      renameSync(candidateImage, image);
+    } finally {
+      rmSync(imageStage, { recursive: true, force: true });
+    }
+    // Update the ordinary app output as well. Copy completely before swapping
+    // so a failed transfer preserves Tauri's original build.
+    const swap = mkdtempSync(join(dirname(app), ".dearping-app-"));
+    const candidate = join(swap, appName);
+    const original = join(swap, "original.app");
+    try {
+      run("ditto", ["--norsrc", "--noextattr", stagedApp, candidate]);
+      run("/usr/bin/xattr", ["-dr", "com.apple.FinderInfo", candidate]);
+      run("codesign", ["--verify", "--deep", "--strict", candidate]);
+      renameSync(app, original);
+      try {
+        renameSync(candidate, app);
+      } catch (error) {
+        renameSync(original, app);
+        throw error;
+      }
+    } finally {
+      if (!existsSync(original) || existsSync(app)) rmSync(swap, { recursive: true, force: true });
+    }
+    console.log(`Candidate app: ${app}\nCandidate DMG: ${image}\nSparkle ${sparkle.version}; build ${release.bundle.macOS.bundleVersion}.\nAd-hoc signed; not notarized. No publication performed.`);
   }
 } finally { rmSync(temporary, { recursive: true, force: true }); }

@@ -25,6 +25,17 @@ type PopoverVisibilityHandler = Arc<dyn Fn(bool) + Send + Sync>;
 static POPOVER_VISIBILITY_HANDLER: OnceLock<Mutex<Option<PopoverVisibilityHandler>>> = OnceLock::new();
 type QuickSendShortcutHandler = Arc<dyn Fn() + Send + Sync>;
 static QUICK_SEND_SHORTCUT_HANDLER: OnceLock<Mutex<Option<QuickSendShortcutHandler>>> = OnceLock::new();
+type AutomaticUpdatePreferenceSaver = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+static AUTOMATIC_UPDATE_PREFERENCE_SAVER: OnceLock<Mutex<Option<AutomaticUpdatePreferenceSaver>>> = OnceLock::new();
+
+extern "C" fn save_automatic_update_preference(enabled: c_int) -> c_int {
+    let save = AUTOMATIC_UPDATE_PREFERENCE_SAVER.get()
+        .and_then(|slot| slot.lock().ok().and_then(|saver| saver.clone()));
+    c_int::from(save.is_some_and(|save| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save(enabled != 0)))
+            .unwrap_or(false)
+    }))
+}
 
 extern "C" fn system_quit_callback() {
     let callback = SYSTEM_QUIT_HANDLER.get()
@@ -167,6 +178,9 @@ const DND_DARK_RGB: u32 = css_rgb(UI_STYLES, b":root[data-theme=\"dark\"] {", b"
 extern "C" {
     fn dp_set_system_quit_callback(callback: Option<extern "C" fn()>);
     fn dp_complete_system_quit() -> c_int;
+    fn dp_start_native_updater(auto_download: c_int, save_preference: extern "C" fn(c_int) -> c_int) -> c_int;
+    fn dp_check_native_updates();
+    fn dp_set_native_automatic_updates(enabled: c_int);
     fn dp_report_startup_error(message: *const c_char);
     fn dp_set_popup_input_region(frame: *const f64, frame_count: usize, menu: *const f64, menu_count: usize);
     fn dp_set_popup_focusable(focusable: i32);
@@ -533,6 +547,21 @@ impl PlatformAdapter for MacosPlatformAdapter {
     }
 
     fn supports_in_app_updates(&self) -> bool { false }
+    fn start_native_updater(&self, auto_download: bool, save_preference: AutomaticUpdatePreferenceSaver) -> bool {
+        let slot = AUTOMATIC_UPDATE_PREFERENCE_SAVER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap() = Some(save_preference);
+        let started = unsafe { dp_start_native_updater(auto_download.into(), save_automatic_update_preference) != 0 };
+        if !started {
+            *slot.lock().unwrap() = None;
+        }
+        started
+    }
+    fn check_native_updates(&self) {
+        unsafe { dp_check_native_updates() };
+    }
+    fn set_native_automatic_updates(&self, enabled: bool) {
+        unsafe { dp_set_native_automatic_updates(enabled.into()) };
+    }
     fn supports_popup_capture(&self) -> bool { false }
     fn supports_screen_share_suppression(&self) -> bool {
         true
@@ -619,10 +648,6 @@ impl PlatformAdapter for MacosPlatformAdapter {
         // macOS has no general capture exclusion. Guard the final native panel
         // order against a connected remote viewer when this preference is on.
         unsafe { dp_set_hide_during_remote(i32::from(enabled)); }
-    }
-
-    fn install_update_file(&self, _file_path: &Path) -> Result<bool, String> {
-        Err("This macOS test executable uses the release page for updates; automatic replacement is unavailable.".into())
     }
 
     fn open_external_url(&self, url: &str) -> Result<(), String> {

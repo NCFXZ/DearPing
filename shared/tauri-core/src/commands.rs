@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, State};
 pub struct SharedAppState {
     pub service: Arc<DearPingService>,
     pub adapter: Arc<dyn PlatformAdapter>,
+    pub native_updater_started: bool,
     pub popover_pinned: AtomicBool,
     /// Native material actually applied to the popover window at startup.
     pub popover_backdrop: Mutex<WindowBackdrop>,
@@ -402,6 +403,7 @@ async fn apply_preferences_patch_command(
     state: &State<'_, SharedAppState>,
     patch: PreferencesPatch,
 ) -> Result<AppStateSnapshot, String> {
+    let changes_automatic_updates = patch.auto_download_updates.is_some();
     let service = state.service.clone();
     let adapter = state.adapter.clone();
     let shortcut_change = state.shortcut_change.clone();
@@ -415,7 +417,7 @@ async fn apply_preferences_patch_command(
     })
     .await
     .map_err(|e| e.to_string())??;
-    apply_preference_side_effects(app, state, &prev, &snap);
+    apply_preference_side_effects(app, state, &prev, &snap, changes_automatic_updates);
     Ok(snap)
 }
 
@@ -450,6 +452,7 @@ fn apply_preference_side_effects(
     state: &SharedAppState,
     prev: &AppPreferences,
     snap: &AppStateSnapshot,
+    changes_automatic_updates: bool,
 ) {
     let preferences = &snap.preferences;
     if prev.theme_mode != preferences.theme_mode {
@@ -474,7 +477,15 @@ fn apply_preference_side_effects(
     if prev.hide_popup_when_screen_sharing != preferences.hide_popup_when_screen_sharing {
         crate::apply_popup_capture_exclusion(app);
     }
-    if !prev.auto_download_updates
+    if state.native_updater_started && changes_automatic_updates {
+        let app_on_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = app_on_main.state::<SharedAppState>();
+            let enabled = state.service.get_snapshot().preferences.auto_download_updates;
+            state.adapter.set_native_automatic_updates(enabled);
+        });
+    } else if !state.native_updater_started
+        && !prev.auto_download_updates
         && preferences.auto_download_updates
         && snap.update_status.state == UpdateState::Available
     {
@@ -484,7 +495,11 @@ fn apply_preference_side_effects(
 
 #[tauri::command]
 pub fn check_for_updates(state: State<'_, SharedAppState>) -> AppStateSnapshot {
-    crate::spawn_update_check(state.service.clone(), state.adapter.clone(), true);
+    if state.native_updater_started {
+        state.adapter.check_native_updates();
+    } else {
+        crate::spawn_update_check(state.service.clone(), state.adapter.clone(), true);
+    }
     state.service.get_snapshot()
 }
 

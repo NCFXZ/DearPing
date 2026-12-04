@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/native.m");
+    println!("cargo:rerun-if-changed=src/updater.m");
     println!("cargo:rerun-if-changed=icons/menu-template.png");
     println!("cargo:rerun-if-changed=icons/menu-back-template.png");
     println!("cargo:rerun-if-changed=icons/menu-front-template.png");
@@ -9,6 +10,7 @@ fn main() {
     let mut native = cc::Build::new();
     if debug { native.define("DEARPING_DEBUG_SMOKE", None); }
     native.file("src/native.m")
+        .file("src/updater.m")
         .flag("-fobjc-arc")
         .flag("-fblocks")
         .flag("-mmacosx-version-min=13.0")
@@ -17,6 +19,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=Carbon");
     println!("cargo:rustc-link-lib=framework=QuartzCore");
     println!("cargo:rustc-link-lib=framework=ServiceManagement");
+    println!("cargo:rustc-link-lib=framework=Security");
     println!("cargo:rustc-link-lib=framework=WebKit");
     println!("cargo:rustc-link-lib=framework=IOKit");
     if debug {

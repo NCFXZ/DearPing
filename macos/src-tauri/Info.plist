@@ -10,5 +10,21 @@
   <true/>
   <key>LSUIElement</key>
   <true/>
+  <key>SUFeedURL</key>
+  <string>https://raw.githubusercontent.com/NCFXZ/DearPing/macos-update-feed/appcast.xml</string>
+  <key>SUPublicEDKey</key>
+  <string>hr3ZRdjqQ59Z0vu/UPVBDJ523oaFjvOH38/TEAZ8qfw=</string>
+  <key>SUVerifyUpdateBeforeExtraction</key>
+  <true/>
+  <key>SURequireSignedFeed</key>
+  <true/>
+  <key>SUSignedFeedFailureExpirationInterval</key>
+  <integer>0</integer>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUAutomaticallyUpdate</key>
+  <true/>
+  <key>SUEnableSystemProfiling</key>
+  <false/>
 </dict>
 </plist>

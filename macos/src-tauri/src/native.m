@@ -1368,6 +1368,23 @@ void dp_system_locale(char *out, size_t capacity) {
 
 void dp_application_support(char *out, size_t capacity) {
     OnMain(^{
+#ifdef DEARPING_DEBUG_SMOKE
+        NSBundle *bundle = NSBundle.mainBundle;
+        if ([bundle.bundleIdentifier hasPrefix:@"com.dearping.update-test."]) {
+            // Sparkle relaunches through LaunchServices, which can discard the
+            // original process environment. Keep both runs on the fixture profile.
+            NSURL *parent = bundle.bundleURL.URLByDeletingLastPathComponent;
+            char resolved[PATH_MAX];
+            const char prefix[] = "/private/tmp/dearping-update-test-";
+            if (realpath(parent.fileSystemRepresentation, resolved) && strncmp(resolved, prefix, sizeof(prefix) - 1) == 0) {
+                NSURL *directory = [NSURL fileURLWithFileSystemRepresentation:resolved isDirectory:YES relativeToURL:nil];
+                CopyString([directory URLByAppendingPathComponent:@"profile" isDirectory:YES].path, out, capacity);
+            } else {
+                CopyString(nil, out, capacity);
+            }
+            return;
+        }
+#endif
         NSURL *url = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
             inDomains:NSUserDomainMask].firstObject;
         CopyString([url URLByAppendingPathComponent:@"DearPing" isDirectory:YES].path, out, capacity);

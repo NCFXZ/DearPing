@@ -342,9 +342,28 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             }
 
+            let initial_prefs = service.get_snapshot().preferences;
+            let updater_service = service.clone();
+            let native_updater_started = adapter.start_native_updater(
+                initial_prefs.auto_download_updates,
+                Arc::new(move |enabled| {
+                    if updater_service.get_snapshot().preferences.auto_download_updates == enabled {
+                        return enabled;
+                    }
+                    let patch = PreferencesPatch {
+                        auto_download_updates: Some(enabled),
+                        ..PreferencesPatch::default()
+                    };
+                    if let Err(error) = updater_service.patch_preferences(patch) {
+                        tracing::warn!(%error, "Could not save native automatic update preference");
+                    }
+                    updater_service.get_snapshot().preferences.auto_download_updates
+                }),
+            );
             let shared_state = SharedAppState {
                 service: service.clone(),
                 adapter: adapter.clone(),
+                native_updater_started,
                 popover_pinned: AtomicBool::new(false),
                 popover_backdrop: Mutex::new(WindowBackdrop::None),
                 autostart_change: Arc::new(Mutex::new(())),
@@ -390,7 +409,6 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 if visible { refresh_autostart(&vis_app.state::<SharedAppState>()); }
             }));
 
-            let initial_prefs = service.get_snapshot().preferences;
             if adapter.platform_name() == "macos" {
                 if let Some(raw) = app.get_webview_window("popup").as_ref().and_then(extract_raw_window_handle) {
                     adapter.set_popup_capture_excluded(raw, initial_prefs.hide_popup_when_screen_sharing);
@@ -520,13 +538,15 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 }
             });
 
-            // Background GitHub Releases update check shortly after startup (zero startup latency impact)
-            let svc_update = service.clone();
-            let adapter_update = adapter.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                spawn_update_check(svc_update, adapter_update, true);
-            });
+            if !native_updater_started {
+                // Platforms without a native updater still check GitHub shortly after startup.
+                let svc_update = service.clone();
+                let adapter_update = adapter.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    spawn_update_check(svc_update, adapter_update, true);
+                });
+            }
 
             // Forward service events to Tauri windows and show/hide top popup
             let app_handle_events = app.handle().clone();

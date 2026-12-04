@@ -243,8 +243,22 @@ pub trait PlatformAdapter: Send + Sync {
     /// itself, such as a taskbar theme change.
     fn set_tray_artwork_change_handler(&self, _handler: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
-    /// Development hosts and platforms without a verified installer use the release page.
+    /// Whether the shared updater can download and pass an asset to the native installer.
     fn supports_in_app_updates(&self) -> bool { true }
+
+    /// Starts a platform-managed updater on the UI thread. False selects the shared updater.
+    /// The callback persists changes from its own UI and returns the saved preference.
+    fn start_native_updater(
+        &self,
+        _auto_download: bool,
+        _save_preference: std::sync::Arc<dyn Fn(bool) -> bool + Send + Sync>,
+    ) -> bool { false }
+
+    /// Opens the platform's update UI after a successful start.
+    fn check_native_updates(&self) {}
+
+    /// Applies a committed preference to the platform-managed updater on the UI thread.
+    fn set_native_automatic_updates(&self, _enabled: bool) {}
 
     /// False means settings must show the capability limitation instead of a working switch.
     fn supports_popup_capture(&self) -> bool { true }

@@ -652,6 +652,21 @@ mod tests {
     }
 
     #[test]
+    fn shared_release_keeps_mac_feed_and_deltas_out_of_windows_updates() {
+        let tag = "v1.2.0";
+        let mut release = release(tag, "DearPing_1.2.0_aarch64.dmg");
+        release.assets.push(release_asset(tag, "appcast.xml"));
+        release.assets.push(release_asset(tag, "DearPing_1.2.0_from_1.1.0_aarch64.delta"));
+        assert!(!select_platform_release(vec![release.clone()], "1.1.1", "windows").has_update);
+
+        release.assets.push(release_asset(tag, "DearPing_1.2.0_x64-setup.exe"));
+        let mac = select_platform_release(vec![release.clone()], "1.1.0", "macos");
+        assert_eq!(mac.asset_name.as_deref(), Some("DearPing_1.2.0_aarch64.dmg"));
+        let windows = select_platform_release(vec![release], "1.1.1", "windows");
+        assert_eq!(windows.asset_name.as_deref(), Some("DearPing_1.2.0_x64-setup.exe"));
+    }
+
+    #[test]
     fn installation_rechecks_a_complete_file_even_when_its_size_did_not_change() {
         let dir = std::env::temp_dir().join(format!("dearping-install-verification-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
