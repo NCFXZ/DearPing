@@ -6,16 +6,23 @@ export interface PortraitMotion {
   driftPeriod: number; swayPeriod: number; swaySecondary: number;
 }
 export function readPortraitMotion(style: { getPropertyValue(name: string): string }): PortraitMotion {
+  // Production CSS optimization may serialize 1800ms as 1.8s. Both are CSS <time> values.
+  const duration = (name: string) => {
+    const value = style.getPropertyValue(`--portrait-${name}`).trim();
+    const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(ms|s)$/i.exec(value);
+    if (!match || !Number.isFinite(Number(match[1]))) throw new Error(`Missing portrait token: ${name}`);
+    return Number(match[1]) / (match[2].toLowerCase() === "ms" ? 1000 : 1);
+  };
   const token = (name: string, unit: string, divisor = 1) => {
     const value = style.getPropertyValue(`--portrait-${name}`).trim();
     if (!value.endsWith(unit) || !Number.isFinite(parseFloat(value))) throw new Error(`Missing portrait token: ${name}`);
     return parseFloat(value) / divisor;
   };
   return {
-    inhale: token("inhale", "ms", 1000), exhale: token("exhale", "ms", 1000), headLag: token("head-lag", "ms", 1000),
+    inhale: duration("inhale"), exhale: duration("exhale"), headLag: duration("head-lag"),
     breathLift: token("breath-lift", "%", 100), chestExpand: token("chest-expand", "%", 100), chestRise: token("chest-rise", "%", 100),
     rigidBreathScale: token("rigid-breath-scale", "%", 100),
-    headSway: token("head-sway", "deg"), blinkMin: token("blink-min", "ms", 1000), blinkMax: token("blink-max", "ms", 1000),
-    driftPeriod: token("drift-period", "ms", 1000), swayPeriod: token("sway-period", "ms", 1000), swaySecondary: token("sway-secondary", "ms", 1000),
+    headSway: token("head-sway", "deg"), blinkMin: duration("blink-min"), blinkMax: duration("blink-max"),
+    driftPeriod: duration("drift-period"), swayPeriod: duration("sway-period"), swaySecondary: duration("sway-secondary"),
   };
 }

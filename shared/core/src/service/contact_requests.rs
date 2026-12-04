@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 const MAX_PENDING_REQUESTS: usize = 50;
 const MAX_NAME_CHARS: usize = 40;
+// A supported custom avatar is at most 512 KiB including its base64 prefix.
+// Leave room for profile fields, without persisting megabytes of ignored JSON.
+const MAX_REQUEST_METADATA_BYTES: usize = 512 * 1024 + 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RequestMetadata {
@@ -102,7 +105,7 @@ fn request_notice(req: &StoredContactRequest, auto_expand: bool) -> PopupPayload
         header_label: "好友请求".into(), message: format!("{} 想添加你", req.sender_name),
         avatar_id: req.sender_avatar_id.clone(), custom_avatar_url: req.sender_custom_avatar_url.clone(),
         sender_name: req.sender_name.clone(), created_at_ms: req.received_at_ms, is_snooze_followup: false,
-        origin_contact_id: None, auto_expand, is_preview: false, queued_remaining: 0, is_daily_reminder: false,
+        origin_contact_id: None, auto_expand, is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false,
         relation: Some(req.relation.clone()) }
 }
 
@@ -276,14 +279,18 @@ impl DearPingService {
                 WireContactRequest::Request { sealed } => {
                     if guard.persisted.contact_requests.iter().any(|r| r.id == request_id) { return; }
                     if guard.persisted.handled_contact_requests.contains(&request_id) { return; }
+                    if guard.persisted.contact_requests.len() >= MAX_PENDING_REQUESTS ||
+                        sealed.payload.len() > (MAX_REQUEST_METADATA_BYTES + 16).div_ceil(3) * 4 { return; }
                     let Ok(identity) = Identity::from_secret_hex(&guard.persisted.friend_identity_secret) else { return; };
                     let Ok((plain, credentials)) = friend_crypto::open_request(&identity, &request_id, &sealed) else { return; };
+                    if plain.len() > MAX_REQUEST_METADATA_BYTES { return; }
                     let Ok(w) = serde_json::from_slice::<RequestMetadata>(&plain) else { return; };
                     let name: String = w.sender_name.trim().chars().take(MAX_NAME_CHARS).collect();
                     let valid = !name.is_empty() && w.relation != RelationKind::SelfUser && w.sender_user_id != guard.persisted.device_sync.user_id &&
+                        (1..=64).contains(&w.sender_user_id.len()) && w.sender_user_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') &&
                         !w.sender_avatar_id.trim().is_empty() && w.sender_avatar_id.len() <= 64 && crate::validation::valid_custom_avatar(&w.sender_custom_avatar_url) &&
                         derive_room_keys(&credentials.room_secret).map_or(false, |k| !guard.persisted.revoked_pairings.contains_key(&k.room_id));
-                    if !valid || guard.persisted.contact_requests.len() >= MAX_PENDING_REQUESTS { return; }
+                    if !valid { return; }
                     let checkpoint = guard.clone();
                     let req = StoredContactRequest { id: request_id, sender_user_id: w.sender_user_id, sender_name: name,
                         sender_avatar_id: w.sender_avatar_id, sender_custom_avatar_url: w.sender_custom_avatar_url, relation: w.relation,
@@ -326,6 +333,6 @@ pub(super) fn mark_request_accepted(inner: &mut InnerState, contact_id: &str, pe
         header_label: "好友请求".into(), message: format!("{name} 已同意你的请求"), avatar_id: avatar_id.to_string(),
         custom_avatar_url: custom_avatar_url.clone(), sender_name: name, created_at_ms: now_ms, is_snooze_followup: false,
         origin_contact_id: Some(contact_id.to_string()), auto_expand: inner.persisted.preferences.auto_expand_popup,
-        is_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: Some(contact.relation.clone()) };
+        is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: Some(contact.relation.clone()) };
     Some((notice, pending))
 }

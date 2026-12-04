@@ -7,6 +7,8 @@ mod devices_tests;
 mod contact_requests_tests;
 #[cfg(test)]
 mod adversarial_tests;
+#[cfg(test)]
+mod runtime_tests;
 use crate::device_sync::{self, ReceiptStatus};
 use devices::{put_receipt, receipt_blocks, reconcile_receipts, remember_snooze_delivery, recover_unread_pings};
 use crate::crypto::{derive_room_keys, generate_pairing_code};
@@ -49,7 +51,10 @@ struct InnerState {
     sync_status: SyncStatusInfo,
     update_status: UpdateStatusInfo,
     active_popup: Option<PopupPayload>,
-    /// True while platform reports active screen-sharing/presenting and user enabled hide-on-share.
+    /// One fresh queued arrival may replace a compact presentation on opt-in
+    /// hosts. Requeued/presented notifications never create this runtime marker.
+    latest_pending_arrival: Option<String>,
+    /// Combined display privacy decision for this computer, including mirroring.
     runtime_suppressed: bool,
     devices_ready: bool,
     device_barrier: bool,
@@ -126,7 +131,8 @@ impl DearPingService {
         }
         device_sync::purge_revoked_contacts(&mut persisted);
         device_sync::capture_changes(&mut persisted);
-        let _ = store.save(&persisted);
+        // Identity migration must be durable before its inbox is advertised.
+        store.save(&persisted).map_err(|error| error.to_string())?;
 
         let (events_tx, _) = broadcast::channel(64);
         let service = Self {
@@ -137,6 +143,7 @@ impl DearPingService {
                 sync_status: SyncStatusInfo::default(),
                 update_status: UpdateStatusInfo::idle(env!("CARGO_PKG_VERSION")),
                 active_popup: None,
+                latest_pending_arrival: None,
                 runtime_suppressed: false,
                 devices_ready: false,
                 device_barrier: false,
@@ -158,7 +165,7 @@ impl DearPingService {
                 inner.persisted.seen_remote_ping_ids.retain(|id| !unread.contains(id));
                 reconcile_receipts(&mut inner, Utc::now().timestamp_millis());
                 recover_unread_pings(&mut inner);
-                let _ = service.save_inner(&mut inner);
+                service.save_inner(&mut inner).map_err(|error| error.to_string())?;
             }
         }
         service.reconfigure_sync_transport();
@@ -180,6 +187,10 @@ impl DearPingService {
         build_snapshot(&guard)
     }
 
+    pub fn hide_popup_when_screen_sharing(&self) -> bool {
+        self.inner.lock().unwrap().persisted.preferences.hide_popup_when_screen_sharing
+    }
+
     pub fn get_active_popup(&self) -> Option<PopupPayload> {
         self.inner.lock().unwrap().active_popup.clone()
     }
@@ -197,12 +208,17 @@ impl DearPingService {
                 if !active.is_preview {
                     active.queued_remaining = 0;
                     let dup = guard.persisted.pending_popups.iter().any(|p| {
-                        p.id == active.id && p.source_kind == active.source_kind
+                        device_sync::popup_key(p) == device_sync::popup_key(&active)
                     });
                     if !dup {
                         guard.persisted.pending_popups.insert(0, active);
                     }
-                    let _ = self.save_inner(&mut guard);
+                    // Keep the unread notice hidden even if the disk is full.
+                    // Its last committed open_notification is recovered on
+                    // restart, and a successful resume persists the queue.
+                    if let Err(error) = self.save_inner(&mut guard) {
+                        tracing::warn!(%error, "Failed to persist the deferred notification");
+                    }
                 }
                 Some(build_snapshot(&guard))
             } else {
@@ -210,11 +226,12 @@ impl DearPingService {
             }
         };
         if let Some(snap) = maybe_snap {
-            self.emit_state_changed(snap);
+            // Presentation and its queue are local to this computer.
+            let _ = self.events_tx.send(ServiceEvent::StateChanged(snap));
         }
     }
 
-    /// Updates runtime screen-share suppression state; automatically flushes queued popups when cleared.
+    /// Resume queued notifications when display privacy and all other guards allow it.
     pub fn set_runtime_suppressed(&self, suppressed: bool) {
         let now_ms = Utc::now().timestamp_millis();
         let (flushed_popup, maybe_snap) = {
@@ -222,9 +239,13 @@ impl DearPingService {
             let was = guard.runtime_suppressed;
             guard.runtime_suppressed = suppressed;
             if was && !suppressed {
+                let mut checkpoint = guard.clone();
+                // A failed flush must leave the transition retryable on the
+                // next privacy poll, before emitting any visible notification.
+                checkpoint.runtime_suppressed = was;
                 let next = pop_next_pending_popup(&mut guard, now_ms);
                 if next.is_some() {
-                    let _ = self.save_inner(&mut guard);
+                    if self.save_transaction(&mut guard, checkpoint).is_err() { return; }
                     (next, Some(build_snapshot(&guard)))
                 } else {
                     (None, None)
@@ -243,6 +264,47 @@ impl DearPingService {
 
     pub fn get_update_status(&self) -> UpdateStatusInfo {
         self.inner.lock().unwrap().update_status.clone()
+    }
+
+    /// Opt-in presentation change only: put the current unread notice behind the
+    /// queue and present the newest fresh arrival. No acknowledgement or snooze.
+    /// A no-op emits nothing, so StateChanged listeners cannot rotate old items.
+    pub fn present_next_pending_popup(&self, expected: crate::domain::NotificationRef) -> Result<bool, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        let (popup, snapshot) = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(active) = inner.active_popup.as_ref() else { return Ok(false); };
+            if active.is_preview || active.id != expected.id || active.occurrence_key != expected.occurrence_key || is_suppressed(&inner) {
+                return Ok(false);
+            }
+            let active_key = device_sync::popup_key(active);
+            let Some(key) = inner.latest_pending_arrival.clone() else { return Ok(false); };
+            let candidate = inner.persisted.pending_popups.iter().position(|p| device_sync::popup_key(p) == key);
+            let Some(index) = candidate else { inner.latest_pending_arrival = None; return Ok(false); };
+            let pending = &inner.persisted.pending_popups[index];
+            if key == active_key || pending.is_preview || receipt_blocks(&inner.persisted, pending, now_ms) ||
+                (pending.is_daily_reminder && now_ms.saturating_sub(pending.created_at_ms) > DAILY_REMINDER_BACKLOG_MAX_AGE_MS) {
+                inner.latest_pending_arrival = None;
+                return Ok(false);
+            }
+            let checkpoint = inner.clone();
+            let mut next = inner.persisted.pending_popups.remove(index);
+            let mut previous = inner.active_popup.take().unwrap();
+            previous.queued_remaining = 0;
+            if !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == active_key) {
+                inner.persisted.pending_popups.push(previous);
+            }
+            next.auto_expand = inner.persisted.preferences.auto_expand_popup;
+            next.queued_remaining = inner.persisted.pending_popups.len();
+            remember_snooze_delivery(&mut inner.persisted, &next);
+            inner.active_popup = Some(next.clone());
+            inner.latest_pending_arrival = None;
+            self.save_transaction(&mut inner, checkpoint)?;
+            (next, build_snapshot(&inner))
+        };
+        let _ = self.events_tx.send(ServiceEvent::PopupTriggered(popup));
+        self.emit_state_changed(snapshot);
+        Ok(true)
     }
 
     pub fn set_update_status(&self, status: UpdateStatusInfo) -> AppStateSnapshot {
@@ -447,27 +509,30 @@ impl DearPingService {
     }
 
     pub fn delete_reminder(&self, reminder_id: &str) -> Result<AppStateSnapshot, String> {
-        let (snapshot, maybe_room_sync) = {
+        let (snapshot, maybe_room_sync, dismissed, next) = {
             let mut guard = self.inner.lock().unwrap();
-            let checkpoint=guard.clone();
-            let removed = guard
-                .persisted
-                .reminders
-                .iter()
-                .find(|r| r.id == reminder_id)
-                .cloned();
+            let Some(removed) = guard.persisted.reminders.iter().find(|r| r.id == reminder_id).cloned() else {
+                return Ok(build_snapshot(&guard));
+            };
+            let checkpoint = guard.clone();
             guard.persisted.reminders.retain(|r| r.id != reminder_id);
-            self.save_transaction(&mut guard,checkpoint)?;
+            let dismissed = pairing::clear_orphaned_active(&mut guard);
+            let next = pop_next_pending_popup(&mut guard, Utc::now().timestamp_millis());
+            self.save_transaction(&mut guard, checkpoint)?;
 
-            let room_sync = removed
-                .filter(|r| r.direction == MessageDirection::Outgoing)
-                .and_then(|r| build_room_state_for_contact(&guard.persisted, &r.target_contact_id));
-            (build_snapshot(&guard), room_sync)
+            let room_sync = if removed.direction == MessageDirection::Outgoing {
+                build_room_state_for_contact(&guard.persisted, &removed.target_contact_id)
+            } else {
+                None
+            };
+            (build_snapshot(&guard), room_sync, dismissed, next)
         };
 
         if let Some((room, wire_state)) = maybe_room_sync {
             self.transport.publish_state(room, wire_state);
         }
+        if let Some(next) = next { let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next)); }
+        else if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         self.emit_state_changed(snapshot.clone());
         Ok(snapshot)
     }
@@ -545,6 +610,7 @@ impl DearPingService {
                     origin_contact_id: Some(contact.id.clone()),
                     auto_expand: guard.persisted.preferences.auto_expand_popup,
                     is_preview: false,
+                    is_default_preview: false,
                     queued_remaining: 0,
                     is_daily_reminder: false,
                     relation: None,
@@ -887,6 +953,7 @@ impl DearPingService {
                         origin_contact_id: Some(rem.target_contact_id.clone()),
                         auto_expand,
                         is_preview: true,
+                        is_default_preview: false,
                         queued_remaining: 0,
                         is_daily_reminder: false,
                         relation: None,
@@ -898,6 +965,9 @@ impl DearPingService {
                 default_preview_popup(&guard.persisted, now_ms)
             };
 
+            // Preview temporarily owns the surface; it must not replace an
+            // actual unread delivery. Existing preview actions then resume it.
+            devices::defer_active_popup(&mut guard);
             guard.active_popup = Some(payload.clone());
             (payload, build_snapshot(&guard))
         };
@@ -1167,6 +1237,7 @@ impl DearPingService {
                                 origin_contact_id: Some(rem.target_contact_id.clone()),
                                 auto_expand,
                                 is_preview: false,
+                                is_default_preview: false,
                                 queued_remaining: 0,
                                 is_daily_reminder: is_daily,
                                 relation: None,
@@ -1188,6 +1259,7 @@ impl DearPingService {
                                 origin_contact_id: Some(rem.target_contact_id.clone()),
                                 auto_expand,
                                 is_preview: false,
+                                is_default_preview: false,
                                 queued_remaining: 0,
                                 is_daily_reminder: matches!(rem.schedule, ScheduleRule::Daily { .. }),
                                 relation: None,
@@ -1217,6 +1289,7 @@ impl DearPingService {
                             origin_contact_id: Some(ping.target_contact_id.clone()),
                             auto_expand,
                             is_preview: false,
+                            is_default_preview: false,
                             queued_remaining: 0,
                             is_daily_reminder: false,
                             relation: None,
@@ -1324,7 +1397,7 @@ impl DearPingService {
                         !crate::validation::valid_custom_avatar(&wire.sender_custom_avatar_url) { return; }
                     if wire.sender_user_id.as_deref() == Some(inner.persisted.device_sync.user_id.as_str()) || inner.persisted.device_sync.members.contains_key(&wire.sender_device_id) { return; }
                 }
-                let (new_popup, app_snapshot, outgoing_acked, accepted_request) = {
+                let (new_popup, app_snapshot, outgoing_acked, accepted_request, dismissed) = {
                     let mut guard = self.inner.lock().unwrap();
                     if guard.persisted.device_sync.removed || !guard.persisted.contacts.iter().any(|c| c.id == contact_id &&
                         room_subscription_for_contact(c).map_or(false, |r| r.room_id == room_id) &&
@@ -1403,8 +1476,8 @@ impl DearPingService {
                             devices::merge_peer_receipt(&mut guard.persisted, receipt);
                         }
                     }
-                    let dismissed = reconcile_receipts(&mut guard, now_ms);
-                    if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
+                    let orphaned = pairing::clear_orphaned_active(&mut guard);
+                    let dismissed = reconcile_receipts(&mut guard, now_ms) || orphaned;
 
                     // Merge ALL unseen offline pings from snapshot in chronological order (no 24h cutoff)
                     let mut seen: HashSet<String> =
@@ -1478,6 +1551,7 @@ impl DearPingService {
                             origin_contact_id: Some(contact_id.clone()),
                             auto_expand,
                             is_preview: false,
+                            is_default_preview: false,
                             queued_remaining: 0,
                             is_daily_reminder: false,
                             relation: None,
@@ -1489,6 +1563,9 @@ impl DearPingService {
                         }
                     }
 
+                    if dismissed && first_emitted_popup.is_none() {
+                        first_emitted_popup = pop_next_pending_popup(&mut guard, now_ms);
+                    }
                     // Ensure the first emitted popup reflects the final backlog count after all unseen pings are enqueued
                     let remaining_len = guard.persisted.pending_popups.len();
                     if let Some(ref mut first) = first_emitted_popup {
@@ -1503,9 +1580,10 @@ impl DearPingService {
                     trim_seen_ids(&mut guard.persisted.seen_remote_ping_ids);
                     guard.sync_status.last_sync_ms = Some(now_ms);
                     if self.save_transaction(&mut guard, checkpoint).is_err() { return; }
-                    (first_emitted_popup, build_snapshot(&guard), outgoing_acked, accepted_request)
+                    (first_emitted_popup, build_snapshot(&guard), outgoing_acked, accepted_request, dismissed)
                 };
 
+                if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
                 if accepted_request.is_some() { self.publish_pending_contact_requests(); }
                 if outgoing_acked || accepted_request.is_some() { self.publish_room_state_by_id(&contact_id); }
                 if let Some(popup) = new_popup {
@@ -1612,6 +1690,7 @@ impl DearPingService {
                                     origin_contact_id: Some(contact_id),
                                     auto_expand,
                                     is_preview: false,
+                                    is_default_preview: false,
                                     queued_remaining: 0,
                                     is_daily_reminder: false,
                                     relation: None,
@@ -1945,7 +2024,7 @@ fn build_snapshot(inner: &InnerState) -> AppStateSnapshot {
         sync_status: inner.sync_status.clone(),
         autostart_enabled: inner.persisted.autostart_enabled,
         preferences: inner.persisted.preferences.clone(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: inner.update_status.current_version.clone(),
         update_status: inner.update_status.clone(),
         active_popup: inner.active_popup.clone(),
         timezone_label: local_timezone_label(),
@@ -1994,6 +2073,7 @@ fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<Popu
     }
 
     popup.queued_remaining = 0;
+    inner.latest_pending_arrival = Some(device_sync::popup_key(&popup));
     inner.persisted.pending_popups.push(popup);
     // Keep backlog bounded; drop stale daily items first if cap is exceeded.
     while inner.persisted.pending_popups.len() > MAX_PENDING_POPUPS {
@@ -2047,7 +2127,7 @@ fn default_preview_popup(persisted: &PersistedState, now_ms: i64) -> PopupPayloa
                                 occurrence_key: None,
         source_kind: PopupSourceKind::ScheduledReminder,
         header_label: "定时提醒".to_string(),
-        message: "记得喝水!!!".to_string(),
+        message: "记得喝水！".to_string(),
         avatar_id: persisted.profile.avatar_id.clone(),
         custom_avatar_url: persisted.profile.custom_avatar_url.clone(),
         sender_name: persisted.profile.display_name.clone(),
@@ -2056,6 +2136,7 @@ fn default_preview_popup(persisted: &PersistedState, now_ms: i64) -> PopupPayloa
         origin_contact_id: Some("self".to_string()),
         auto_expand: persisted.preferences.auto_expand_popup,
         is_preview: true,
+        is_default_preview: true,
         queued_remaining: 0,
         is_daily_reminder: false,
         relation: None,

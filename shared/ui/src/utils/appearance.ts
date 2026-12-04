@@ -1,48 +1,28 @@
 import { api, isTauriRuntime } from "../api";
 import type { SystemAppearance, ThemeMode } from "../types";
+import { accentRgbCss, createAccentPalette, type AccentTheme } from "./accentPalette";
 
 /**
  * 系统外观接入（规范见 `UI设计规范.md` §3.6）：
- * - 系统主题色 → `--sys-accent-light / --sys-accent-dark`（及其上的文字色），由 styles.css 映射为 `--accent`；
+ * - 系统主题色保留给 `--accent`；有底色的控件使用单独校验过对比度的 fill / gradient / hover 与文字色；
  * - 原生窗口材质 → `<html data-backdrop="glass|solid">`；
  * - 原生窗口边框 → `<html data-frame="native|custom">`（native 时由系统绘制圆角、描边与阴影）。
  */
 
-type Rgb = [number, number, number];
-
-function parseHex(hex: string | null | undefined): Rgb | null {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex?.trim() ?? "");
-  if (!m) return null;
-  const n = parseInt(m[1], 16);
-  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
-}
-
-function relativeLuminance([r, g, b]: Rgb): number {
-  const lin = (c: number) => {
-    const s = c / 255;
-    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-  };
-  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-}
-
-/** 主题色上的文字：白字与深色字中对比度更高者。 */
-function textOnAccent(rgb: Rgb): string {
-  const l = relativeLuminance(rgb);
-  const contrastWhite = 1.05 / (l + 0.05);
-  const contrastDark = (l + 0.05) / (relativeLuminance([29, 29, 31]) + 0.05);
-  return contrastWhite >= contrastDark ? "#FFFFFF" : "#1D1D1F";
-}
-
-function setAccentVar(name: string, hex: string | null | undefined): void {
+function setAccentVar(name: AccentTheme, hex: string | null | undefined): void {
   const root = document.documentElement.style;
-  const rgb = parseHex(hex);
-  if (!rgb) {
-    root.removeProperty(`--sys-accent-${name}`);
-    root.removeProperty(`--sys-on-accent-${name}`);
+  const palette = createAccentPalette(hex, name);
+  if (!palette) {
+    for (const token of ["accent", "accent-fill", "accent-gradient", "accent-hover", "on-accent"]) {
+      root.removeProperty(`--sys-${token}-${name}`);
+    }
     return;
   }
-  root.setProperty(`--sys-accent-${name}`, `rgb(${rgb.join(" ")})`);
-  root.setProperty(`--sys-on-accent-${name}`, textOnAccent(rgb));
+  root.setProperty(`--sys-accent-${name}`, accentRgbCss(palette.accent));
+  root.setProperty(`--sys-accent-fill-${name}`, accentRgbCss(palette.fill));
+  root.setProperty(`--sys-accent-gradient-${name}`, accentRgbCss(palette.gradient));
+  root.setProperty(`--sys-accent-hover-${name}`, accentRgbCss(palette.hover));
+  root.setProperty(`--sys-on-accent-${name}`, palette.text);
 }
 
 export function applySystemAppearance(a: SystemAppearance): void {
@@ -51,6 +31,8 @@ export function applySystemAppearance(a: SystemAppearance): void {
   setAccentVar("dark", a.accent_color_light ?? a.accent_color);
 
   const root = document.documentElement;
+  if (a.platform) root.dataset.platform = a.platform;
+  else delete root.dataset.platform;
   if (!isTauriRuntime()) {
     root.dataset.preview = "true";
     root.style.setProperty(
@@ -62,6 +44,9 @@ export function applySystemAppearance(a: SystemAppearance): void {
     root.style.removeProperty("--preview-wallpaper");
   }
   root.dataset.frame = a.native_window_frame ? "native" : "custom";
+  root.dataset.captureProtection = a.popup_capture_supported === false ? "unsupported" : "supported";
+  root.dataset.screenShareSuppression = a.screen_share_suppression_supported === false ? "unsupported" : "supported";
+  root.dataset.autostartSupported = a.autostart_supported === false ? "unsupported" : "supported";
   root.dataset.backdrop =
     a.window_backdrop !== "none" && !a.reduce_transparency ? "glass" : "solid";
 }

@@ -4,9 +4,11 @@ target/
 
 # Node / Frontend
 node_modules/
+.vite/
 shared/ui/dist/
 windows/.animation-tools/
 windows/src-tauri/gen/
+macos/src-tauri/gen/
 
 # OS & Editor
 .DS_Store

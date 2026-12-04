@@ -7,6 +7,9 @@ import type {
   NotificationRef,
   CreateReminderInput,
   PopupPayload,
+  PopupLayout,
+  PopupPointer,
+  PopupInputRegion,
   RelationKind,
   ScheduleRule,
   SendContactRequestInput,
@@ -17,10 +20,18 @@ import type {
   UpdateReminderInput,
   UpsertContactInput,
 } from "./types";
+import { normalizePopupLayout, previewPopupLayout } from "./utils/popupLayout";
 
 export const EVENT_STATE_CHANGED = "dearping://state";
 export const EVENT_POPUP_TRIGGERED = "dearping://popup";
 export const EVENT_POPUP_DISMISSED = "dearping://popup-dismiss";
+export const EVENT_POPUP_LAYOUT = "dearping://popup-layout";
+export const EVENT_POPUP_POINTER = "dearping://popup-pointer";
+export const EVENT_POPUP_CLICK = "dearping://popup-click";
+export const EVENT_POPUP_COLLAPSE = "dearping://popup-collapse";
+export const EVENT_PREPARE_QUIT = "dearping://prepare-quit";
+export const EVENT_OPEN_SETTINGS = "dearping://open-settings";
+export const EVENT_POPOVER_VISIBILITY = "dearping://popover-visibility";
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -144,10 +155,10 @@ const mockState: AppStateSnapshot = {
     hide_popup_when_screen_sharing: true,
     auto_download_updates: true,
   },
-  app_version: "1.0.0",
+  app_version: "1.1.0",
   update_status: {
     state: "idle",
-    current_version: "1.0.0",
+    current_version: "1.1.0",
     latest_version: null,
     release_notes: null,
     release_url: "https://github.com/NCFXZ/DearPing/releases/latest",
@@ -302,13 +313,14 @@ function buildPreviewPopupFromHash(): PopupPayload {
     id: "demo",
     source_kind: "instant_ping",
     header_label: "来自 老公",
-    message: "记得喝水!!!",
+    message: "记得喝水！",
     avatar_id: "boy_beanie",
     sender_name: "老公",
     created_at_ms: now - 2 * 60_000,
     is_snooze_followup: false,
     auto_expand: autoExpand,
     is_preview: true,
+    is_default_preview: true,
     queued_remaining: 0,
   };
 }
@@ -327,6 +339,19 @@ if (typeof window !== "undefined" && !isTauriRuntime()) {
 }
 
 const baseApi = {
+  async getPendingSettingsRequest(): Promise<number> {
+    return isTauriRuntime() ? invoke<number>("get_pending_settings_request") : 0;
+  },
+
+  async acknowledgeSettingsRequest(revision: number): Promise<void> {
+    if (isTauriRuntime()) await invoke("acknowledge_settings_request", { revision });
+  },
+
+  async onOpenSettings(cb: (revision: number) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<number>(EVENT_OPEN_SETTINGS, event => cb(event.payload));
+  },
+
   async createMyDeviceCode(deviceName: string): Promise<string> {
     if (!isTauriRuntime()) {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -415,6 +440,30 @@ const baseApi = {
       return mockState.active_popup ?? buildPreviewPopupFromHash();
     }
     return invoke<PopupPayload | null>("get_active_popup");
+  },
+
+  async setPopupInputRegion(region: PopupInputRegion): Promise<void> {
+    if (isTauriRuntime()) await invoke("set_popup_input_region", { region });
+  },
+
+  async getPopupLayout(): Promise<PopupLayout> {
+    if (!isTauriRuntime()) return previewPopupLayout(window.location.search, import.meta.env.DEV);
+    return normalizePopupLayout(await invoke<PopupLayout>("popup_layout"));
+  },
+
+  async onPopupClick(cb: (pointer: PopupPointer) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PopupPointer>(EVENT_POPUP_CLICK, event => cb(event.payload));
+  },
+
+  async onPopupPointer(cb: (pointer: PopupPointer) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PopupPointer>(EVENT_POPUP_POINTER, event => cb(event.payload));
+  },
+
+  async onPopupLayoutChanged(cb: (layout: PopupLayout) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<PopupLayout>(EVENT_POPUP_LAYOUT, event => cb(normalizePopupLayout(event.payload)));
   },
 
   async createReminder(input: CreateReminderInput): Promise<AppStateSnapshot> {
@@ -768,7 +817,7 @@ const baseApi = {
         id: `demo-preview-${Date.now()}`,
         source_kind: "instant_ping",
         header_label: `来自 ${mockState.profile.display_name}`,
-        message: "记得喝水!!!",
+        message: "记得喝水！",
         avatar_id: mockState.profile.avatar_id,
         custom_avatar_url: mockState.profile.custom_avatar_url ?? null,
         sender_name: mockState.profile.display_name,
@@ -776,6 +825,7 @@ const baseApi = {
         is_snooze_followup: false,
         auto_expand: mockState.preferences.auto_expand_popup,
         is_preview: true,
+        is_default_preview: true,
         queued_remaining: 0,
       };
       mockState.active_popup = payload;
@@ -787,6 +837,16 @@ const baseApi = {
       return payload;
     }
     return invoke<PopupPayload>("preview_popup", { reminderId: reminderId ?? null });
+  },
+
+  async presentNextPendingPopup(expected: NotificationRef): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>("present_next_pending_popup", { expected });
+  },
+
+  async notifyPopupAnimationFinished(quitToken: number | null = null): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("popup_animation_finished", { quitToken });
   },
 
   async acknowledgePopup(expected?: NotificationRef): Promise<AppStateSnapshot> {
@@ -851,6 +911,21 @@ const baseApi = {
   async onPopupDismissed(cb: () => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen(EVENT_POPUP_DISMISSED, () => cb());
+  },
+
+  async onPopupCollapseRequested(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen(EVENT_POPUP_COLLAPSE, () => cb());
+  },
+
+  async onPrepareQuit(cb: (token: number) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<number>(EVENT_PREPARE_QUIT, event => cb(event.payload));
+  },
+
+  async onPopoverVisibility(cb: (visible: boolean) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<boolean>(EVENT_POPOVER_VISIBILITY, (e) => cb(Boolean(e.payload)));
   },
 };
 

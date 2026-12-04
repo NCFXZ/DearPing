@@ -24,6 +24,7 @@ export function usePresence<T>(
   exitMs: number = MOTION.exit
 ): { item: T | null; closing: boolean } {
   const active = Boolean(value);
+  const effectiveExitMs = prefersReducedMotion() ? 0 : exitMs;
   const [item, setItem] = useState<T | null>(active ? (value as T) : null);
 
   useEffect(() => {
@@ -31,9 +32,17 @@ export function usePresence<T>(
       setItem(value as T);
       return;
     }
-    const timer = window.setTimeout(() => setItem(null), exitMs);
+    if (effectiveExitMs <= 0) {
+      setItem(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setItem(null), effectiveExitMs);
     return () => window.clearTimeout(timer);
-  }, [value, exitMs]);
+  }, [value, effectiveExitMs]);
+
+  if (!active && effectiveExitMs <= 0) {
+    return { item: null, closing: false };
+  }
 
   return {
     item: active ? (value as T) : item,
@@ -58,16 +67,23 @@ export interface PresenceEntry<T> {
 function mergePresence<T>(
   prev: PresenceEntry<T>[],
   items: readonly T[],
-  getKey: (item: T) => string
+  getKey: (item: T) => string,
+  effectiveExitMs: number,
+  effectiveEnterMs: number
 ): PresenceEntry<T>[] {
+  if (effectiveExitMs <= 0 && effectiveEnterMs <= 0) {
+    return items.map((item) => ({ key: getKey(item), item, state: "present", since: 0 }));
+  }
   const now = performance.now();
   const next: PresenceEntry<T>[] = items.map((item) => {
     const key = getKey(item);
     const old = prev.find((e) => e.key === key);
-    return old && old.state !== "leaving"
-      ? { ...old, item }
+    if (old && old.state !== "leaving") return { ...old, item };
+    return effectiveEnterMs <= 0
+      ? { key, item, state: "present", since: 0 }
       : { key, item, state: "entering", since: now };
   });
+  if (effectiveExitMs <= 0) return next;
   const kept = new Set(next.map((e) => e.key));
   prev.forEach((entry, index) => {
     if (kept.has(entry.key)) return;
@@ -97,6 +113,9 @@ export function usePresenceList<T>(
   exitMs: number = MOTION.exit,
   enterMs: number = MOTION.move
 ): PresenceEntry<T>[] {
+  const reduced = prefersReducedMotion();
+  const effectiveExitMs = reduced ? 0 : exitMs;
+  const effectiveEnterMs = reduced ? 0 : enterMs;
   const signature = JSON.stringify(items.map(getKey));
   const [entries, setEntries] = useState<PresenceEntry<T>[]>(() =>
     items.map((item) => ({ key: getKey(item), item, state: "present", since: 0 }))
@@ -105,12 +124,22 @@ export function usePresenceList<T>(
   if (seen !== signature) {
     // 渲染期同步合并：新条目与出场条目在同一帧生效，不闪一帧
     setSeen(signature);
-    setEntries((prev) => mergePresence(prev, items, getKey));
+    setEntries((prev) => mergePresence(prev, items, getKey, effectiveExitMs, effectiveEnterMs));
   }
 
   useEffect(() => {
+    if (effectiveExitMs <= 0 && effectiveEnterMs <= 0) {
+      if (entries.some((e) => e.state !== "present")) {
+        setEntries((prev) =>
+          prev
+            .filter((e) => e.state !== "leaving")
+            .map((e) => (e.state === "entering" ? { ...e, state: "present" } : e))
+        );
+      }
+      return;
+    }
     const durationOf = (e: PresenceEntry<T>) =>
-      e.state === "leaving" ? exitMs : e.state === "entering" ? enterMs : Infinity;
+      e.state === "leaving" ? effectiveExitMs : e.state === "entering" ? effectiveEnterMs : Infinity;
     const due = Math.min(...entries.map((e) => e.since + durationOf(e)));
     if (!Number.isFinite(due)) return;
     const timer = window.setTimeout(() => {
@@ -123,7 +152,11 @@ export function usePresenceList<T>(
       );
     }, Math.max(0, due - performance.now()));
     return () => window.clearTimeout(timer);
-  }, [entries, exitMs, enterMs]);
+  }, [entries, effectiveExitMs, effectiveEnterMs]);
+
+  if (effectiveExitMs <= 0 && effectiveEnterMs <= 0) {
+    return items.map((item) => ({ key: getKey(item), item, state: "present", since: 0 }));
+  }
 
   // 键未变时条目数据仍可能更新（如暂停 / 改名）：在场条目始终取最新数据，出场条目保留最后一版
   const latest = new Map(items.map((item) => [getKey(item), item]));
@@ -135,7 +168,7 @@ export function usePresenceList<T>(
 const FLIP_ID = "dp-flip";
 
 export function prefersReducedMotion(): boolean {
-  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  return typeof window !== "undefined" && (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false);
 }
 
 function measureFlip(root: HTMLElement | null): Map<string, DOMRect> {
@@ -146,9 +179,22 @@ function measureFlip(root: HTMLElement | null): Map<string, DOMRect> {
   return rects;
 }
 
+function clearDetachedStyles(el: HTMLElement): void {
+  el.style.position = "";
+  el.style.left = "";
+  el.style.top = "";
+  el.style.width = "";
+  el.style.height = "";
+  el.style.margin = "";
+  el.style.pointerEvents = "";
+  el.style.zIndex = "";
+  delete el.dataset.flipDetached;
+}
+
 /**
  * FLIP 位移补间：`trigger` 变化时，容器内带 `data-flip="<id>"` 的元素从变化前的屏幕位置
  * 以 --dur-move / --ease-spring 平滑移动到新位置。只动画 transform，结束后不残留。
+ * 标记 `data-flip-leaving="true"` 的元素会在首帧原地脱离文档流，余下条目立刻平滑补位。
  * 变化前的位置在渲染期读取（此时 DOM 尚未更新，读到的就是屏幕上正在显示的位置）。
  */
 export function useFlip(containerRef: RefObject<HTMLElement>, trigger: string) {
@@ -163,22 +209,71 @@ export function useFlip(containerRef: RefObject<HTMLElement>, trigger: string) {
     const prev = before.current;
     before.current = null;
     const root = containerRef.current;
-    if (!prev || !root || prefersReducedMotion()) return;
-    const easing =
-      getComputedStyle(root).getPropertyValue("--ease-spring").trim() || "ease-out";
-    root.querySelectorAll<HTMLElement>("[data-flip]").forEach((el) => {
+    if (!prev || !root) return;
+
+    const reduced = prefersReducedMotion();
+    const nodes = Array.from(root.querySelectorAll<HTMLElement>("[data-flip]"));
+
+    // 1. 将新进入 leaving 的条目原地脱离文档流；若先前脱离的条目在退出前重新回到列表中，恢复其流式布局
+    let cr: DOMRect | null = null;
+    const scrollLeft = root.scrollLeft;
+    const scrollTop = root.scrollTop;
+    for (const el of nodes) {
+      if (el.dataset.flipLeaving === "true") {
+        if (!reduced && !el.dataset.flipDetached) {
+          const from = prev.get(el.dataset.flip!);
+          if (from) {
+            el.getAnimations?.().forEach((a) => a.id === FLIP_ID && a.cancel());
+            if (!cr) cr = root.getBoundingClientRect();
+            const left = from.left - cr.left - root.clientLeft + scrollLeft;
+            const top = from.top - cr.top - root.clientTop + scrollTop;
+            el.style.position = "absolute";
+            el.style.left = `${left}px`;
+            el.style.top = `${top}px`;
+            el.style.width = `${from.width}px`;
+            el.style.height = `${from.height}px`;
+            el.style.margin = "0";
+            el.style.pointerEvents = "none";
+            el.style.zIndex = "0";
+            el.dataset.flipDetached = "true";
+          }
+        }
+      } else if (el.dataset.flipDetached) {
+        clearDetachedStyles(el);
+      }
+    }
+
+    if (reduced) return;
+
+    // 2. 打断其余条目的上一段补间，再一次性读取新布局位置并启动 FLIP
+    const active: { el: HTMLElement; from: DOMRect }[] = [];
+    for (const el of nodes) {
+      if (el.dataset.flipLeaving === "true") continue;
       const from = prev.get(el.dataset.flip!);
-      if (!from) return;
-      // 打断上一段补间：起点已按屏幕位置读取，终点需按无位移的布局位置计算
-      el.getAnimations().forEach((a) => a.id === FLIP_ID && a.cancel());
+      if (!from) continue;
+      el.getAnimations?.().forEach((a) => a.id === FLIP_ID && a.cancel());
+      active.push({ el, from });
+    }
+    if (active.length === 0) return;
+
+    const moves: { el: HTMLElement; dx: number; dy: number }[] = [];
+    for (const { el, from } of active) {
       const to = el.getBoundingClientRect();
       const dx = from.left - to.left;
       const dy = from.top - to.top;
-      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+      if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) {
+        moves.push({ el, dx, dy });
+      }
+    }
+    if (moves.length === 0) return;
+
+    const easing =
+      getComputedStyle(root).getPropertyValue("--ease-spring").trim() || "ease-out";
+    for (const { el, dx, dy } of moves) {
       el.animate(
         [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }],
         { duration: MOTION.move, easing, id: FLIP_ID }
       );
-    });
+    }
   }, [trigger, containerRef]);
 }

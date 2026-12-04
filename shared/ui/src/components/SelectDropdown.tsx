@@ -44,6 +44,8 @@ export function SelectDropdown<T extends string = string>({
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<MenuPlacement | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const hasFocusedOpenRef = useRef(false);
   const menuPresence = usePresence(open);
 
   const selected = options.find((o) => o.value === value) ?? options[0];
@@ -97,17 +99,87 @@ export function SelectDropdown<T extends string = string>({
   }, [open, options.length]);
 
   useEffect(() => {
+    if (!open) {
+      hasFocusedOpenRef.current = false;
+      return;
+    }
+    if (!placement || hasFocusedOpenRef.current) return;
+    const selectedIndex = options.findIndex((o) => o.value === value);
+    const targetIndex = selectedIndex >= 0 ? selectedIndex : 0;
+    const targetEl = optionRefs.current[targetIndex];
+    if (targetEl) {
+      hasFocusedOpenRef.current = true;
+      targetEl.focus({ preventScroll: true });
+      targetEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, placement, options, value]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" || e.key === "Tab") {
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus();
+        return;
+      }
+      if (options.length === 0) return;
+      const activeEl = document.activeElement as HTMLButtonElement | null;
+      const focusedIndex = activeEl ? optionRefs.current.indexOf(activeEl) : -1;
+      const selectedIndex = options.findIndex((o) => o.value === value);
+      const currentIndex = focusedIndex >= 0 ? focusedIndex : selectedIndex;
+
+      if (
+        e.key === "ArrowDown" ||
+        e.key === "ArrowUp" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        let nextIndex = 0;
+        if (e.key === "ArrowDown") {
+          nextIndex =
+            currentIndex < 0 ? 0 : (currentIndex + 1) % options.length;
+        } else if (e.key === "ArrowUp") {
+          nextIndex =
+            currentIndex < 0
+              ? options.length - 1
+              : (currentIndex - 1 + options.length) % options.length;
+        } else if (e.key === "Home") {
+          nextIndex = 0;
+        } else if (e.key === "End") {
+          nextIndex = options.length - 1;
+        }
+        const nextEl = optionRefs.current[nextIndex];
+        if (nextEl) {
+          nextEl.focus({ preventScroll: true });
+          nextEl.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+
+      if ((e.key === "Enter" || e.key === " ") && focusedIndex >= 0) {
+        const chosen = options[focusedIndex];
+        if (!chosen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onChange(chosen.value);
+        setOpen(false);
+        triggerRef.current?.focus();
       }
     };
+    const onResize = () => computePlacement();
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open]);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [open, options, value, onChange]);
+
+  optionRefs.current.length = options.length;
 
   return (
     <>
@@ -126,6 +198,12 @@ export function SelectDropdown<T extends string = string>({
           e.stopPropagation();
           setOpen((prev) => !prev);
         }}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
       >
         <span className="dp-select-value">
           {selected?.leading}
@@ -141,7 +219,7 @@ export function SelectDropdown<T extends string = string>({
       {menuPresence.item && placement && (
         <OverlayPortal>
           <div
-            className="dp-select-backdrop"
+            className={`dp-select-backdrop${menuPresence.closing ? " is-closing" : ""}`}
             onClick={() => setOpen(false)}
           >
             <div
@@ -160,11 +238,14 @@ export function SelectDropdown<T extends string = string>({
               }}
               onClick={(e) => e.stopPropagation()}
             >
-              {options.map((opt) => {
+              {options.map((opt, index) => {
                 const isSelected = opt.value === value;
                 return (
                   <button
                     key={opt.value}
+                    ref={(el) => {
+                      optionRefs.current[index] = el;
+                    }}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
@@ -173,8 +254,10 @@ export function SelectDropdown<T extends string = string>({
                       isSelected ? "selected" : ""
                     }`}
                     onClick={() => {
+                      if (menuPresence.closing) return;
                       onChange(opt.value);
                       setOpen(false);
+                      triggerRef.current?.focus();
                     }}
                   >
                     <span className="dp-select-option-main">

@@ -17,6 +17,8 @@ struct State {
 pub struct Broker { pub port: u16, _state: Arc<Mutex<State>> }
 impl Broker {
     #[allow(dead_code)]
+    pub fn retained_payload(&self,topic:&str)->Option<Vec<u8>> { self._state.lock().unwrap().retained.get(topic).cloned() }
+    #[allow(dead_code)]
     pub fn publication_count(&self,topic:&str)->usize { self._state.lock().unwrap().publications.iter().filter(|t|t.as_str()==topic).count() }
     #[allow(dead_code)]
     pub fn disconnect_on_next_publish(&self,topic:String) { self._state.lock().unwrap().disconnect_publications.insert(topic); }

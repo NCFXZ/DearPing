@@ -4,6 +4,7 @@ import type { BannerToast, Contact, InstantPing, ReminderView, ScheduleRule } fr
 import { dismissRecentMessage, parseRecentDismissals, recentSentMessages } from "../utils/recentMessages";
 import { isResendRecipientAvailable, type ResendDraft } from "../utils/historyActions";
 import { isContactPaired } from "../utils/contactState";
+import { isComposingKey } from "../utils/keyboard";
 import { defaultOnceDateTime } from "../utils/scheduleDefaults";
 import { CharacterAvatar } from "./Avatars";
 import { Collapse } from "./Collapse";
@@ -18,6 +19,7 @@ import {
 } from "./Icons";
 import {
   MOTION,
+  prefersReducedMotion,
   useFlip,
   usePresence,
   usePresenceList,
@@ -170,11 +172,14 @@ export const CreateView: React.FC<CreateViewProps> = ({
   const [dismissedRecent, setDismissedRecent] = useState(() => parseRecentDismissals(readStored(DISMISSED_RECENT_KEY)));
   const recentMessages = useMemo(() => recentSentMessages(instantPings, dismissedRecent), [instantPings, dismissedRecent]);
   const recentEntries = usePresenceList(recentMessages, (m) => m);
-  const viewRef = useRef<HTMLDivElement>(null);
+  const isEdit = Boolean(editing);
+  const bodyRef = useRef<HTMLDivElement>(null);
   // 胶囊增删 / 换行时，剩余胶囊与下方各行平滑移位（FLIP）
   useFlip(
-    viewRef,
-    JSON.stringify(recentEntries.map((e) => [e.key, e.state === "leaving"]))
+    bodyRef,
+    isEdit
+      ? ""
+      : JSON.stringify(recentEntries.map((e) => [e.key, e.state === "leaving"]))
   );
   // 挂载后才出现的「最近发送」行需要展开动画；进入页面时已有的行随视图一起入场
   const mountedRef = useRef(false);
@@ -186,7 +191,6 @@ export const CreateView: React.FC<CreateViewProps> = ({
     setDismissedRecent(next);
     writeStored(DISMISSED_RECENT_KEY, JSON.stringify(next));
   };
-  const isEdit = Boolean(editing);
   const [draftActive, setDraftActive] = useState(Boolean(draft));
   const [initial] = useState(() => buildInitial(editing, contacts, draft));
 
@@ -194,6 +198,8 @@ export const CreateView: React.FC<CreateViewProps> = ({
   const [targetId, setTargetId] = useState(initial.targetId);
   const [when, setWhen] = useState<SendWhen>(initial.when);
   const nextSlotKey = useRef(initial.slots.length + 1);
+  const addedSlotKeysRef = useRef<Set<number>>(new Set());
+  const animateWhenPanelRef = useRef(false);
   const [dailySlots, setDailySlots] = useState<TimeSlotItem[]>(initial.slots);
   const [removingKeys, setRemovingKeys] = useState<number[]>([]);
   const [onceDate, setOnceDate] = useState(initial.onceDate);
@@ -201,16 +207,24 @@ export const CreateView: React.FC<CreateViewProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [status, setStatus] = useState<BannerToast | null>(null);
+  const [statusSeq, setStatusSeq] = useState(0);
   const statusPresence = usePresence(status);
-  const [justDone, setJustDone] = useState(false);
+  const [doneKind, setDoneKind] = useState<"now" | "schedule" | null>(null);
+  const draftRevision = useRef(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const timeListRef = useRef<HTMLDivElement>(null);
+
+  const markDraftChanged = () => {
+    draftRevision.current++;
+    setDoneKind((prev) => (prev !== null ? null : prev));
+  };
 
   // 之前选中的对象在别处被删除时，回落到默认对象
   useEffect(() => {
     if (!draftActive && !contacts.some((c) => c.id === targetId) && contacts[0]) {
       setTargetId(pickDefaultTarget(contacts));
+      markDraftChanged();
     }
   }, [contacts, targetId, draftActive]);
 
@@ -221,10 +235,10 @@ export const CreateView: React.FC<CreateViewProps> = ({
     return () => window.clearTimeout(timer);
   }, [status]);
   useEffect(() => {
-    if (!justDone) return;
-    const timer = window.setTimeout(() => setJustDone(false), DONE_FLASH_MS);
+    if (!doneKind) return;
+    const timer = window.setTimeout(() => setDoneKind(null), DONE_FLASH_MS);
     return () => window.clearTimeout(timer);
-  }, [justDone]);
+  }, [doneKind]);
 
   const activeSlots = dailySlots.filter((s) => !removingKeys.includes(s.key));
 
@@ -315,23 +329,51 @@ export const CreateView: React.FC<CreateViewProps> = ({
     }
     setTargetId(value);
     setErrorText(null);
+    markDraftChanged();
+  };
+
+  const handleContentChange = (value: string) => {
+    setContent(value);
+    markDraftChanged();
+  };
+
+  const handleWhenChange = (next: SendWhen) => {
+    if (next !== when) {
+      animateWhenPanelRef.current = true;
+      addedSlotKeysRef.current.clear();
+    }
+    setWhen(next);
+    markDraftChanged();
+  };
+
+  const handleOnceDateChange = (next: string) => {
+    setOnceDate(next);
+    markDraftChanged();
+  };
+
+  const handleOnceTimeChange = (next: string) => {
+    setOnceTime(next);
+    markDraftChanged();
   };
 
   const handleAddTime = () => {
+    markDraftChanged();
     const defaults = ["11:00", "15:00", "17:00", "20:00", "22:00", "09:00"];
     const used = dailySlots.map((s) => s.time);
     const next = defaults.find((tm) => !used.includes(tm)) ?? "18:00";
     const key = nextSlotKey.current++;
+    addedSlotKeysRef.current.add(key);
     setDailySlots((prev) => [...prev, { key, time: next }]);
     requestAnimationFrame(() => {
       timeListRef.current?.scrollTo({
         top: timeListRef.current.scrollHeight,
-        behavior: "smooth",
+        behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
     });
   };
 
   const handleUpdateTime = (key: number, value: string) => {
+    markDraftChanged();
     setDailySlots((prev) =>
       prev.map((slot) => (slot.key === key ? { ...slot, time: value } : slot))
     );
@@ -339,9 +381,16 @@ export const CreateView: React.FC<CreateViewProps> = ({
 
   const handleRemoveTime = (key: number) => {
     if (activeSlots.length <= 1 || removingKeys.includes(key)) return;
+    markDraftChanged();
+    if (prefersReducedMotion()) {
+      addedSlotKeysRef.current.delete(key);
+      setDailySlots((prev) => prev.filter((slot) => slot.key !== key));
+      return;
+    }
     // 先播放折叠退出动画，再从列表移除（时长与 --dur-exit 一致）
     setRemovingKeys((prev) => [...prev, key]);
     window.setTimeout(() => {
+      addedSlotKeysRef.current.delete(key);
       setDailySlots((prev) => prev.filter((slot) => slot.key !== key));
       setRemovingKeys((prev) => prev.filter((k) => k !== key));
     }, MOTION.exit);
@@ -354,7 +403,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
 
   const handleSubmit = async () => {
     const trimmed = content.trim();
-    if (!trimmed || submitting) return;
+    if (!trimmed || submitting || doneKind !== null) return;
     if (resendUnavailable) { setErrorText(t.historyRecipientUnavailable); return; }
     setErrorText(null);
     setSubmitting(true);
@@ -368,17 +417,22 @@ export const CreateView: React.FC<CreateViewProps> = ({
         );
         return;
       }
+      const submittedWhen = when;
+      const submittedRevision = draftRevision.current;
       const result =
-        when === "now"
+        submittedWhen === "now"
           ? await onSendInstant(trimmed, effectiveTargetId)
           : await onCreateReminder(trimmed, effectiveTargetId, buildSchedule());
       writeStored(LAST_TARGET_KEY, effectiveTargetId);
-      writeStored(LAST_WHEN_KEY, when);
-      // 发送 / 保存后留在本页：清空内容、按钮短暂显示「已发送 ✓」、底栏给出结果
-      setContent("");
-      setDraftActive(false);
+      writeStored(LAST_WHEN_KEY, submittedWhen);
+      // A slow send must leave any newer draft ready for the next submission.
+      if (submittedRevision === draftRevision.current) {
+        setContent("");
+        setDraftActive(false);
+        setDoneKind(submittedWhen === "now" ? "now" : "schedule");
+      }
       setStatus(result);
-      setJustDone(true);
+      if (result) setStatusSeq((n) => n + 1);
     } catch (err) {
       setErrorText(localizeError(err, t.actionFailed));
     } finally {
@@ -405,152 +459,175 @@ export const CreateView: React.FC<CreateViewProps> = ({
     ? t.sendNow
     : t.saveReminder;
 
+  const singleDailySlot = activeSlots.length <= 1;
+
   return (
-    <div className="dp-create-view dp-view-enter" ref={viewRef}>
-      <div className="dp-form-rows">
-        <div className="dp-form-row">
-          <span className="dp-row-label">{t.labelTarget}</span>
-          <SelectDropdown
-            size="md"
-            ariaLabel={t.labelTarget}
-            value={effectiveTargetId}
-            onChange={handleTargetChange}
-            options={targetOptions}
-          />
-        </div>
+    <div className="dp-create-view">
+      <div ref={bodyRef} className="dp-create-body">
+        <div className="dp-form-rows">
+          <div className="dp-form-row">
+            <span className="dp-row-label">{t.labelTarget}</span>
+            <SelectDropdown
+              size="md"
+              ariaLabel={t.labelTarget}
+              value={effectiveTargetId}
+              onChange={handleTargetChange}
+              options={targetOptions}
+            />
+          </div>
 
-        {pairingHint.item && (
-          <Collapse className="dp-hint-collapse" closing={pairingHint.closing}>
-            <div className="dp-inline-hint">
-              {pairingHint.item.pending_request ? <span>{t.friends.waiting}</span> : <>
-              <span>{t.unpairedHintPrefix(pairingHint.item.name)}</span>
-              <a
-                href="#"
-                className="dp-link-btn"
-                onClick={(event) => {
-                  event.preventDefault();
-                  onOpenContact(pairingHint.item!.id);
-                }}
-              >
-                {t.unpairedHintAction}
-              </a>
-              </>}
-            </div>
-          </Collapse>
-        )}
-
-        <div className="dp-form-row">
-          <label className="dp-row-label" htmlFor="dp-content-input">
-            {t.labelContent}
-          </label>
-          <input
-            ref={inputRef}
-            id="dp-content-input"
-            className="dp-text-input"
-            type="text"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && canSubmit) {
-                void handleSubmit();
-              }
-            }}
-            placeholder={
-              when === "now" ? t.placeholderInstant : t.placeholderScheduled
-            }
-            maxLength={80}
-          />
-        </div>
-
-        {recentEntries.length > 0 && (
-          <RecentMessagesRow
-            entries={recentEntries}
-            animateIn={mountedRef.current}
-            content={content}
-            title={t.recentSentTitle}
-            removeLabel={t.removeRecentMessage}
-            onPick={(phrase) => {
-              setContent(phrase);
-              inputRef.current?.focus();
-            }}
-            onRemove={removeRecent}
-          />
-        )}
-
-        <div className="dp-form-row" data-flip="when-row">
-          <span className="dp-row-label">{t.labelWhen}</span>
-          <SegmentedPill value={when} onChange={setWhen} options={whenOptions} />
-        </div>
-      </div>
-
-      {when === "daily" && (
-        <div className="dp-time-section dp-panel-fade" key="daily-panel" data-flip="panel">
-          <div className="dp-time-section-header">
-            <div className="dp-time-section-title">
-              <span>{t.dailyTimesTitle}</span>
-              <span className="dp-tz-label">
-                {localizeTimezone(timezoneLabel)}
-              </span>
-            </div>
-            <button
-              type="button"
-              className="dp-text-btn dp-text-btn-trailing"
-              onClick={handleAddTime}
+          {pairingHint.item && (
+            <Collapse
+              className="dp-hint-collapse"
+              closing={pairingHint.closing}
+              animateIn={mountedRef.current}
             >
-              <IconPlus size={14} />
-              <span>{t.addTime}</span>
-            </button>
-          </div>
-
-          <div ref={timeListRef} className="dp-time-list">
-            {dailySlots.map((slot) => (
-              <div
-                key={slot.key}
-                className={`dp-collapsible ${
-                  removingKeys.includes(slot.key) ? "is-closing" : ""
-                }`}
-              >
-                <div className="dp-collapsible-inner">
-                  <div className="dp-time-row dp-item-pop">
-                    <TimeCardInput
-                      value={slot.time}
-                      onChange={(val) => handleUpdateTime(slot.key, val)}
-                      caption={null}
-                    />
-                    <button
-                      type="button"
-                      className="dp-remove-time-btn"
-                      disabled={activeSlots.length <= 1}
-                      onClick={() => handleRemoveTime(slot.key)}
-                      aria-label={t.removeTimeTooltip}
-                      title={
-                        activeSlots.length <= 1
-                          ? t.removeTimeKeepOne
-                          : t.removeTimeTooltip
-                      }
-                    >
-                      <IconMinusCircle size={18} />
-                    </button>
-                  </div>
-                </div>
+              <div className="dp-inline-hint">
+                {pairingHint.item.pending_request ? <span>{t.friends.waiting}</span> : <>
+                <span>{t.unpairedHintPrefix(pairingHint.item.name)}</span>
+                <a
+                  href="#"
+                  className="dp-link-btn"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    onOpenContact(pairingHint.item!.id);
+                  }}
+                >
+                  {t.unpairedHintAction}
+                </a>
+                </>}
               </div>
-            ))}
+            </Collapse>
+          )}
+
+          <div className="dp-form-row">
+            <label className="dp-row-label" htmlFor="dp-content-input">
+              {t.labelContent}
+            </label>
+            <input
+              ref={inputRef}
+              id="dp-content-input"
+              className="dp-text-input"
+              type="text"
+              value={content}
+              onChange={(e) => handleContentChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !isComposingKey(e.nativeEvent) && canSubmit && doneKind === null) {
+                  void handleSubmit();
+                }
+              }}
+              placeholder={
+                when === "now" ? t.placeholderInstant : t.placeholderScheduled
+              }
+              maxLength={80}
+            />
+          </div>
+
+          {!isEdit && recentEntries.length > 0 && (
+            <RecentMessagesRow
+              entries={recentEntries}
+              animateIn={mountedRef.current}
+              content={content}
+              title={t.recentSentTitle}
+              removeLabel={t.removeRecentMessage}
+              onPick={(phrase) => {
+                handleContentChange(phrase);
+                inputRef.current?.focus();
+              }}
+              onRemove={removeRecent}
+            />
+          )}
+
+          <div className="dp-form-row" data-flip="when-row">
+            <span className="dp-row-label">{t.labelWhen}</span>
+            <SegmentedPill value={when} onChange={handleWhenChange} options={whenOptions} />
           </div>
         </div>
-      )}
 
-      {when === "once" && (
-        <div className="dp-once-grid dp-panel-fade" key="once-panel" data-flip="panel">
-          <DateCardInput value={onceDate} onChange={setOnceDate} />
-          <TimeCardInput value={onceTime} onChange={setOnceTime} />
-        </div>
-      )}
+        {when === "daily" && (
+          <div
+            className={`dp-time-section${animateWhenPanelRef.current ? " dp-panel-fade" : ""}`}
+            key="daily-panel"
+            data-flip="panel"
+          >
+            <div className="dp-time-section-header">
+              <div className="dp-time-section-title">
+                <span>{t.dailyTimesTitle}</span>
+                <span className="dp-tz-label">
+                  {localizeTimezone(timezoneLabel)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="dp-text-btn dp-text-btn-trailing"
+                onClick={handleAddTime}
+              >
+                <IconPlus size={14} />
+                <span>{t.addTime}</span>
+              </button>
+            </div>
 
-      {(errorText || resendUnavailable) && <div className="dp-error-msg" role="alert">{errorText ?? t.historyRecipientUnavailable}</div>}
+            <div ref={timeListRef} className="dp-time-list">
+              {dailySlots.map((slot) => {
+                const isAdded = addedSlotKeysRef.current.has(slot.key);
+                return (
+                  <Collapse
+                    key={slot.key}
+                    animateIn={isAdded}
+                    closing={removingKeys.includes(slot.key)}
+                  >
+                    <div
+                      className={`dp-time-row${isAdded ? " dp-item-pop" : ""}${
+                        singleDailySlot ? " is-single" : ""
+                      }`}
+                    >
+                      <TimeCardInput
+                        value={slot.time}
+                        onChange={(val) => handleUpdateTime(slot.key, val)}
+                        caption={null}
+                      />
+                      <button
+                        type="button"
+                        className="dp-remove-time-btn"
+                        disabled={singleDailySlot}
+                        aria-hidden={singleDailySlot || undefined}
+                        tabIndex={singleDailySlot ? -1 : undefined}
+                        onClick={() => handleRemoveTime(slot.key)}
+                        aria-label={t.removeTimeTooltip}
+                        title={
+                          singleDailySlot
+                            ? t.removeTimeKeepOne
+                            : t.removeTimeTooltip
+                        }
+                      >
+                        <IconMinusCircle size={18} />
+                      </button>
+                    </div>
+                  </Collapse>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {when === "once" && (
+          <div
+            className={`dp-once-grid${animateWhenPanelRef.current ? " dp-panel-fade" : ""}`}
+            key="once-panel"
+            data-flip="panel"
+          >
+            <DateCardInput value={onceDate} onChange={handleOnceDateChange} />
+            <TimeCardInput value={onceTime} onChange={handleOnceTimeChange} />
+          </div>
+        )}
+
+        {(errorText || resendUnavailable) && <div className="dp-error-msg" role="alert">{errorText ?? t.historyRecipientUnavailable}</div>}
+      </div>
 
       <div className="dp-create-footer">
         {statusPresence.item && (
           <div
+            key={statusSeq}
             className={`dp-send-status ${statusPresence.closing ? "is-closing" : ""}`}
             role="status"
           >
@@ -572,14 +649,19 @@ export const CreateView: React.FC<CreateViewProps> = ({
         )}
         <button
           type="button"
-          className={`dp-primary-btn ${justDone ? "is-done" : ""}`}
-          disabled={!canSubmit && !justDone}
-          onClick={() => void handleSubmit()}
+          className={`dp-primary-btn ${doneKind ? "is-done" : ""}`}
+          disabled={!canSubmit && doneKind === null}
+          aria-disabled={doneKind !== null || !canSubmit || undefined}
+          aria-live="polite"
+          onClick={() => {
+            if (doneKind !== null) return;
+            void handleSubmit();
+          }}
         >
-          {justDone ? (
+          {doneKind ? (
             <>
               <IconCheck size={14} className="dp-icon-pop" />
-              <span>{when === "now" ? t.sentDone : t.savedDone}</span>
+              <span>{doneKind === "now" ? t.sentDone : t.savedDone}</span>
             </>
           ) : (
             primaryLabel

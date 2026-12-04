@@ -1,6 +1,6 @@
 use crate::domain::PersistedState;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -31,38 +31,262 @@ impl JsonFileStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    fn existing_state(&self) -> io::Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(metadata) => {
+                check_state_file(&metadata)?;
+                Ok(Some(metadata))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl StateStore for JsonFileStore {
     fn load(&self) -> Result<PersistedState, StorageError> {
-        if !self.path.exists() {
-            return Ok(PersistedState::new_default());
+        // A concurrent save can atomically replace the directory entry between
+        // lookup and open. Retry that race without following a replacement link.
+        for _ in 0..16 {
+            let Some(entry) = self.existing_state()? else { return Ok(PersistedState::new_default()); };
+            let mut file = open_existing_state(&self.path)?;
+            let opened = file.metadata()?;
+            check_state_file(&opened)?;
+            if !same_state_file(&entry, &opened) { continue; }
+
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            let parsed = serde_json::from_str(&content)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if opened.permissions().mode() & 0o7777 != 0o600 {
+                    // Only repair a valid legacy state, still named here and
+                    // without aliases. Use the checked handle for the change.
+                    let Some(current) = self.existing_state()? else { continue; };
+                    let held = file.metadata()?;
+                    check_state_file(&held)?;
+                    if !same_state_file(&current, &held) { continue; }
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            return Ok(parsed);
         }
-        let content = fs::read_to_string(&self.path)?;
-        let parsed: PersistedState = serde_json::from_str(&content)?;
-        Ok(parsed)
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "state file changed repeatedly during loading").into())
     }
 
     fn save(&self, state: &PersistedState) -> Result<(), StorageError> {
+        self.existing_state()?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(state)?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        let mut temporary = fs::File::create(&tmp_path)?;
-        temporary.write_all(serialized.as_bytes())?;
-        temporary.sync_all()?;
-        drop(temporary);
-        // std::fs::rename replaces an existing file on both supported platforms.
-        // Never unlink the last good state: a failed replace must leave it intact.
-        fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        // Earlier releases reused this slot. Unlink a leftover entry without
+        // opening it, so its old contents and permissions cannot be reused.
+        match fs::remove_file(self.path.with_extension("json.tmp")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let tmp_path = self.path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temporary = options.open(&tmp_path)?;
+        let result = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let metadata = temporary.metadata()?;
+                if metadata.nlink() != 1 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "temporary state file is not exclusive"));
+                }
+                if metadata.permissions().mode() & 0o7777 != 0o600 {
+                    temporary.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            temporary.write_all(serialized.as_bytes())?;
+            temporary.sync_all()?;
+            drop(temporary);
+            // Only a complete private file may replace the last good state.
+            self.existing_state()?;
+            fs::rename(&tmp_path, &self.path)
+        })();
+        if result.is_err() { let _ = fs::remove_file(&tmp_path); }
+        result.map_err(StorageError::Io)
     }
+}
+
+fn check_state_file(metadata: &fs::Metadata) -> io::Result<()> {
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "state path is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "state file has multiple hard links"));
+        }
+    }
+    Ok(())
+}
+
+fn same_state_file(entry: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        opened.nlink() == 1 && entry.dev() == opened.dev() && entry.ino() == opened.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows opens the reparse point itself and retains inherited ACLs.
+        entry.is_file() && opened.is_file()
+    }
+}
+
+fn open_existing_state(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin's public <sys/fcntl.h> flags, applied at the actual open.
+        const O_NOFOLLOW: i32 = 0x100;
+        const O_NONBLOCK: i32 = 0x004;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_state_entries_are_rejected_without_changing_the_fixture_target() {
+        use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("dearping-state-links-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let state = PersistedState::new_default();
+        let saved = serde_json::to_vec(&state).unwrap();
+        let target = dir.join("separate-fixture.json");
+        fs::write(&target, &saved).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let store = JsonFileStore::new(dir.join("state.json"));
+
+        for destination in [&target, &dir.join("missing-fixture.json")] {
+            symlink(destination, store.path()).unwrap();
+            assert!(store.load().is_err());
+            assert!(store.save(&state).is_err());
+            assert_eq!(fs::read_link(store.path()).unwrap(), *destination);
+            fs::remove_file(store.path()).unwrap();
+        }
+        assert!(!dir.join("missing-fixture.json").exists());
+        fs::hard_link(&target, store.path()).unwrap();
+        assert!(store.load().is_err());
+        assert!(store.save(&state).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(fs::read(&target).unwrap(), saved);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_state_and_leftover_temporary_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dearping-private-state-{}", uuid::Uuid::new_v4()));
+        let store = JsonFileStore::new(dir.join("state.json"));
+        let state = PersistedState::new_default();
+        store.save(&state).unwrap();
+        assert_eq!(fs::metadata(store.path()).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Old releases created both files according to the process umask.
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        store.load().unwrap();
+        assert_eq!(fs::metadata(store.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        let temporary = store.path().with_extension("json.tmp");
+        fs::write(&temporary, b"stale output").unwrap();
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(fs::metadata(store.path()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!temporary.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_state_path_does_not_change_directory_permissions_or_return_a_new_identity() {
+        let dir = std::env::temp_dir().join(format!("dearping-invalid-path-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        let error = JsonFileStore::new(&dir).load().unwrap_err();
+        assert!(matches!(error, StorageError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(fs::metadata(&dir).unwrap().permissions(), permissions);
+
+        #[cfg(unix)]
+        {
+            let file = dir.join("regular-file");
+            fs::write(&file, b"leave this intact").unwrap();
+            assert!(JsonFileStore::new(file.join("state.json")).load().is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"leave this intact");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_writers_replace_only_their_own_complete_files() {
+        let dir = std::env::temp_dir().join(format!("dearping-writers-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let store = JsonFileStore::new(path);
+                    let mut state = PersistedState::new_default();
+                    barrier.wait();
+                    for revision in 0..25 {
+                        state.profile.display_name = format!("writer-{writer}-{revision}");
+                        store.save(&state).unwrap();
+                        assert!(store.load().unwrap().profile.display_name.starts_with("writer-"));
+                    }
+                });
+            }
+        });
+        let last = JsonFileStore::new(&path).load().unwrap();
+        assert!(last.profile.display_name.ends_with("-24"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_state_is_reported_without_overwriting_it_with_defaults() {
+        let dir = std::env::temp_dir().join(format!("dearping-damaged-state-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = JsonFileStore::new(dir.join("state.json"));
+        for damaged in [b"{\"profile\":".as_slice(), b"not json".as_slice(), b"\xff\xfe".as_slice()] {
+            fs::write(store.path(), damaged).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(store.path(), std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+            let original_permissions = fs::metadata(store.path()).unwrap().permissions();
+            assert!(store.load().is_err());
+            assert_eq!(fs::read(store.path()).unwrap(), damaged);
+            assert_eq!(fs::metadata(store.path()).unwrap().permissions(), original_permissions);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn repeated_replacement_never_exposes_missing_or_partial_json() {

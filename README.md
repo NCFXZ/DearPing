@@ -1,6 +1,6 @@
 # DearPing · 心念
 
-轻量的 Windows 桌面陪伴与提醒应用：向自己、伴侣或亲友发送一句话，设置每天或指定日期提醒，通过托盘小窗与顶部通知处理消息。
+轻量的跨设备桌面陪伴与提醒应用：向自己、伴侣或亲友发送一句话，设置每天或指定日期提醒，通过托盘小窗与顶部通知处理消息。
 
 - 10 款人物及小白、小金毛角色，圆形头像、待机动画和本地头像上传。
 - 多联系人、最近发送、提醒编辑、历史记录、稍后提醒与已读处理。
@@ -9,11 +9,18 @@
 
 ## 下载
 
-Windows x64 安装包与发行说明见 [v1.0.0 发布页](https://github.com/NCFXZ/DearPing/releases/tag/v1.0.0)。当前发行范围为 Windows；macOS 原生宿主尚未实现，也未完成真机验收，通用逻辑和界面位于 `shared/`。
+| 平台 | 下载 |
+| --- | --- |
+| macOS 13 及以上，Apple Silicon | [心念 1.1.0 · DMG](https://github.com/NCFXZ/DearPing/releases/download/v1.1.0/DearPing_1.1.0_aarch64.dmg) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0) |
+| Windows x64 | [心念 1.0.0 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.0.0/DearPing_1.0.0_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.0.0) |
 
-本轮构建、测试与安装验收记录见 [RELEASE_VALIDATION.md](RELEASE_VALIDATION.md)。这些结果不代表 macOS 原生能力已经通过验证。
+Mac 上打开 DMG，将心念拖到「应用程序」，启动后点击菜单栏的双心图标。此版本采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
+
+验收记录见 [macOS 1.1.0](MACOS_TESTING.md) 和 [Windows 1.0.0](RELEASE_VALIDATION.md)。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](macos/KNOWN_ISSUES.md)。Windows 的逐项改动和升级验收说明见 [1.0.0 → 1.1.0 移交文档](WINDOWS_1.0.0_TO_1.1.0.md)。
 
 ## 本地构建
+
+macOS 的开发运行和 Apple Silicon DMG 打包步骤见 [macOS 构建说明](macos/README.md)。
 
 需要 Windows、Rust MSVC stable 工具链（新增密码依赖最低要求 Rust 1.85）、Visual Studio C++ Build Tools、Node.js 22.18 或更高版本以及 WebView2。在仓库根目录运行：
 
@@ -29,7 +36,7 @@ npm.cmd --prefix shared/ui run build:windows
 
 ## 数据与配对
 
-本机数据存放在 `%APPDATA%\DearPing\state.json`，包含应用资料、消息和必要的密钥，**本地数据文件未加密**。
+本机数据保存在 `~/Library/Application Support/DearPing/state.json`（macOS）或 `%APPDATA%\DearPing\state.json`（Windows）。文件包含应用资料、消息和必要的密钥，**本地数据文件未加密**。
 
 - **`DPF2-` 好友码是公钥地址**，可以交给希望添加你的联系人，不包含私钥。每次申请使用独立临时密钥加密；对方明确同意并保存成功后才建立配对。请通过认可的渠道核对好友码与本人身份。
 - **`DP-MY-` 我的设备码是私密的设备组凭据**，仅用于添加自己的电脑，请勿公开或发给联系人。设备组和联系人使用独立的加密房间。
@@ -41,4 +48,4 @@ npm.cmd --prefix shared/ui run build:windows
 
 ## 开发与验证
 
-目录和平台只读边界见 [AGENTS.md](AGENTS.md)，界面令牌与尺寸见 [UI设计规范.md](UI设计规范.md)，实施记录见 [PROGRESS.md](PROGRESS.md)，macOS 后续开发见 [MACOS_CODEX_HANDOFF.md](MACOS_CODEX_HANDOFF.md)。构建缓存、个人代理配置、双设备测试状态与发布暂存文件不进入源码仓库。
+目录和平台边界见 [AGENTS.md](AGENTS.md)，界面令牌与尺寸见 [UI设计规范.md](UI设计规范.md)，实施记录见 [PROGRESS.md](PROGRESS.md)，macOS 宿主和安装包说明见 [macOS 开发文档](macos/README.md)。

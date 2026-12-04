@@ -19,6 +19,7 @@ test("only the four requested SVG loops and their stills ship, with verifiable s
     assert.equal(clip.viewBox[2],clip.viewBox[3]);
     for(const image of [svg,read(clip.still),...svgCompanionInspectionFrames(svg)]) assert.equal(image.match(/viewBox="([^"]+)"/)[1],viewport);
     assert.equal(createHash("sha256").update(svg).digest("hex"),clip.sha256);
+    assert.equal(Buffer.byteLength(svg),clip.bytes);
     assert.equal(clip.sourceSha256.length,64);
     assert.equal(clip.frames,SVG_COMPANION_CLIPS[clip.id][clip.state].frames);
     assert.equal(clip.fps,SVG_COMPANION_FPS);
@@ -27,7 +28,7 @@ test("only the four requested SVG loops and their stills ship, with verifiable s
     assert(!/<animate\b/.test(read(clip.still)));
   }
 });
-test("all 616 frame intervals cover their 60fps loop without gaps or overlaps",()=>{
+test("all 572 frame intervals cover their 60fps loop without gaps or overlaps",()=>{
   let total=0;
   for(const clip of manifest.clips){
     const groups=[...read(clip.file).matchAll(/<g\b[^>]*data-frame="(\d+)"[^>]*>([\s\S]*?)<\/g>/g)];
@@ -46,7 +47,13 @@ test("all 616 frame intervals cover their 60fps loop without gaps or overlaps",(
       assert.equal(visible.filter(Boolean).length,1,`${clip.file} frame ${frame}`);assert(visible[frame]);
     }
   }
-  assert.equal(total,616);
+  assert.equal(total,572);
+});
+test("Goldie idle trims the lead-in and broken loop bridge to the continuous 80-frame original cycle",()=>{
+  const svg=read("xiaojinmao-idle.svg"),still=read("xiaojinmao-idle-still.svg");
+  assert.equal(svgCompanionInspectionFrames(svg).length,80);
+  assert.equal(createHash("sha256").update(svg).digest("hex"),"400fcf22022da4da959e66a2091e08d1380fb5867eb79a762151803651ced2f1");
+  assert.equal(createHash("sha256").update(still).digest("hex"),"46ff28ebdffab0523c16c9c8ec85349d0d03a10cac7d9d3aef856a504b8875bd");
 });
 test("exactly Xiaobai received and Xiaojinmao idle are mirrored, including thumbnails and inspection",()=>{
   for(const clip of manifest.clips){

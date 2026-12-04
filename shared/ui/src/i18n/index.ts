@@ -1,8 +1,9 @@
-import React, { createContext, useContext, useMemo } from "react";
+import React, { createContext, useContext, useEffect, useMemo } from "react";
 import type {
   AppLanguage,
   HistoryStatus,
   HistoryEntry,
+  PopupPayload,
   RelationKind,
   ResolvedLanguage,
   SyncConnectionState,
@@ -224,6 +225,7 @@ export interface Messages {
   cancel: string;
   saveContact: string;
   confirmRemoveDesc: string;
+  confirmRemoveContactTitle: (name: string) => string;
   feedbackSavedContact: string;
   feedbackRemovedContact: string;
   feedbackProfileUpdated: string;
@@ -251,9 +253,11 @@ export interface Messages {
   themes: Record<ThemeMode, string>;
   languageLabel: string;
   autostartLabel: string;
+  autostartUnavailable: string;
   dndLabel: string;
   autoExpandLabel: string;
   hideOnShareLabel: string;
+  captureProtectionUnavailable: string;
   versionLabel: string;
   autoDownloadUpdatesLabel: string;
   checkUpdatesBtn: string;
@@ -374,7 +378,7 @@ const ZH_CN: Messages = {
   },
   syncLong: {
     disabled: "已关闭外网同步（仅本机）",
-    idle: "待配对（填入配对口令后自动连接）",
+    idle: "待配对（添加好友码配对后自动连接）",
     connecting: "正在加密连接公共通道...",
     connected: (rooms) => `已端到端加密连接（${rooms} 个配对房间）`,
     error: (err) => `连接重连中：${err || "网络异常"}`,
@@ -503,6 +507,7 @@ const ZH_CN: Messages = {
   cancel: "取消",
   saveContact: "保存对象",
   confirmRemoveDesc: "从列表移除此对象，历史记录保留。",
+  confirmRemoveContactTitle: (name) => `移除「${name}」？`,
   feedbackSavedContact: "已保存提醒对象",
   feedbackRemovedContact: "已移除对象",
   feedbackProfileUpdated: "个人资料已更新",
@@ -545,9 +550,11 @@ const ZH_CN: Messages = {
   },
   languageLabel: "界面语言",
   autostartLabel: "开机自动启动心念",
+  autostartUnavailable: "未打包测试运行暂不支持开机启动，正式应用可设置",
   dndLabel: "请勿打扰",
   autoExpandLabel: "自动展开通知",
   hideOnShareLabel: "共享屏幕时不显示弹窗",
+  captureProtectionUnavailable: "当前系统无法检测远程屏幕共享。",
   versionLabel: "软件版本",
   autoDownloadUpdatesLabel: "自动下载更新",
   checkUpdatesBtn: "检查更新",
@@ -575,7 +582,7 @@ const ZH_CN: Messages = {
   popupCompactNewMsg: "新消息",
   popupCompactNewMsgs: (count) => `${count} 条新消息`,
   popupCompactAria: (name) => `来自 ${name} 的新消息，点击展开`,
-  popupQueueRemaining: (remaining) => `+${remaining}`,
+  popupQueueRemaining: (remaining) => `还有 ${remaining} 条`,
   popupSnooze: "稍后 10 分钟",
   popupSnoozeMoreAria: "选择稍后提醒时长",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小时后` : `${m} 分钟后`),
@@ -697,7 +704,7 @@ const ZH_TW: Messages = {
   },
   syncLong: {
     disabled: "已關閉外部同步（僅本機）",
-    idle: "待配對（填入配對口令後自動連線）",
+    idle: "待配對（新增好友碼配對後自動連線）",
     connecting: "正在加密連線公共通道...",
     connected: (rooms) => `已端對端加密連線（${rooms} 個配對房間）`,
     error: (err) => `重新連線中：${err || "網路異常"}`,
@@ -826,6 +833,7 @@ const ZH_TW: Messages = {
   cancel: "取消",
   saveContact: "儲存對象",
   confirmRemoveDesc: "從列表移除此對象，歷史紀錄保留。",
+  confirmRemoveContactTitle: (name) => `移除「${name}」？`,
   feedbackSavedContact: "已儲存提醒對象",
   feedbackRemovedContact: "已移除對象",
   feedbackProfileUpdated: "個人資料已更新",
@@ -868,9 +876,11 @@ const ZH_TW: Messages = {
   },
   languageLabel: "介面語言",
   autostartLabel: "開機自動啟動心念",
+  autostartUnavailable: "未封裝測試執行暫不支援開機啟動，正式應用可設定",
   dndLabel: "請勿打擾",
   autoExpandLabel: "自動展開通知",
   hideOnShareLabel: "共享螢幕時不顯示彈窗",
+  captureProtectionUnavailable: "目前的系統無法偵測遠端螢幕共享。",
   versionLabel: "軟體版本",
   autoDownloadUpdatesLabel: "自動下載更新",
   checkUpdatesBtn: "檢查更新",
@@ -898,7 +908,7 @@ const ZH_TW: Messages = {
   popupCompactNewMsg: "新訊息",
   popupCompactNewMsgs: (count) => `${count} 則新訊息`,
   popupCompactAria: (name) => `來自 ${name} 的新訊息，點擊展開`,
-  popupQueueRemaining: (remaining) => `+${remaining}`,
+  popupQueueRemaining: (remaining) => `還有 ${remaining} 則`,
   popupSnooze: "稍後 10 分鐘",
   popupSnoozeMoreAria: "選擇稍後提醒時長",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小時後` : `${m} 分鐘後`),
@@ -1020,7 +1030,7 @@ const EN: Messages = {
   },
   syncLong: {
     disabled: "External sync disabled (local only)",
-    idle: "Add a pairing code to connect automatically",
+    idle: "Add a friend code to connect automatically",
     connecting: "Connecting to public encrypted relay...",
     connected: (rooms) => `E2EE connected (${rooms} paired room${rooms === 1 ? "" : "s"})`,
     error: (err) => `Reconnecting: ${err || "Network error"}`,
@@ -1150,6 +1160,7 @@ const EN: Messages = {
   cancel: "Cancel",
   saveContact: "Save",
   confirmRemoveDesc: "Removes this contact from your list. History stays.",
+  confirmRemoveContactTitle: (name) => `Remove "${name}"?`,
   feedbackSavedContact: "Contact saved",
   feedbackRemovedContact: "Contact removed",
   feedbackProfileUpdated: "Profile updated",
@@ -1192,9 +1203,11 @@ const EN: Messages = {
   },
   languageLabel: "Language",
   autostartLabel: "Launch at startup",
+  autostartUnavailable: "Launch at startup is unavailable in this unpackaged test run. It can be enabled in the full app.",
   dndLabel: "Do Not Disturb",
   autoExpandLabel: "Auto-expand notifications",
   hideOnShareLabel: "Hide while screen sharing",
+  captureProtectionUnavailable: "This system can’t detect remote screen sharing.",
   versionLabel: "Version",
   autoDownloadUpdatesLabel: "Auto-download updates",
   checkUpdatesBtn: "Check",
@@ -1223,7 +1236,7 @@ const EN: Messages = {
   popupCompactNewMsg: "New message",
   popupCompactNewMsgs: (count) => `${count} new`,
   popupCompactAria: (name) => `New message from ${name}, click to expand`,
-  popupQueueRemaining: (remaining) => `+${remaining}`,
+  popupQueueRemaining: (remaining) => `${remaining} more`,
   popupSnooze: "Snooze 10m",
   popupSnoozeMoreAria: "Choose snooze duration",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `In ${m / 60} hr` : `In ${m} min`),
@@ -1335,6 +1348,7 @@ export interface I18nContextValue {
   localizeNextTrigger: (raw?: string | null) => string | null;
   localizeHistoryDetail: (raw: string) => string;
   localizeHistoryTitle: (item: HistoryEntry) => string;
+  localizePopupMessage: (payload: PopupPayload) => string;
   localizePopupHeader: (raw: string, senderName: string, isSnooze: boolean, isScheduled: boolean) => string;
   localizeTimezone: (raw: string) => string;
 }
@@ -1519,8 +1533,9 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
       if (lang === "zh-CN" || !raw) return raw;
       const d = t.historyDetail;
       let m: RegExpExecArray | null;
-      if ((m = /^发给 (.+?) · 下次 (.+)$/.exec(raw))) {
-        return t.toastSavedSub(m[1], localizeNextTrigger(m[2]));
+      if ((m = /^发给 (.+) · 下次 (.+)$/.exec(raw))) {
+        // The core uses this status when no next time is available.
+        return t.toastSavedSub(m[1], m[2] === "已设定" ? null : localizeNextTrigger(m[2]));
       }
       if ((m = /^立即发送给 (.+)$/.exec(raw))) return d.sentTo(m[1]);
       if (raw === "已点击「知道啦」") return d.acked;
@@ -1537,6 +1552,12 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
           : d.remindAgain(m[1], true);
       }
       return raw;
+    },
+    localizePopupMessage(payload: PopupPayload): string {
+      if (payload.source_kind === "contact_request") return t.friends.popupRequest(payload.sender_name, payload.relation ?? "friend");
+      if (payload.source_kind === "contact_accepted") return t.friends.popupAccepted(payload.sender_name);
+      if (payload.is_preview && payload.is_default_preview) return t.placeholderScheduled;
+      return payload.message;
     },
     localizePopupHeader(
       raw: string,
@@ -1577,6 +1598,7 @@ export const I18nProvider: React.FC<{
   children: React.ReactNode;
 }> = ({ language, children }) => {
   const value = useMemo(() => buildI18nValue(language), [language]);
+  useEffect(() => { document.documentElement.lang = language; }, [language]);
   return React.createElement(I18nContext.Provider, { value }, children);
 };
 

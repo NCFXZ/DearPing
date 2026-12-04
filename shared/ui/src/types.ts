@@ -1,5 +1,9 @@
 export type RelationKind = "self_user" | "partner" | "family" | "friend";
 
+export interface PopupInputRect { left: number; top: number; width: number; height: number }
+export interface PopupInputFrame extends PopupInputRect { top_radius: number; bottom_radius: number; rounded: boolean }
+export interface PopupInputRegion { frame: PopupInputFrame | null; menu: PopupInputRect | null }
+
 export type MessageDirection = "self_only" | "outgoing" | "incoming";
 
 export type ScheduleRule =
@@ -153,6 +157,23 @@ export type PopupSourceKind =
   /** 对方已同意我的好友请求 */
   | "contact_accepted";
 
+/** Native geometry in logical points; the UI does not infer cutouts from Mac model names. */
+export type PopupShape = "plain" | "notch" | "capsule";
+export interface PopupPointer {
+  x: number;
+  y: number;
+  inside_window: boolean;
+}
+
+export interface PopupLayout {
+  shape: PopupShape;
+  /** Hardware safe area in logical points for a notch or floating camera capsule. */
+  top_inset: number;
+  camera_width: number;
+  camera_height: number;
+  camera_top: number;
+}
+
 export interface PopupPayload {
   occurrence_key?: string | null;
   id: string;
@@ -167,6 +188,7 @@ export interface PopupPayload {
   origin_contact_id?: string | null;
   auto_expand: boolean;
   is_preview?: boolean;
+  is_default_preview?: boolean;
   queued_remaining?: number;
   is_daily_reminder?: boolean;
   /** 好友请求通知：请求的关系 */
@@ -267,16 +289,26 @@ export interface BannerToast {
   actionLabel?: string;
   /** 「去配对」类操作要打开的对象编辑页 */
   actionContactId?: string;
+  /** 默认 success；error 时改用错误样式，不显示绿色对勾图标 */
+  variant?: "success" | "error";
 }
 
 export type WindowBackdrop = "none" | "acrylic" | "vibrancy";
 
 /** System look & feel reported by the native shell (see shared/core PlatformAdapter). */
 export interface SystemAppearance {
+  /** Optional native shell identifier; older hosts keep the established shell styles. */
+  platform?: string;
   accent_color?: string | null;
   accent_color_light?: string | null;
   accent_color_dark?: string | null;
   window_backdrop: WindowBackdrop;
   reduce_transparency: boolean;
   native_window_frame: boolean;
+  /** Capture exclusion is separate from detecting sharing and pausing popup delivery. */
+  popup_capture_supported?: boolean | null;
+  /** Missing preserves the existing switch; false means sharing cannot pause delivery. */
+  screen_share_suppression_supported?: boolean;
+  /** A bare macOS debug executable cannot register a bundle as a login item. */
+  autostart_supported?: boolean;
 }

@@ -13,6 +13,8 @@ impl DearPingService {
         let snapshot={
             let mut inner=self.inner.lock().unwrap();
             inner.contact_waiting=inner.persisted.contacts.iter().filter_map(room_subscription_for_contact).map(|r|r.room_id).collect();
+            // A public friend inbox alone has no contact revocations to await.
+            if inner.contact_waiting.is_empty() { return; }
             devices::defer_active_popup(&mut inner);
             let _=self.save_inner(&mut inner);build_snapshot(&inner)
         };
@@ -22,11 +24,13 @@ impl DearPingService {
     pub(super) fn handle_contact_caught_up(&self, room_id:String) {
         let (authorize,next,snapshot)={
             let mut inner=self.inner.lock().unwrap();
+            let checkpoint=inner.clone();
             let authorize=!inner.persisted.device_sync.removed && !inner.persisted.revoked_pairings.contains_key(&room_id) &&
                 inner.persisted.contacts.iter().filter_map(room_subscription_for_contact).any(|r|r.room_id==room_id);
             if authorize { inner.contact_waiting.remove(&room_id); }
             let next=if authorize { pop_next_pending_popup(&mut inner,Utc::now().timestamp_millis()) }else{None};
-            let _=self.save_inner(&mut inner);(authorize,next,build_snapshot(&inner))
+            if self.save_transaction(&mut inner,checkpoint).is_err() { return; }
+            (authorize,next,build_snapshot(&inner))
         };
         if authorize { self.transport.activate_contact(room_id); }
         if let Some(popup)=next { let _=self.events_tx.send(ServiceEvent::PopupTriggered(popup)); }

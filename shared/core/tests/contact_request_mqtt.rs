@@ -50,7 +50,11 @@ async fn offline_withdrawal_survives_sender_restart_and_clears_the_retained_requ
     let topic=format!("dearping/v1/{inbox}/request/{request}");wait("request retained",||broker.publication_count(&topic)>0).await;
     a.transport.set_online(false);wait("A offline",||a.service.get_snapshot().sync_status.state==SyncConnectionState::Disabled).await;
     a.service.delete_contact(&contact.id).unwrap();a.shutdown().await;
-    let _restarted=named(&dir,broker.port,"a.json","A restarted");wait("withdrawal replayed after restart",||broker.publication_count(&topic)>=3).await;
+    // A request may be published both directly and by the first SUBACK replay,
+    // depending on which task reaches the cache first. A restart must publish
+    // the saved withdrawal, but the protocol does not require duplicate sends.
+    let before_restart=broker.publication_count(&topic);
+    let _restarted=named(&dir,broker.port,"a.json","A restarted");wait("withdrawal replayed after restart",||broker.publication_count(&topic)>before_restart).await;
     b.transport.set_online(true);wait("B reconnected",||b.service.get_snapshot().sync_status.state==SyncConnectionState::Connected).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(b.service.get_snapshot().contact_requests.is_empty());assert!(b.service.get_active_popup().is_none());

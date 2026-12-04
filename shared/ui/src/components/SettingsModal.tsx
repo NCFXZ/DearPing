@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { LANGUAGE_OPTIONS, useI18n } from "../i18n";
 import type {
@@ -45,8 +45,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDirtyChange,
 }) => {
   const { lang, t, localizeError } = useI18n();
+  const autostartUnsupported = document.documentElement.dataset.autostartSupported === "unsupported";
+  const screenShareSuppressionUnsupported = document.documentElement.dataset.screenShareSuppression === "unsupported";
   const preferenceQueue = useMemo(() => createPreferenceQueue(state.preferences, api.patchPreferences), []);
   useLayoutEffect(() => { preferenceQueue.observe(state.preferences); }, [state.preferences, preferenceQueue]);
+  const [optimisticPrefs, setOptimisticPrefs] = useState<Partial<AppPreferences>>({});
+  const optimisticTokensRef = useRef<Partial<Record<keyof AppPreferences, number>>>({});
+  const nextOptimisticTokenRef = useRef(0);
+  const [optimisticAutostart, setOptimisticAutostart] = useState<boolean | null>(null);
+  const autostartTokenRef = useRef(0);
+  const prefs: AppPreferences = { ...state.preferences, ...optimisticPrefs };
+  const autostartEnabled = optimisticAutostart ?? state.autostart_enabled;
 
   const themeOptions = useMemo<{ value: ThemeMode; label: string }[]>(
     () => [
@@ -59,36 +68,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Sync settings form
   const [syncForm, setSyncForm] = useState<SyncSettings>(state.sync_settings);
+  const [portInput, setPortInput] = useState<string>(
+    String(state.sync_settings.broker_port)
+  );
   const [showAuthFields, setShowAuthFields] = useState(
     Boolean(state.sync_settings.username)
   );
   const [feedback, setFeedback] = useState<string | null>(null);
+  const feedbackTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+  }, []);
   const feedbackToast = usePresence(feedback);
   const authFields = usePresence(showAuthFields);
 
+  useEffect(() => {
+    setPortInput(String(state.sync_settings.broker_port));
+  }, [state.sync_settings.broker_port]);
+
   const showFeedback = (msg: string) => {
+    window.clearTimeout(feedbackTimerRef.current);
     setFeedback(msg);
-    setTimeout(() => setFeedback(null), 2200);
+    feedbackTimerRef.current = window.setTimeout(() => setFeedback(null), 2200);
   };
 
+  useEffect(() => () => window.clearTimeout(feedbackTimerRef.current), []);
+
+  const parsedPort = /^\d+$/.test(portInput) ? Number(portInput) : NaN;
+  const portValid =
+    Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535;
   const syncDirty =
     page === "sync" &&
-    JSON.stringify(syncForm) !== JSON.stringify(state.sync_settings);
+    (!portValid ||
+      JSON.stringify({ ...syncForm, broker_port: parsedPort }) !==
+        JSON.stringify(state.sync_settings));
   useEffect(() => {
     onDirtyChange?.(syncDirty);
   }, [syncDirty, onDirtyChange]);
 
   const handleSaveSync = async () => {
+    if (!portValid) {
+      showFeedback(t.feedbackSaveFailed);
+      return;
+    }
     try {
       const cleaned: SyncSettings = {
         ...syncForm,
         broker_host: syncForm.broker_host.trim(),
+        broker_port: parsedPort,
         username: syncForm.username?.trim() || null,
         password: syncForm.password || null,
       };
       const next = await api.updateSyncSettings(cleaned);
       onStateUpdated(next);
       setSyncForm(next.sync_settings);
+      setPortInput(String(next.sync_settings.broker_port));
       showFeedback(t.feedbackSyncSaved);
     } catch (err) {
       showFeedback(localizeError(err, t.feedbackSaveFailed));
@@ -97,24 +132,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleResetDefaultSync = () => {
     setSyncForm(DEFAULT_SYNC);
+    setPortInput(String(DEFAULT_SYNC.broker_port));
     setShowAuthFields(false);
   };
 
   const handleToggleAutostart = async () => {
+    if (autostartUnsupported) return;
+    const nextValue = !autostartEnabled;
+    const token = ++autostartTokenRef.current;
+    setOptimisticAutostart(nextValue);
     try {
-      const next = await api.setAutostartEnabled(!state.autostart_enabled);
+      const next = await api.setAutostartEnabled(nextValue);
       onStateUpdated(next);
     } catch (err) {
       showFeedback(localizeError(err, t.feedbackAutostartFailed));
+    } finally {
+      if (autostartTokenRef.current === token) {
+        setOptimisticAutostart(null);
+      }
     }
   };
 
   const handleUpdatePreferences = async (patch: Partial<AppPreferences>) => {
+    const token = ++nextOptimisticTokenRef.current;
+    const keys = Object.keys(patch) as (keyof AppPreferences)[];
+    for (const k of keys) optimisticTokensRef.current[k] = token;
+    setOptimisticPrefs((prev) => ({ ...prev, ...patch }));
     try {
       const next = await preferenceQueue.save(patch);
       onStateUpdated(next);
     } catch (err) {
       showFeedback(localizeError(err, t.feedbackPrefsFailed));
+    } finally {
+      setOptimisticPrefs((prev) => {
+        let changed = false;
+        const copy = { ...prev };
+        for (const k of keys) {
+          if (optimisticTokensRef.current[k] === token && k in copy) {
+            delete copy[k];
+            changed = true;
+          }
+        }
+        return changed ? copy : prev;
+      });
     }
   };
 
@@ -152,24 +212,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       : t.syncLong[state.sync_status.state];
 
   const upd = state.update_status;
+  const portLabel = lang === "zh-CN" ? "端口" : lang === "zh-TW" ? "連接埠" : "Port";
 
   return (
-    <div className="dp-settings-view dp-view-enter">
+    <div className="dp-settings-view">
       {feedbackToast.item && (
-        <div
-          className={`dp-collapsible is-entering ${
-            feedbackToast.closing ? "is-closing" : ""
-          }`}
-        >
-          <div className="dp-collapsible-inner">
-            <div className="dp-settings-toast">{feedbackToast.item}</div>
+        <Collapse closing={feedbackToast.closing}>
+          <div className="dp-settings-toast" role="status" aria-live="polite">
+            {feedbackToast.item}
           </div>
-        </div>
+        </Collapse>
       )}
 
       <div className="dp-settings-body">
         {page === "general" && (
-          <div className="dp-settings-section dp-settings-general dp-panel-fade">
+          <div className="dp-settings-section dp-settings-general">
             <div className="dp-settings-group">
               <div className="dp-settings-group-title">
                 {t.groupAppearanceGeneral}
@@ -186,7 +243,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     size="sm"
                     align="right"
                     ariaLabel={t.themeLabel}
-                    value={state.preferences.theme_mode}
+                    value={prefs.theme_mode}
                     onChange={(mode) =>
                       void handleUpdatePreferences({ theme_mode: mode })
                     }
@@ -209,17 +266,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <div className="dp-utility-divider" />
                 <div
-                  className="dp-switch-row-inline"
-                  onClick={() => void handleToggleAutostart()}
+                  className={`dp-switch-row-inline${
+                    autostartUnsupported ? " is-disabled" : ""
+                  }`}
+                  onClick={
+                    autostartUnsupported
+                      ? undefined
+                      : () => void handleToggleAutostart()
+                  }
                 >
                   <span className="dp-switch-label">{t.autostartLabel}</span>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={state.autostart_enabled}
+                    aria-checked={autostartEnabled}
                     aria-label={t.autostartLabel}
+                    disabled={autostartUnsupported}
                     className={`dp-ios-switch ${
-                      state.autostart_enabled ? "on" : ""
+                      autostartEnabled ? "on" : ""
                     }`}
                     onClick={(e) => {
                       e.stopPropagation();
@@ -229,6 +293,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <span className="dp-ios-switch-thumb" />
                   </button>
                 </div>
+                {autostartUnsupported && (
+                  <div className="dp-setting-row-static dp-setting-row-note">
+                    <span className="dp-helper-text" role="note">{t.autostartUnavailable}</span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -241,28 +310,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="dp-switch-row-inline"
                   onClick={() =>
                     void handleUpdatePreferences({
-                      dnd_enabled: !state.preferences.dnd_enabled,
+                      dnd_enabled: !prefs.dnd_enabled,
                     })
                   }
                 >
                   <span className="dp-switch-label">
                     <span>{t.dndLabel}</span>
-                    {state.preferences.dnd_enabled && (
+                    {prefs.dnd_enabled && (
                       <IconMoon size={12} className="dp-dnd-moon dp-icon-pop" />
                     )}
                   </span>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={state.preferences.dnd_enabled}
+                    aria-checked={prefs.dnd_enabled}
                     aria-label={t.dndLabel}
                     className={`dp-ios-switch ${
-                      state.preferences.dnd_enabled ? "on" : ""
+                      prefs.dnd_enabled ? "on" : ""
                     }`}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleUpdatePreferences({
-                        dnd_enabled: !state.preferences.dnd_enabled,
+                        dnd_enabled: !prefs.dnd_enabled,
                       });
                     }}
                   >
@@ -276,7 +345,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="dp-switch-row-inline"
                   onClick={() =>
                     void handleUpdatePreferences({
-                      auto_expand_popup: !state.preferences.auto_expand_popup,
+                      auto_expand_popup: !prefs.auto_expand_popup,
                     })
                   }
                 >
@@ -284,15 +353,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={state.preferences.auto_expand_popup}
+                    aria-checked={prefs.auto_expand_popup}
                     aria-label={t.autoExpandLabel}
                     className={`dp-ios-switch ${
-                      state.preferences.auto_expand_popup ? "on" : ""
+                      prefs.auto_expand_popup ? "on" : ""
                     }`}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleUpdatePreferences({
-                        auto_expand_popup: !state.preferences.auto_expand_popup,
+                        auto_expand_popup: !prefs.auto_expand_popup,
                       });
                     }}
                   >
@@ -302,39 +371,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="dp-utility-divider" />
 
-                <div
-                  className="dp-switch-row-inline"
-                  onClick={() =>
-                    void handleUpdatePreferences({
-                      hide_popup_when_screen_sharing:
-                        !state.preferences.hide_popup_when_screen_sharing,
-                    })
-                  }
-                >
-                  <span className="dp-switch-label">{t.hideOnShareLabel}</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={
-                      state.preferences.hide_popup_when_screen_sharing
-                    }
-                    aria-label={t.hideOnShareLabel}
-                    className={`dp-ios-switch ${
-                      state.preferences.hide_popup_when_screen_sharing
-                        ? "on"
-                        : ""
-                    }`}
-                    onClick={(e) => {
-                      e.stopPropagation();
+                {screenShareSuppressionUnsupported ? (
+                  <div className="dp-setting-row-static dp-setting-row-note">
+                    <span className="dp-helper-text" role="note">{t.captureProtectionUnavailable}</span>
+                  </div>
+                ) : (
+                  <div
+                    className="dp-switch-row-inline"
+                    onClick={() =>
                       void handleUpdatePreferences({
                         hide_popup_when_screen_sharing:
-                          !state.preferences.hide_popup_when_screen_sharing,
-                      });
-                    }}
+                          !prefs.hide_popup_when_screen_sharing,
+                      })
+                    }
                   >
-                    <span className="dp-ios-switch-thumb" />
-                  </button>
-                </div>
+                    <span className="dp-switch-label">{t.hideOnShareLabel}</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.hide_popup_when_screen_sharing}
+                      aria-label={t.hideOnShareLabel}
+                      className={`dp-ios-switch ${
+                        prefs.hide_popup_when_screen_sharing ? "on" : ""
+                      }`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleUpdatePreferences({
+                          hide_popup_when_screen_sharing:
+                            !prefs.hide_popup_when_screen_sharing,
+                        });
+                      }}
+                    >
+                      <span className="dp-ios-switch-thumb" />
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -385,8 +456,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   className="dp-switch-row-inline"
                   onClick={() =>
                     void handleUpdatePreferences({
-                      auto_download_updates:
-                        !state.preferences.auto_download_updates,
+                      auto_download_updates: !prefs.auto_download_updates,
                     })
                   }
                 >
@@ -396,16 +466,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={state.preferences.auto_download_updates}
+                    aria-checked={prefs.auto_download_updates}
                     aria-label={t.autoDownloadUpdatesLabel}
                     className={`dp-ios-switch ${
-                      state.preferences.auto_download_updates ? "on" : ""
+                      prefs.auto_download_updates ? "on" : ""
                     }`}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleUpdatePreferences({
-                        auto_download_updates:
-                          !state.preferences.auto_download_updates,
+                        auto_download_updates: !prefs.auto_download_updates,
                       });
                     }}
                   >
@@ -428,7 +497,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )}
 
         {page === "sync" && (
-          <div className="dp-settings-section dp-panel-fade">
+          <div className="dp-settings-section">
             <div className={`dp-sync-pill state-${state.sync_status.state}`}>
               <span className="dp-status-dot" />
               <span>{syncStatusLabel}</span>
@@ -445,6 +514,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="button"
                 role="switch"
                 aria-checked={syncForm.enabled}
+                aria-label={t.enableE2eeSync}
                 className={`dp-ios-switch ${syncForm.enabled ? "on" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -457,7 +527,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div className="dp-field-group">
               <div className="dp-field-label-row">
-                <label>{t.publicRelayLabel}</label>
+                <label htmlFor="dp-sync-host">{t.publicRelayLabel}</label>
                 <button
                   type="button"
                   className="dp-text-btn dp-text-btn-trailing"
@@ -468,6 +538,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <div className="dp-broker-row">
                 <input
+                  id="dp-sync-host"
                   className="dp-text-input dp-mono"
                   value={syncForm.broker_host}
                   onChange={(e) =>
@@ -478,15 +549,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }
                   placeholder="broker.emqx.io"
                 />
+                <label className="dp-sr-only" htmlFor="dp-sync-port">
+                  {portLabel}
+                </label>
                 <input
+                  id="dp-sync-port"
                   className="dp-text-input dp-mono dp-port-input"
-                  type="number"
-                  value={syncForm.broker_port}
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={5}
+                  placeholder="8883"
+                  aria-invalid={!portValid || undefined}
+                  value={portInput}
                   onChange={(e) =>
-                    setSyncForm((prev) => ({
-                      ...prev,
-                      broker_port: Number(e.target.value) || 8883,
-                    }))
+                    setPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))
                   }
                 />
               </div>
@@ -503,6 +579,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="button"
                 role="switch"
                 aria-checked={syncForm.use_tls}
+                aria-label={t.useTlsLabel}
                 className={`dp-ios-switch ${syncForm.use_tls ? "on" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -527,9 +604,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
 
             {authFields.item && (
-              <Collapse className="dp-auth-collapse" closing={authFields.closing}>
+              <Collapse
+                className="dp-auth-collapse"
+                closing={authFields.closing}
+                animateIn={mountedRef.current}
+              >
                 <div className="dp-auth-grid">
+                  <label className="dp-sr-only" htmlFor="dp-sync-username">
+                    {t.usernamePlaceholder}
+                  </label>
                   <input
+                    id="dp-sync-username"
                     className="dp-text-input dp-mono"
                     placeholder={t.usernamePlaceholder}
                     value={syncForm.username ?? ""}
@@ -540,7 +625,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }))
                     }
                   />
+                  <label className="dp-sr-only" htmlFor="dp-sync-password">
+                    {t.passwordPlaceholder}
+                  </label>
                   <input
+                    id="dp-sync-password"
                     className="dp-text-input dp-mono"
                     type="password"
                     placeholder={t.passwordPlaceholder}
@@ -564,6 +653,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             className="dp-primary-btn"
+            disabled={!portValid}
             onClick={() => void handleSaveSync()}
           >
             {t.saveAndReconnect}

@@ -1,8 +1,9 @@
 use dearping_core::domain::{
-    AppPreferences, AppStateSnapshot, CreateReminderInput, PopupPayload, SendInstantPingInput,
-    PreferencesPatch, SyncSettings, UpdateProfileInput, UpdateReminderInput, UpdateState, UpsertContactInput,
+    AppLanguage, AppPreferences, AppStateSnapshot, CreateReminderInput, PopupPayload,
+    PreferencesPatch, SendInstantPingInput, SyncSettings, UpdateProfileInput, UpdateReminderInput,
+    UpdateState, UpsertContactInput,
 };
-use dearping_core::platform::{PlatformAdapter, SystemAppearance, WindowBackdrop};
+use dearping_core::platform::{PlatformAdapter, PopupInputRegion, PopupLayout, SystemAppearance, WindowBackdrop};
 use dearping_core::service::DearPingService;
 use dearping_core::updater::GITHUB_RELEASES_PAGE;
 use std::path::Path;
@@ -17,7 +18,10 @@ pub struct SharedAppState {
     /// Native material actually applied to the popover window at startup.
     pub popover_backdrop: Mutex<WindowBackdrop>,
     /// Keep OS mutation, persistence and any rollback in one ordered operation.
-    pub autostart_change: Mutex<()>,
+    pub autostart_change: Arc<Mutex<()>>,
+    /// Last `(language, dnd_enabled)` applied to the native tray so preference
+    /// commands and state-change listeners never rebuild the menu twice.
+    pub applied_tray_prefs: Mutex<Option<(AppLanguage, bool)>>,
 }
 
 #[tauri::command]
@@ -28,20 +32,70 @@ pub fn get_app_state(state: State<'_, SharedAppState>) -> AppStateSnapshot {
 }
 
 /// System accent colour, transparency preference and the effective popover window material.
+#[derive(serde::Serialize)]
+pub struct SystemAppearanceResponse {
+    #[serde(flatten)]
+    appearance: SystemAppearance,
+    popup_capture_supported: bool,
+    screen_share_suppression_supported: bool,
+    autostart_supported: bool,
+    platform: &'static str,
+}
+
 #[tauri::command]
-pub fn get_system_appearance(state: State<'_, SharedAppState>) -> SystemAppearance {
+pub fn get_system_appearance(state: State<'_, SharedAppState>) -> SystemAppearanceResponse {
     let mut appearance = state.adapter.system_appearance();
     appearance.window_backdrop = state
         .popover_backdrop
         .lock()
         .map(|b| *b)
         .unwrap_or(WindowBackdrop::None);
-    appearance
+    SystemAppearanceResponse {
+        appearance,
+        popup_capture_supported: state.adapter.supports_popup_capture(),
+        screen_share_suppression_supported: state.adapter.supports_screen_share_suppression(),
+        autostart_supported: state.adapter.supports_autostart(),
+        platform: state.adapter.platform_name(),
+    }
 }
 
 #[tauri::command]
 pub fn get_active_popup(state: State<'_, SharedAppState>) -> Option<PopupPayload> {
     state.service.get_active_popup()
+}
+
+#[tauri::command]
+pub fn set_popup_input_region(
+    window: tauri::WebviewWindow,
+    state: State<'_, SharedAppState>,
+    region: PopupInputRegion,
+) -> Result<(), String> {
+    if window.label() != "popup" { return Err("Popup input geometry belongs to the popup window".into()); }
+    if state.adapter.platform_name() != "macos" { return Ok(()); }
+    // This canvas is configured non-resizable. Read its logical config rather
+    // than round-trip to WindowServer twice for every animation sample.
+    let config = window.app_handle().config();
+    let canvas = config.app.windows.iter().find(|w| w.label == "popup")
+        .ok_or_else(|| "Popup canvas is not configured".to_string())?;
+    if !region.is_valid_for_canvas(canvas.width, canvas.height) {
+        return Err("Invalid popup input geometry".into());
+    }
+    state.adapter.set_popup_input_region(&region);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn present_next_pending_popup(
+    state: State<'_, SharedAppState>,
+    expected: dearping_core::domain::NotificationRef,
+) -> Result<bool, String> {
+    if state.adapter.platform_name() != "macos" { return Ok(false); }
+    state.service.present_next_pending_popup(expected)
+}
+
+#[tauri::command]
+pub fn popup_layout(state: State<'_, SharedAppState>) -> PopupLayout {
+    state.adapter.popup_layout()
 }
 
 #[tauri::command]
@@ -151,12 +205,21 @@ pub fn update_sync_settings(
 }
 
 #[tauri::command]
-pub fn set_autostart_enabled(
+pub async fn set_autostart_enabled(
     state: State<'_, SharedAppState>,
     enabled: bool,
 ) -> Result<AppStateSnapshot, String> {
-    let _change = state.autostart_change.lock().map_err(|_| "autostart_change_failed")?;
-    set_autostart_transaction(&state.service, &*state.adapter, enabled)
+    let service = state.service.clone();
+    let adapter = state.adapter.clone();
+    let autostart_change = state.autostart_change.clone();
+    tokio::task::spawn_blocking(move || {
+        let _change = autostart_change
+            .lock()
+            .map_err(|_| "autostart_change_failed".to_string())?;
+        set_autostart_transaction(&service, &*adapter, enabled)
+    })
+    .await
+    .map_err(|_| "autostart_change_failed".to_string())?
 }
 
 pub(crate) fn set_autostart_transaction(
@@ -164,6 +227,7 @@ pub(crate) fn set_autostart_transaction(
     adapter: &dyn PlatformAdapter,
     enabled: bool,
 ) -> Result<AppStateSnapshot, String> {
+    if !adapter.supports_autostart() { return Err("autostart_unavailable".into()); }
     let previous = adapter.is_autostart_enabled();
     adapter.set_autostart_enabled(enabled).map_err(|error| {
         tracing::warn!(%error, "Could not change launch at startup");
@@ -183,39 +247,71 @@ pub(crate) fn set_autostart_transaction(
 }
 
 #[tauri::command]
-pub fn update_preferences(
+pub async fn update_preferences(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     preferences: AppPreferences,
 ) -> Result<AppStateSnapshot, String> {
-    let prev_auto_dl = state.service.get_snapshot().preferences.auto_download_updates;
-    let snap = state.service.update_preferences(preferences)?;
-    apply_preference_side_effects(&app, &state, &snap, prev_auto_dl);
+    let service = state.service.clone();
+    let (prev, snap) = tokio::task::spawn_blocking(move || {
+        let prev = service.get_snapshot().preferences;
+        let snap = service.update_preferences(preferences)?;
+        Ok::<_, String>((prev, snap))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    apply_preference_side_effects(&app, &state, &prev, &snap);
     Ok(snap)
 }
 
 #[tauri::command]
-pub fn patch_preferences(
+pub async fn patch_preferences(
     app: AppHandle,
     state: State<'_, SharedAppState>,
     patch: PreferencesPatch,
 ) -> Result<AppStateSnapshot, String> {
-    let prev_auto_dl = state.service.get_snapshot().preferences.auto_download_updates;
-    let snap = state.service.patch_preferences(patch)?;
-    apply_preference_side_effects(&app, &state, &snap, prev_auto_dl);
+    let service = state.service.clone();
+    let (prev, snap) = tokio::task::spawn_blocking(move || {
+        let prev = service.get_snapshot().preferences;
+        let snap = service.patch_preferences(patch)?;
+        Ok::<_, String>((prev, snap))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    apply_preference_side_effects(&app, &state, &prev, &snap);
     Ok(snap)
 }
 
-fn apply_preference_side_effects(app: &AppHandle, state: &SharedAppState, snap: &AppStateSnapshot, prev_auto_dl: bool) {
+fn apply_preference_side_effects(
+    app: &AppHandle,
+    state: &SharedAppState,
+    prev: &AppPreferences,
+    snap: &AppStateSnapshot,
+) {
     let preferences = &snap.preferences;
-    crate::apply_window_theme(app, preferences.theme_mode);
-    crate::apply_tray_language(app, preferences.language, &*state.adapter);
-    crate::apply_popup_capture_exclusion(
-        app,
-        &*state.adapter,
-        preferences.hide_popup_when_screen_sharing,
-    );
-    if !prev_auto_dl
+    if prev.theme_mode != preferences.theme_mode {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let mode = app_clone
+                .state::<SharedAppState>()
+                .service
+                .get_snapshot()
+                .preferences
+                .theme_mode;
+            crate::apply_window_theme(&app_clone, mode);
+        });
+    }
+    if prev.language != preferences.language || prev.dnd_enabled != preferences.dnd_enabled {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = app_clone.state::<SharedAppState>();
+            crate::apply_tray_language(&app_clone, &*state.adapter);
+        });
+    }
+    if prev.hide_popup_when_screen_sharing != preferences.hide_popup_when_screen_sharing {
+        crate::apply_popup_capture_exclusion(app);
+    }
+    if !prev.auto_download_updates
         && preferences.auto_download_updates
         && snap.update_status.state == UpdateState::Available
     {
@@ -308,18 +404,19 @@ pub fn remove_my_device(state: State<'_, SharedAppState>, device_id: String) -> 
 #[tauri::command]
 pub fn set_popover_pinned(state: State<'_, SharedAppState>, pinned: bool) {
     state.popover_pinned.store(pinned, Ordering::Relaxed);
+    state.adapter.set_popover_pinned_raw(pinned);
 }
 
 #[tauri::command]
-pub fn hide_popover(app: AppHandle) {
+pub fn hide_popover(app: AppHandle, state: State<'_, SharedAppState>) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.hide();
+        crate::hide_main_popover(&win, &*state.adapter);
     }
 }
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
-    app.exit(0);
+    crate::request_quit(&app);
 }
 
 #[cfg(test)]

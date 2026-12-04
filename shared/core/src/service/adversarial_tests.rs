@@ -26,6 +26,126 @@ impl SyncTransport for RecordingTransport {
 }
 
 #[test]
+fn failed_startup_migration_or_unread_recovery_never_starts_the_transport() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct StartupStore { value: MemoryStore, writes: AtomicUsize, fail_on: AtomicUsize }
+    impl StateStore for StartupStore {
+        fn load(&self) -> Result<PersistedState, StorageError> { self.value.load() }
+        fn save(&self, state: &PersistedState) -> Result<(), StorageError> {
+            let write = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if write == self.fail_on.load(Ordering::SeqCst) {
+                return Err(StorageError::Io(std::io::Error::other("startup disk full")));
+            }
+            self.value.save(state)
+        }
+    }
+    #[derive(Default)]
+    struct StartupTransport(AtomicUsize);
+    impl SyncTransport for StartupTransport {
+        fn reconfigure(&self, _: SyncSettings, _: String, _: Vec<RoomSubscription>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn publish_state(&self, _: RoomSubscription, _: WireStateSnapshot) { panic!("startup failed before publish"); }
+        fn publish_live(&self, _: RoomSubscription, _: WireLiveEvent) { panic!("startup failed before publish"); }
+    }
+    for fail_on in [1, 2] {
+        let mut persisted = PersistedState::new_default();
+        persisted.friend_identity_secret.clear();
+        // A linked device performs a second durable write after unread recovery.
+        persisted.device_sync.pairing_code = device_sync::generate_device_code();
+        let store = Arc::new(StartupStore { value: MemoryStore(Mutex::new(persisted)),
+            writes: AtomicUsize::new(0), fail_on: AtomicUsize::new(fail_on) });
+        let transport = Arc::new(StartupTransport::default());
+        assert!(DearPingService::new(store.clone(), transport.clone()).err().unwrap().contains("startup disk full"));
+        assert_eq!(store.writes.load(Ordering::SeqCst), fail_on);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+        if fail_on == 1 { assert!(store.load().unwrap().friend_identity_secret.is_empty()); }
+        // Once storage recovers, the persisted secret and published address agree.
+        store.fail_on.store(0, Ordering::SeqCst);
+        let recovered = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(crate::friend_crypto::Identity::from_secret_hex(&saved.friend_identity_secret).unwrap().friend_code(),
+            recovered.get_snapshot().profile.friend_code);
+    }
+}
+
+#[test]
+fn failed_contact_catchup_keeps_unread_work_paused_until_a_durable_retry() {
+    use std::sync::atomic::Ordering;
+    let store=failing_store();
+    store.value.0.lock().unwrap().contacts.iter_mut().find(|c|c.id=="partner-default").unwrap().pairing_secret="test-default-room".into();
+    let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
+    svc.send_instant_ping(SendInstantPingInput{content:"Wait for durable catchup".into(),target_contact_id:"self".into()}).unwrap();
+    let id=svc.get_active_popup().unwrap().id;
+    svc.handle_sync_inbound(SyncInbound::ContactSyncStarted);
+    let before=serde_json::to_value(svc.get_snapshot()).unwrap();
+    let mut events=svc.subscribe();store.fail.store(true,Ordering::SeqCst);
+    svc.handle_sync_inbound(SyncInbound::ContactCaughtUp{room_id:room("test-default-room")});
+    assert_eq!(serde_json::to_value(svc.get_snapshot()).unwrap(),before);
+    assert!(events.try_recv().is_err());
+    store.fail.store(false,Ordering::SeqCst);
+    svc.handle_sync_inbound(SyncInbound::ContactCaughtUp{room_id:room("test-default-room")});
+    assert_eq!(svc.get_active_popup().unwrap().id,id);
+    assert_eq!(store.load().unwrap().open_notification.unwrap().id,id);
+}
+
+#[test]
+fn failed_device_snapshot_or_catchup_does_not_publish_uncommitted_membership_or_popups() {
+    use std::sync::atomic::Ordering;
+    for snapshot_phase in [false,true] {
+        let store=failing_store();let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
+        svc.create_my_device_code("A".into()).unwrap();
+        svc.send_instant_ping(SendInstantPingInput{content:"Retry durable device catchup".into(),target_contact_id:"self".into()}).unwrap();
+        let id=svc.get_active_popup().unwrap().id;
+        svc.handle_sync_inbound(SyncInbound::DeviceSyncStarted);
+        let event=if snapshot_phase {
+            let mut wire=device_sync::wire_snapshot(&store.load().unwrap()).unwrap();
+            wire.device_id="peer-device".into();wire.membership_only=true;
+            wire.members.push(device_sync::LinkedDevice{id:wire.device_id.clone(),name:"B".into(),updated_at_ms:Utc::now().timestamp_millis()});
+            SyncInbound::DeviceSnapshot(wire)
+        } else { SyncInbound::DeviceSyncCaughtUp };
+        let before=serde_json::to_value(svc.get_snapshot()).unwrap();let mut events=svc.subscribe();
+        store.fail.store(true,Ordering::SeqCst);svc.handle_sync_inbound(event.clone());
+        assert_eq!(serde_json::to_value(svc.get_snapshot()).unwrap(),before);
+        assert!(events.try_recv().is_err());
+        store.fail.store(false,Ordering::SeqCst);svc.handle_sync_inbound(event);
+        if snapshot_phase {
+            assert!(store.load().unwrap().device_sync.members.contains_key("peer-device"));
+        } else {
+            assert_eq!(svc.get_active_popup().unwrap().id,id);
+            assert_eq!(store.load().unwrap().open_notification.unwrap().id,id);
+        }
+    }
+}
+
+#[test]
+fn failed_device_snapshot_keeps_authenticated_revocations_fail_closed() {
+    use std::sync::atomic::Ordering;
+    let store=failing_store();let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
+    svc.create_my_device_code("A".into()).unwrap();
+    svc.upsert_contact(UpsertContactInput{id:Some("partner-default".into()),name:"Peer".into(),relation:RelationKind::Friend,
+        avatar_id:"boy_beanie".into(),custom_avatar_url:None,pairing_secret:"revoked-secret".into()}).unwrap();
+    let mut wire=device_sync::wire_snapshot(&store.load().unwrap()).unwrap();
+    wire.device_id="trusted-peer".into();wire.membership_only=true;
+    wire.removed_members.insert("revoked-device".into(),device_sync::RecordVersion{counter:1,device_id:wire.device_id.clone()});
+    wire.revoked_pairings.insert(room("revoked-secret"),"revoked-secret".into());
+    let mut events=svc.subscribe();store.fail.store(true,Ordering::SeqCst);
+    svc.handle_sync_inbound(SyncInbound::DeviceSnapshot(wire.clone()));
+    let inner=svc.inner.lock().unwrap();
+    assert!(inner.persisted.device_sync.removed_members.contains_key("revoked-device"));
+    assert!(inner.persisted.revoked_pairings.contains_key(&room("revoked-secret")));
+    assert!(!inner.persisted.contacts.iter().any(|c|c.id=="partner-default"));
+    assert!(!inner.devices_ready);assert!(inner.active_popup.is_none());drop(inner);
+    while let Ok(event)=events.try_recv(){assert!(!matches!(event,ServiceEvent::PopupTriggered(_)));}
+    // Recovery persists the same terminal security state rather than restoring
+    // the old pairing, even if the retained packet is delivered a second time.
+    store.fail.store(false,Ordering::SeqCst);svc.handle_sync_inbound(SyncInbound::DeviceSnapshot(wire));
+    let saved=store.load().unwrap();
+    assert!(saved.device_sync.removed_members.contains_key("revoked-device"));
+    assert!(saved.revoked_pairings.contains_key(&room("revoked-secret")));
+}
+
+#[test]
 fn failed_user_writes_do_not_leak_messages_reminders_or_contacts_into_a_later_save(){
     use std::sync::atomic::Ordering;
     let store=failing_store();let tx=Arc::new(RecordingTransport::default());let svc=DearPingService::new(store.clone(),tx.clone()).unwrap();
@@ -193,6 +313,125 @@ fn failed_scheduler_save_does_not_consume_a_due_reminder_or_emit_its_notice() {
     let saved=store.load().unwrap();assert!(!saved.reminders[0].enabled);assert_eq!(saved.reminders[0].last_fired_slot.as_deref(),Some("2000-01-01 00:00"));
     let delivered=saved.history.iter().filter(|h|h.status==HistoryStatus::Delivered).count();svc.tick_scheduler();
     assert_eq!(store.load().unwrap().history.iter().filter(|h|h.status==HistoryStatus::Delivered).count(),delivered);
+}
+
+#[test]
+fn failed_screen_share_resume_keeps_the_popup_queued_and_retryable_without_emitting() {
+    use std::sync::atomic::Ordering;
+    let store = failing_store();
+    let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    svc.send_instant_ping(SendInstantPingInput { content: "Resume only after durable save".into(), target_contact_id: "self".into() }).unwrap();
+    let id = svc.get_active_popup().unwrap().id;
+    svc.set_runtime_suppressed(true);
+    svc.requeue_active_popup();
+    let mut events = svc.subscribe();
+    store.fail.store(true, Ordering::SeqCst);
+    svc.set_runtime_suppressed(false);
+    assert!(svc.get_active_popup().is_none());
+    assert_eq!(svc.inner.lock().unwrap().persisted.pending_popups[0].id, id);
+    assert!(events.try_recv().is_err());
+    assert!(store.load().unwrap().open_notification.is_none());
+
+    store.fail.store(false, Ordering::SeqCst);
+    svc.set_runtime_suppressed(false);
+    assert_eq!(svc.get_active_popup().unwrap().id, id);
+    assert_eq!(store.load().unwrap().open_notification.unwrap().id, id);
+    let mut delivered = 0;
+    while let Ok(event) = events.try_recv() { if matches!(event, ServiceEvent::PopupTriggered(_)) { delivered += 1; } }
+    assert_eq!(delivered, 1);
+    assert!(svc.get_snapshot().instant_pings[0].acknowledged_at_ms.is_none());
+}
+
+#[test]
+fn failed_privacy_deferral_keeps_the_unread_popup_hidden_and_recoverable() {
+    use std::sync::atomic::Ordering;
+    let store = failing_store();
+    let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    svc.send_instant_ping(SendInstantPingInput { content: "Private".into(), target_contact_id: "self".into() }).unwrap();
+    let id = svc.get_active_popup().unwrap().id;
+    store.fail.store(true, Ordering::SeqCst);
+    let mut events = svc.subscribe();
+    svc.set_runtime_suppressed(true);
+    svc.requeue_active_popup();
+    assert!(svc.get_active_popup().is_none());
+    assert_eq!(store.load().unwrap().open_notification.unwrap().id, id);
+    svc.set_runtime_suppressed(false);
+    assert!(svc.get_active_popup().is_none());
+    while let Ok(event) = events.try_recv() { assert!(!matches!(event, ServiceEvent::PopupTriggered(_))); }
+
+    store.fail.store(false, Ordering::SeqCst);
+    svc.set_runtime_suppressed(false);
+    assert_eq!(svc.get_active_popup().unwrap().id, id);
+    let durable = store.load().unwrap();
+    assert!(durable.pending_popups.is_empty());
+    assert!(durable.instant_pings[0].acknowledged_at_ms.is_none());
+    assert_eq!(durable.open_notification.unwrap().id, id);
+}
+
+#[test]
+fn deleting_a_visible_reminder_advances_the_queue_only_after_a_durable_write() {
+    use std::sync::atomic::Ordering;
+    for from_peer in [false, true] {
+        let store = failing_store();
+        store.value.0.lock().unwrap().contacts.iter_mut().find(|c| c.id == "partner-default").unwrap().pairing_secret = "test-default-room".into();
+        let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        let schedule = ScheduleRule::Once { date: "2000-01-01".into(), time: "00:00".into() };
+        let inbound = |snapshot| SyncInbound::StateSnapshot { room_id: room("test-default-room"), contact_id: "partner-default".into(), snapshot };
+        let id = if from_peer {
+            let mut snapshot = wire();
+            snapshot.reminders.push(WireReminder { id: "peer-reminder".into(), title: "Due".into(), schedule,
+                enabled: true, created_at_ms: 1, updated_at_ms: 1 });
+            svc.handle_sync_inbound(inbound(snapshot));
+            "peer-reminder".to_string()
+        } else {
+            svc.create_reminder(CreateReminderInput { title: "Due".into(), target_contact_id: "self".into(), schedule }).unwrap()
+                .reminders[0].reminder.id.clone()
+        };
+        svc.tick_scheduler();
+        assert_eq!(svc.get_active_popup().unwrap().id, id);
+        svc.send_instant_ping(SendInstantPingInput { content: "Next unread message".into(), target_contact_id: "self".into() }).unwrap();
+        let remove = || {
+            if from_peer {
+                let mut snapshot = wire();
+                snapshot.deleted_reminders.insert(id.clone(), device_sync::RecordVersion { counter: 2, device_id: "peer".into() });
+                svc.handle_sync_inbound(inbound(snapshot));
+            } else {
+                let result = svc.delete_reminder(&id);
+                assert_eq!(result.is_err(), store.fail.load(Ordering::SeqCst));
+            }
+        };
+        let mut events = svc.subscribe();
+        store.fail.store(true, Ordering::SeqCst);
+        remove();
+        assert!(events.try_recv().is_err());
+        assert_eq!(svc.get_active_popup().unwrap().id, id);
+        store.fail.store(false, Ordering::SeqCst);
+        remove();
+        assert_eq!(svc.get_active_popup().unwrap().message, "Next unread message");
+        let saved = store.load().unwrap();
+        assert!(saved.reminders.is_empty());
+        assert!(saved.pending_popups.is_empty());
+        assert_eq!(saved.open_notification.unwrap().message, "Next unread message");
+        assert!(saved.instant_pings[0].acknowledged_at_ms.is_none());
+    }
+}
+
+#[test]
+fn failed_compact_handoff_rolls_back_the_arrival_marker_queue_and_visible_message() {
+    use std::sync::atomic::Ordering;
+    let store = failing_store(); let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    for content in ["A", "B"] { svc.send_instant_ping(SendInstantPingInput { content: content.into(), target_contact_id: "self".into() }).unwrap(); }
+    let a = svc.get_active_popup().unwrap();
+    let expected = || crate::domain::NotificationRef { id: a.id.clone(), occurrence_key: a.occurrence_key.clone() };
+    let before = serde_json::to_value(svc.get_snapshot()).unwrap(); let mut events = svc.subscribe();
+    store.fail.store(true, Ordering::SeqCst);
+    assert!(svc.present_next_pending_popup(expected()).is_err());
+    assert_eq!(serde_json::to_value(svc.get_snapshot()).unwrap(), before);
+    assert!(events.try_recv().is_err());
+    store.fail.store(false, Ordering::SeqCst);
+    assert!(svc.present_next_pending_popup(expected()).unwrap());
+    assert_eq!(svc.get_active_popup().unwrap().message, "B");
+    assert!(svc.get_snapshot().instant_pings.iter().all(|p| p.acknowledged_at_ms.is_none()));
 }
 
 #[test]

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { UpdateState, UpdateStatusInfo } from "../types";
+import { MOTION } from "../utils/motion";
 import { IconCheck } from "./Icons";
 
 interface UpdateActionButtonProps {
@@ -12,7 +13,7 @@ interface UpdateActionButtonProps {
 
 const RING_RADIUS = 5.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-const EXIT_DURATION_MS = 180;
+const EXIT_DURATION_MS = MOTION.exit;
 
 export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
   status,
@@ -20,7 +21,7 @@ export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
   onDownload,
   onInstall,
 }) => {
-  const { t } = useI18n();
+  const { t, localizeError } = useI18n();
   const prevStateRef = useRef<UpdateState>(status.state);
   const [exitingState, setExitingState] = useState<UpdateState | null>(null);
   const [transitionGen, setTransitionGen] = useState(0);
@@ -82,7 +83,7 @@ export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
           ? t.readyToInstallLabel(status.latest_version)
           : t.updateNowBtn;
       case "error":
-        return status.error || t.updateFailedLabel;
+        return localizeError(status.error, t.updateFailedLabel);
       case "idle":
       default:
         return t.checkUpdatesBtn;
@@ -148,6 +149,7 @@ export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
                 strokeOpacity="0.28"
               />
               <circle
+                className="dp-update-ring-progress"
                 cx="8"
                 cy="8"
                 r={RING_RADIUS}
@@ -158,9 +160,6 @@ export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
                 strokeDasharray={RING_CIRCUMFERENCE}
                 strokeDashoffset={dashOffset}
                 transform="rotate(-90 8 8)"
-                style={{
-                  transition: "stroke-dashoffset 180ms cubic-bezier(0.22, 1, 0.36, 1)",
-                }}
               />
             </svg>
             <span className="dp-update-pct">{pct}%</span>

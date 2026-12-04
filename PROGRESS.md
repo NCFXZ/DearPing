@@ -7,6 +7,7 @@
 ## 当前状态
 
 - **阶段**：Windows **1.0.0** 已完成全量回归、隔离安装 / 卸载验收及 GitHub 源码 / 安装包发布，实际下载资产哈希回验通过；最新范围和限制见 `RELEASE_VALIDATION.md`
+- **macOS 发行范围**为 Apple Silicon 1.1.0，最低 macOS 13。[发行验收](MACOS_TESTING.md) 汇总本轮清理、修复和测试。Windows x64 维持 v1.0.0，下一版逐项变更与待验清单见 [Windows 升级交接](WINDOWS_1.0.0_TO_1.1.0.md)。
 - **目标平台**：Windows & macOS 双端
 - **技术栈**：Tauri v2（Rust + TypeScript / Vite / React）
 - **跨设备同步**：DPF2 公钥地址与 X25519 独立请求 / 审批证明、AES-256-GCM + HKDF-SHA256、公共 MQTT over TLS 通道（离线 Retained 同步，传输层解耦）
@@ -510,7 +511,7 @@
 - [ ] 在 Windows 桌面实际运行体验并按反馈微调视觉细节、提示音与打包（NSIS 安装包）
 - [x] 基于 `shared/assets/icon/app-icon.svg` 导出 Windows `icon.ico` / PNG 与 macOS 26 Icon Composer 分层素材（替换当前占位铃铛图标），并补 ≤32 px 简化图标
 - [ ] **[macOS 端待同步]** 用 `shared/assets/icon/icon-composer/` 在 Icon Composer 中组装 `.icon`（浅色/深色），为 Tauri 打包生成 `icon.icns`；菜单栏建议另做单色模板图标（template image）
-- [ ] **[macOS 端待同步]** 在 macOS 环境下新增 `macos/src-tauri/`（仅需实现 `MacosPlatformAdapter`：Menu Bar 定位、刘海屏 `NSPanel` 置顶悬浮与 `SMAppService` 开机自启，直接复用 `shared/core`、`shared/tauri-core` 与 `shared/ui`）
+- [x] **[macOS 本地测试]** 新增 `macos/src-tauri/`、`MacosPlatformAdapter`、菜单栏定位、非激活 `NSPanel`、`SMAppService` 适配；2026-12-03 已编译运行，尚未制作 `.app` 或验收安装后的登录项。
 
 ## 2026-12-03 · 好友请求（一方发起、另一方同意）
 
@@ -558,3 +559,196 @@
 - **安装产物**：`DearPing_1.0.0_x64-setup.exe`（10,704,547 字节），SHA-256 `0b06e7255331a347db48ca991de0d972e19994b8191f59a96b7b86138b46aaa8`。新增可复现 `windows/tools/test-installed.ps1`：隔离安装、30 秒响应、重复启动主进程保留、两种自启归属卸载、资料保留与真实用户状态 / 原自启恢复均通过；安装与构建 exe 仅允许 Tauri bundle 标记差异。当前 **NotSigned**。
 - **文档与另一端待同步**：更新 README、设备协议、`SECURE_PAIRING_PROTOCOL.md`，新增 `RELEASE_VALIDATION.md` 并重写 `MACOS_CODEX_HANDOFF.md` 的可复制提示词。Mac 宿主仍未实现 / 未验证；须复用同版 shared、Rust ≥1.85，Windows 在 Mac 上只读。公网物理跨设备、真实多登录会话、数日长稳 / 真机休眠断电、独立密码审计和签名 / 公证明确留待对应环境验证，不用本机结果替代。
 - **发行完成**：源码提交 `892b17f2f04f3a812f6a851dd35cdcf6d0607b84` 已推送 main，GitHub `v1.0.0` 标签指向该提交；正式 Latest 发布 `https://github.com/NCFXZ/DearPing/releases/tag/v1.0.0`（非草稿 / 非预发布）包含安装包与 `SHA256SUMS.txt`。两资产均从公开下载地址重新下载，字节数及 SHA-256 匹配；GitHub 返回的安装包 digest 与本地一致，满足当前更新器校验要求。后续本次提交仅补记发布核对结果，不改变已验收的生产源和安装包。详细机器记录保留在忽略的 `release-artifacts/v1.0.0-github-publish.json`。
+
+## 2026-12-03 macOS 适配与本地测试（暂停打包 / 发布）
+
+- **范围：macos / shared / docs**。依据交接文档实现 Mac 宿主，当前用户明确要求先本地测试，覆盖交接文档中的发行安排。未制作安装包、开发者签名、公证、提交、推送或发布；`windows/` 保持只读。
+- **原生宿主**：新增 `macos/src-tauri/`，复用同版共享核心、协议与前端；绝对隔离资料目录、持锁单实例、真实菜单栏模板双心图标。左键展开 / 收起，右键只保留设置、勿扰切换、退出；主窗按系统 Wi-Fi 菜单方式，将可见卡片左缘对齐真实 NSStatusItem 按钮左缘、顶部贴菜单栏底线；透明26pt画布补偿且限制在可见工作区。Mac 改用单层柔和阴影。设置导航保留未保存确认及初载修订号。
+- **顶部通知**：真实非激活 NSPanel 保留 WebView / IPC，首次点击可操作且不抢 key；根据当前 NSScreen 安全区及左右可用区域读取相机位置，支持不同显示器原点 / Retina，不按 Pro / Air 型号硬编码。普通屏、刘海、显式胶囊策略分别定位；刘海半展开为连续黑壳，内容按实际宽度靠相机两侧，不挂载正文。外部点击只收回半展开，原 ID 与未读保留，知道啦 / 稍后仍由核心处理。
+- **平台边界**：开机自启使用 SMAppService，但裸开发二进制准确拒绝注册登录项；Mac 更新只打开受信发行页，不下载 Windows 包。捕获保护能力如实说明不受支持。共享 trait 新 hook 提供兼容默认值，原 SystemAppearance 的 Rust 必填字段保持。
+- **已通过验证**：Rust **128 项**（97 core + 14 真实回环 MQTT + 13 host + 4 Mac）；原生几何 36 组合回归、真实菜单栏锚点、NSPanel 重复显示与 WebKit 通信通过。前端生产构建曾发现 `1800ms` 被压缩为 `1.8s` 导致头像令牌抛错、整张通知空白，现同时接受 ms / s 并有回归。MQTT 撤回重启测试改为比较重启前后发布增量，消除非协议保证的重复发布计数假设；单项 5 轮及最终全量通过，未改生产撤回逻辑。
+- **参考与动效**：按用户要求核对 boring.notch 固定提交的外壳、圆角、悬停 / 移出延迟和弹簧参数；形状引用其 MIT 上游 DynamicNotchKit，许可见 `THIRD_PARTY_NOTICES.md`。Mac 已独立使用同一弹簧标量驱动真实紧凑→完整 frame / 位置 / 圆角，整体内容350ms过渡；去掉旧分组延迟、速度模糊 / 冲量、双壳交叉和双阴影，改为纯黑单壳。进一步追查历史，确认 README 演示中的立即鼓起来自删除前提交 `61267368…`，高度+8pt、宽取 min(26pt, 紧凑宽×8%)，保持小幅反馈，300ms后展开、真实移出100ms收回。胶囊使用同一浮动壳与安全带，半展开保留头像 / 名称 / 新消息，普通屏两组间距增至16pt。前端 **87 项**与生产构建通过。
+- **交互回归修复**：原生宿主录制中发现紧凑态旧 leave 标记会让下一次点击展开100ms后误收回；已只在 Mac 紧凑→点击时清除旧标记，真实后续 enter→leave 和已展开点击规则保留，新增完整序列回归。
+- **最终原生验收**：定版资源 `index-DHkNw_t1.js` / `index-DOxPOin2.css` 的普通屏模拟、本机刘海和112×24pt胶囊模拟，均完成真实核心自发、半展开 / 点击展开、悬浮 / 点击后移出收回、原生外点后同ID未读保留、知道啦持久化、第二条5分钟稍后及设置导航。各导出103帧 GIF（约3.54–3.55秒、实际捕获约30fps）和半 / 全展开标注截图；真实输入为自己的WebKit指针事件回放，未冒充硬件鼠标注入。最终 `native-host.json` 全部 passed。
+- **测试入口 / 记录**：`macos/开始测试.command`、`macos/tools/test.mjs`、`macos/tools/verify-host.mjs`；详细命令、截图及验证边界见 `MACOS_TESTING.md`。只生成 debug 开发二进制，bundle 关闭。
+- **另一端待同步事项**：Windows 需在 Windows 环境重建 shared，验证生产头像时间令牌修复及原有菜单 / 阴影；未修改 Windows 文件，也不宣称 Windows 构建通过。其他 Pro / Air / 胶囊屏为运行时几何适配和模拟回归，尚未逐台实测；物理鼠标注入无权限、跨平台双物理设备 / 全屏 / 热插拔 / 唤醒 / 安装后登录启动仍待对应环境验收。
+
+## 2026-12-03 macOS 实际输入、主窗与通知生命周期修复（本地测试）
+
+- **范围：macos / shared / docs**。继续不打包、不安装、不发布，Windows 目录只读。按用户新增反馈补齐实际鼠标与可聚焦窗口验证，替换此前仅靠 DOM 指针事件的悬浮证据。
+- **原生指针**：可见通知面板以30Hz读取公开 `NSEvent.mouseLocation`，转换为画布逻辑坐标，经兼容默认hook和 `dearping://popup-pointer` 交给前端，以当前 SVG 轮廓精确命中。首次原生样本后由原生输入负责悬停，不抢焦点、不申请事件注入权限。用户确认 Mac 悬停只微鼓、点击全展开；每侧横向4pt、整体高4pt，胶囊四向扩张并保持半圆端。普通屏名称组 / 新消息组间距增至32pt。
+- **主窗**：新增按G3卡片遮罩的真实 `NSVisualEffectView.behindWindow`，只覆盖366×482卡片，减少透明度时用同轮廓不透明回退，保留一层CSS阴影。实际Tao可聚焦窗口会把整窗约束到菜单栏下，原透明顶26pt导致真机仍有间隙；改为Mac画布顶0、左右26、底52，外框418×534不变，材质同步(26,52)。真实菜单栏点击后已测卡片顶949pt=菜单栏底949pt。
+- **主窗外点 / 恢复**：原生鼠标监视覆盖失焦未发生的情况；G3透明角算外部，仅真实菜单栏按钮豁免，窗口其他透明区 / 菜单栏padding点击可关闭。主窗使用公共WebKit非活跃调度None，occlusion / Space / wake恢复时重绘，不reload草稿；native隐藏恢复验证草稿保留与JS继续。用户已手工“显示桌面”并返回输入 / 切页，确认恢复正常。
+- **生命周期 / 安全区**：新增独立presence：新消息从相机本体向两侧出现；知道啦 / 稍后冻结当前展示，直接收回中央并消失，不先退半展开。外点收回仍保持同ID未读。相机屏展开内容贴安全区下缘，移除顶部冗余padding与向上移入动画，文字Range在完整过渡中不进入相机矩形；普通屏与Windows保留原布局。
+- **紫线**：针对Safari动态blur图层升降级的同类问题，在实际滤镜节点寿命内维持 `will-change:filter`，保留键盘焦点样式，不用遮挡线。真实原生连续帧另扫描品红长线作为最终验收。
+- **已完成检查**：前端93项、TypeScript / Vite通过；notch/capsule文字Range及37/38个rAF过渡采样无相机碰撞；native真实cursor进入 / 离开、毛玻璃mask、可聚焦主窗贴边、精确外点与草稿恢复回归通过。本轮Rust128项通过；三类真实系统指针 / AppKit点击完整流程均passed，691帧未发现品红长线，确认 / 稍后关闭阶段半展开文字未复活。
+- **关键文件**：`macos/src-tauri/src/{native.m,platform.rs,smoke.m}`、`shared/core/src/platform.rs`、`shared/tauri-core/src/lib.rs`、`shared/ui/src/components/PopupCard.tsx`、`utils/{macPopupMotion,popupInteraction}.ts`、`styles.css`、`UI设计规范.md`。新hook有默认空实现，Windows需在本平台重建shared后复验，未越界修改Windows。
+
+## 2026-12-03 macOS 最终间距与展开密度
+
+- **范围：shared / macos验证 / docs**。按用户明确要求将普通屏紧凑态名称 / 新消息组间距设为100px；Mac三种完整态左右 / 底部统一12px，普通屏顶12、相机屏顶0。以头像 / 正文未transform高度取最大值计算壳高，胶囊安全带只计一次；长文先应用滚动视口再测量，避免底部留白 / 布局反馈循环。Windows原padding与固定高度不动。
+- **必要竞态修复**：初次auto-full不再依赖几何到达先后顺序挂载完整内容，避免payload先到时空白。
+- **验证**：95项前端测试、TypeScript / Vite通过；独立WK两相机短文及普通屏长文滚到底场景无文字安全区碰撞，左右 / 底实测12px。资源 `index-BjsCIRgv.js` / `index-BePgGLb1.css` 的三类真实宿主完整GIF全部passed，普通组距实测约100px、悬停超过2秒维持微鼓，确认彻底隐藏及稍后持久化通过。本轮Rust128项已全过，其生产代码未因最后UI调整更改。输出 `release-artifacts/macos-flow-review/`，详情见 `MACOS_TESTING.md`。继续不打包发布，测试版保留原隔离资料重启。
+
+
+## 2026-12-03 macOS 1.1.0 交互、勿扰与共享保护修复
+
+- **范围：macos / shared / docs**。不打包、不安装、不发布；Windows目录保持只读。Mac宿主Cargo / Tauri版本1.1.0，界面及更新状态采用宿主版本，shared库版本不变。
+- **原生点击与交互**：新增兼容默认popup-click hook，local/global mouseDown转逻辑画布坐标；中央黑区与可见壳均能点击展开，SVG精确命中外点收回。鼠标移出完整态保持展开，外部点击保留同ID未读；确认 / 延迟仍直接彻底收起，黑壳不改透明度。小头像启用已有角色动画并在非紧凑态暂停，遵循减少动态效果。
+- **系统状态**：菜单顺序为勿扰切换、设置、分隔线、退出；月亮复用Icons.tsx的现有路径，原生模板图随保存状态切换并重定位锚点。共享抑制与捕获排除单独报告能力，动态WindowServer采集getter缺符号时降级；Mac250ms检查、show前与延迟事件前live guard，共享开始立即hide/requeue未读、结束恢复。修复新preview竞态下旧hide误跳过的隐私窗口。
+- **设置与颜色**：主内容及设置滚动区底padding0，外部透明阴影余量保持；按钮填色/渐变/hover与黑白字成组生成，448个颜色组合对比度≥4.5，禁用态使用正文色。裸debug无真实.app身份，自启准确报告不支持、禁用开关并提供三语原因，不创建LaunchAgent或注册登录项。
+- **验证与交付**：前端102项及TypeScript/Vite通过；Rust131项（100core、14本机MQTT、13host、4Mac）通过。6场独立WK复验全部errors0，24pt小金毛两帧1255/2304像素变化确认播放；实际WindowServer命中查询确认本机相机中心可命中panel；AppKit坐标与端到端中央点击展开通过，不冒充物理HID注入。三类系统指针完整流程共755帧，悬停约2.2秒且仅总宽+8/高+4，移出不收回，外点未读保留、确认/稍后直接消失、黑壳全程不透明、紫线扫描0；本机真实自有窗口SCK采集验证隐藏/未读/同ID恢复/菜单清理。截图与三段GIF、12Mbps全彩视频在release-artifacts/macos-flow-review；录制改用不透明背景消除原透明背景/GIF调色板造成的灰带误差，未改实机阴影。测试版保留原资料重启，caffeinate随测试程序退出释放，未改电源设置。
+- **关键文件**：macos/src-tauri/src/{native.m,platform.rs,smoke.m}、macos/tools/{native-smoke.m,screen-share-smoke.m,verify-host.mjs,verify-recording.swift}、shared/core/src/{platform.rs,service.rs,service/runtime_tests.rs}、shared/tauri-core/src/{lib.rs,commands.rs}、shared/ui的PopupCard / SettingsModal / styles / appearance / accentPalette，以及UI设计规范。
+- **另一端待同步事项**：Windows需在Windows环境重建shared并验主题按钮颜色、现有通知与启动设置；本轮未改Windows文件，未宣称Windows构建通过。其他Pro/Air、真实胶囊硬件仍为运行时几何适配及模拟验证；裸debug开机启动留待用户允许制作真实.app后验收。系统内部某些采集流可能豁免watcher，不声称覆盖全部录屏工具。
+
+
+## 2026-12-03 工作区清理与全面审查（完成）
+
+- **范围：macos / shared / docs**。Windows只读，无打包/安装/提交/发布。保留真实测试资料和最终debug可执行文件；清理旧图集、重复GIF、.DS_Store、重复core及Cargo编译缓存，并移除105行无引用样式；工作区现约350MB，清理后新实例启动/CSP复验通过。清单full-audit/cleanup.json，未删除引用头像资源或未提交源码。
+- **安全/失败恢复修复**：Unix状态/临时文件0600并修旧权限；下载原子替换保旧文件；共享flush写盘失败回退重试；好友标识/metadata大小约束；提醒occurrence正确去重与预览保留原未读；事件溢出恢复/主线程过期dismiss保护；隐藏timer/cold hide/事件点击坐标/幂等DND；锁和IO正确退出及自动测试真实profile隔离。
+- **UI/翻译修复**：设备名串行合并保存；旧route保存不清新草稿/覆盖新偏好，处理期间锁定编辑；HTML语言与本地化错误tooltip；图片预解码头尺寸和损坏回退。维持用户确定的间距、悬停/点击及黑壳收回行为。类型检查含unused flags通过。
+- **构建/权限**：Mac框架IPC缩为4项必要事件/拖动/自动双击命令，正常双击no-op及不需要的core API拒绝均实测；生产CSP eval/Function/inline/frame/connect阻断。Mac-only release build-override strip=false修复本机旧Rust与macOS27的proc-macro LINKEDIT加载，release仅编译检查通过，无打包。
+- **最终验证**：143项Rust（108core+14MQTT+15host+6Mac）及108项UI全过；108个去重WK场景（104视觉矩阵+4定向）人工与边界检查通过；Clang0诊断；Clippy完成但保留既有非阻断建议。原生1200循环窗口/视图稳定、后600次宿主RSS+1.08MB，300次ASan/UBSan无访问/UB诊断。leaks报告3项96B与0循环及纯WK对照相同，无增量；不声称零泄漏。MQTT另70次重复、5轮真实自有窗口采集、三形态原生完整流程及128条IPC自发/确认全部通过。
+- **依赖/边界**：npm audit0；OSV463包只有chrono的INFO停止维护公告（无补丁），保持为维护风险，不盲迁移时区框架。源码指定凭据格式扫描0命中，非Git历史全格式保证。真实Windows、公网双机、其他硬件/长时间/安装自启仍待对应环境；另一端需重建shared并回归本轮核心/UI兼容性，Windows文件未改。
+- **交付**：1.1.0测试版以原隔离资料重启，权限600，亮屏绑定进程退出自动释放。最终资源CXyhA-o7/DSZp13UU，SHA及各项证据见MACOS_TESTING.md和release-artifacts/full-audit/summary.json。最终二进制保留，可直接运行；重建需要重新生成已清编译缓存。
+
+
+## 2026-12-03 动画时序、新通知换条、勿扰徽标与退出收回（完成）
+
+- **范围：macos / shared / docs**，Windows目录只读、不打包发布，亮屏保持遵从用户最新要求保持关闭。版本仍1.1.0，编译缓存移至private tmp，仓库保留可运行最终binary。
+- **入场/收回**：Mac等必要测量完成才开始单frame轨道，位置/宽高/圆角共享进度，取消Mac旧95ms等待；阴影跟真实进度连续到0，黑壳始终不透明。实际原生录制抓到root custom-property fallback固化导致filter恒0.7，修为SVG本地求值并新增computed filter回归。正常关闭等UI回执而非440ms硬截断，2s仅兜底。
+- **新通知**：新增事务性present_next_pending_popup(expected)与纯runtime fresh marker；Mac半展开A先收回再进入最新B，A入未读队列，重放/旧队列不循环抢回；full阅读与Windows原队列行为保留。新增4core回归涵盖最新到达/旧未读、occurrence、抑制/预览/陈旧身份和写盘回退。
+- **退出**：菜单/设置统一prepare-quit token，UI阻新visual和旧鼠标/键盘/a11y动作，完整收回后回执退出并保留未读。实测系统NSApp terminate绕过Tauri事件即刻结束，补公开delegate forwarding proxy并保留原Tao其他selector，无swizzle或vendor修改；api/system两路径最终均约0.9秒完成，非2秒兜底。
+- **徽标/主窗**：原双心右下角内叠8pt紫色月亮，复用dot-badge与dnd浅深令牌，不再白色并排/增宽；状态item宽38保持38，点击穿透。主窗恢复16px内部底padding，真实滚动区域动态渐隐、端点取消，固定按钮不mask；外透明52px保持。
+- **验证**：149 Rust（112core+14MQTT+16host+7Mac）、117UI、严格TS/noUnused/build通过；9定向WK和3×349rAF实际filter回归通过。最终3原生flow共1118帧，实际几何/圆角同flight、computed alpha首末0，确认/延迟尾段无残圈，旧A退出完成才换B且两者未读；API/system真实退出token/末帧/未读保留均pass，退出0.901/0.889秒。Native delegate/徽标/Clang回归通过，文档含诊断工具一帧栅格偏差等边界。
+- **交付**：最终资源BpMEQ0K9/CrYfuCiF，SHA47fc09e45b9a974fce93cbfb914abc031bdc5d9a1b8d9ef11a7dd4632e858aad，修复版已用原资料启动。MACOS_TESTING.md当前修订节和motion-revision/final-report.json为入口，三形态/换条/延迟/退出GIF在忽略的release-artifacts下。另一端需在Windows重建shared回归（新增platform hook默认no-op），本机不冒充Windows、其他物理胶囊或Pro/Air逐台验证。
+
+## 2026-12-03 桌面恢复、12pt勿扰徽标与连续上下渐隐
+
+- **范围：macos / shared / docs**。核对Air/Pro按每屏NSScreen安全区/辅助矩形适配而非型号表，普通屏自动plain；胶囊当前显式/模拟，未冒充真实自动识别或全型号认证，热插拔异宽相机屏仍留待更新/验证。Windows目录只读，不打包发布，版本1.1.0。
+- **卡顿与底色**：Mac解析弹簧沿原CSS k/c真实elapsed推进，修复25ms截断丢时，flight保留时钟；Windows原积分不动。原生popup关闭推断窗口动画、alpha1、补独立occlusion/Space/wake渲染恢复，无reload/抢焦点。用户静态样本原已纯黑；Mac JSX进一步明确#000/fillOpacity1，独立于Windows旧渐变/rim，不新增背景透明度动画。
+- **徽标/遮罩**：双心右下紫月8→12pt，使用独立CSS令牌，菜单占位38保持38。用户明确要求上下渐隐更宽，主窗统一24px、通知16px，按滚动距离连续强度替代二值切换；极短视口限半高，固定标题/按钮不mask、16px内底留白保留。observer过滤外部动画style，避免每帧重扫滚动树。
+- **验证**：149 Rust、123 UI、strict TS/noUnused/build/diff通过；13独立WK场景0错（6黑底、3实际300ms停帧、3边界、1短视口），原生徽标/恢复/Clang通过。最终三形态1118帧及运动核验通过，两退出0.768/0.773秒且真实回执/未读保留正常。已用原资料打开修复版，实际点墙纸显示桌面反馈待回。
+- **交付**：资源BrEb272i/CYGql8Is，SHAfe1248ac276ffab3d9bf37a79e7eeba597b7657d6e717137f3177b36092ea216。入口MACOS_TESTING.md、release-artifacts/desktop-badge-review和black-surface-fix。按用户最新要求测试中临时亮屏，收尾已释放，未改电源设置。另一端待在Windows重建shared复验，未改其文件或宣称Windows通过。
+
+## 2026-12-03 透明区域输入与界面修订（桌面绘制问题排查中）
+
+- **范围：macos / shared / docs**。用户确认进入显示桌面仍卡、还原顺滑，新增通知存在时拖不动其他窗口；当前原生根据实时notch/G3/menu几何缓存开关鼠标穿透，外部拖拽整个序列保持穿透，隐藏/换条清空。新增默认no-op平台接口与仅popup/Mac命令，有限值/画布边界校验、前端串行latest/clear屏障。真实生产WK透明标题栏→实心可见翼→透明标题栏命中under/panel/under，用户确认其他窗口已可拖动；未冒称物理HID自动化。
+- **已验证输入候选**：资源CiTlm1-i/BVvU3hBI，SHA73661523509c6a910173c7560c3d7cdef0b7c1cd9a4f4a9771aaadf10ee5a47d；151 Rust、130 UI及strict TS/build通过。原生紫月仍12pt并右移4pt、占位不变。主窗滚动条固定4px预留槽，内容到条8px/卡边4px，真实WK每日浅深/设置/形象fit↔overflow无横跳、按钮完整。
+- **桌面实际证据**：debug-only被动输入/遮挡/rAF日志不记录消息文本或屏幕像素；用户手机视频1.7317秒离线抽52帧。实际162秒9716rAF最高29ms、无>40ms，native心跳max106.5ms、输入投递<10ms，mode及时变化但视频黑色SVG壳停住约0.37s后60px单帧跳小，正文fade仍推进，不能归咎弹簧或主线程。独立MissionControl CLI探针无法证明真正点墙纸路径，明确inconclusive，不作为修复证据。下一步单变量禁SVG滤镜A/B，尚未解决。
+- **追加UI范围**：下拉菜单撤回额外条槽；on开关background简写重置clip、鉴权按钮负边距裁切、主按钮hover透明首帧、自动展开/换条旧compact文字、通知菜单hover，正在分别定向修复/验证，不改变Windows目录。
+- **证据**：release-artifacts/desktop-input-review、desktop-video-review、scrollbar-gutter-review、control-visual-review。测试期间临时亮屏、不改电源设置，任务结束释放；无打包/安装/发布。
+
+
+## 2026-12-03 输入、语言切换、控件与菜单栏前心修订完成
+
+- **范围：macos / shared / docs**。Windows严格只读，无打包/安装/发布；版本1.1.0。通知透明区域鼠标穿透及外部拖动全程保持修复，用户确认可拖动其他窗口；新增区域传输校验/串行clear屏障，默认平台hook兼容旧端。
+- **通知/语言**：自动全展开和替换收回不再叠加半展开文字；新布局重定向Mac运动目标，同ID三形态中英切换恢复完整文字。延迟菜单跟随原生指针唯一高亮，点击外部收起保留未读、移出不收起、确认/延迟直接消失。
+- **主窗**：保留实际滚动区槽位、取消下拉额外槽位，修复on开关背景clip、鉴权按钮裁切、主按钮hover首帧透黑；上下连续24px渐隐及16px内部底留白保留。
+- **菜单栏**：按用户最新澄清取消月亮，仅原双心前心染dnd浅/深紫，后心template和原占位保持；删除旧moon资产/桥接/尺寸偏移令牌。实际宿主image22/item38不变、原TaoTrayTarget点击接收层保持、关闭恢复原图；修正smoke错误的button接收者假设后复验通过。
+- **验证**：151Rust、135UI、strict TS/noUnused/build；定向9语言/6过渡WK、5行真实菜单hover/点击与输入区域检查通过。正常三形态1118帧及两退出通过；最后独立菜单图标变更后7Mac及真实DND-only宿主复验通过。前心浅深/高亮真实截图及像素检查通过。清理448个无引用生成副本约362MB，保留原资源和资料。
+- **已知问题**：DP-MAC-001真实点墙纸进入显示桌面仍卡顿，无滤镜A/B也未解决；用户明确要求记录后跳过，已恢复正常阴影，未继续诊断。屏幕自动适配按NSScreen安全区、非型号表；胶囊目前显式/模拟，其他Air/Pro、多屏热插拔仍需实机验收。
+- **交付**：资源Dcbnmzv_/DcZCfO3X，SHA738c242155793853b5298fb0adaad87e5b717d88534ad460ccdfdfe4f790b42f。当前入口MACOS_TESTING.md、macos/KNOWN_ISSUES.md与release-artifacts/mac-final-review/final-report.json；测试入口沿用原资料，诊断开关关闭，临时亮屏保持已于22:43 UTC释放并核对pmset；测试版PID95454运行且持有原profile锁。另一端待在Windows重建shared复验，未改其文件或宣称Windows通过。
+
+
+## 2026-12-03 本轮通知交接、鉴权对齐与金毛循环
+
+- **范围：macos / shared / docs**。只处理用户本轮三项；Windows目录只读，无打包/发布。`PopupCard.tsx`新身份同步隐藏compact、Mac新节点默认opacity0，保留原队列/弹簧/点击交叉淡入。修前原截图未稳定复现，但新DOM首帧前默认opacity1缺口已确认；10WK/1004个B帧、最终4种真实排队+生产按钮handler交接70B样本均compact0、回执/身份/未读正确。
+- **鉴权按钮**：文字恢复16px内容线；含leading按钮的Mac滚动区左借12px并等量补padding，让−8px光学偏移、完整背景及焦点环同时成立。中英文×展开/收起418×534截图4场通过，无横溢出，左右文字与内容边线一致；未改输入框、保存按钮或右条槽。
+- **金毛待机**：原118→119轮廓模板跳变，改用现有0…58、57…1共116帧/60fps；更新idle资源及manifest/clip metadata/测试fixture，不重绘、不改其他角色/收到消息/播放器。92px循环边界均差3.861→0.0301/255；373个真实WK rAF最大19ms，端点/转折无额外hold。
+- **验证/交付**：136UI、strict TS/noUnused/build、Clang与diff通过，最终资源COTHtMDT/DwCxiUc8，SHA1a97f9c4d3bebaf947af98fdec56b121e1b1da9904754a5286dc3c96ad40379c。测试证据入口`release-artifacts/two-ui-fixes-review/final-report.json`与MACOS_TESTING.md；未重复无改动核心全量审查，桌面已知问题保持暂缓。另一端需在Windows重建shared UI资源并复验，未修改其文件或宣称实机通过。测试版沿用原资料已重启（PID1998/profile锁确认），临时亮屏于23:06 UTC释放并核对pmset，未改电源设置。
+
+## 2026-12-03 最新两项收尾：原动作恢复与统一通知收回（停止发布）
+
+- **范围：macos / shared / docs**。遵从用户最后指令只完成两项后停止；不发布、不推送源码、不上传安装包。此前本地安装候选未上传且非当前交付；Windows目录严格只读。
+- **小金毛原动作**：撤回反排116帧及重新插值候选，idle/still逐字节恢复Git HEAD原始124帧/60fps完整素材，SHA分别be8d944b…ce8a6 / dadb546f…797e；manifest、常量、fixture与资源hash回归一致。没有合入临时blend候选，也未改变收到消息动作。原素材内部模板跳变及循环观感仍待后续核验，不将恢复原动作宣称为卡点已全部修复。关键文件：svg-companions资源/manifest、svgCompanionAnimation及svg-companions.test。
+- **通知替换收回**：PopupCard在Mac半/全展开旧A遇到fresh B时，复用现有closing轨迹先完整收回A，再展示B；A保留未读，关闭阶段compact隐藏。保留动作/菜单/退出/身份/事务守卫与fresh marker，Windows沿用旧排队规则。
+- **定向验证**：139UI、strict TS/noUnused、debug编译通过，只读二审无发现。原生ACK参考与无外点fresh B交接共266帧、compact/full重叠0帧；共同轨迹最大尺寸残差0.060pt，A完成后13ms才有B首帧，两条均未读、A保留且不反抢。初次B入场后另一次收回导致fixture超时，未作为通过；加入被动事件取证，隔离无其他GUI复跑全部通过，无输入记录，未屏蔽外点。证据：release-artifacts/release-1.1.0/final-two-fixes/quiet-rerun。
+- **交付**：资源index-BGG6OmOk.js / index-g7T8PKU8.css；debug SHA ce9eb44d0ff84ca5a986ab518e55f05215b4a19e25fe1bef3456daaa51a9f562，已沿用原测试资料打开PID19353。正常诊断开关关闭，临时caffeinate结束释放、未改电源设置。已知桌面卡顿DP-MAC-001继续跳过；不追加无关审查、打包或发行。另一端需在Windows环境重建共享UI回归，未改Windows文件或宣称Windows实测通过。
+
+## 2026-12-04 macOS 灵动岛 Apple 手感升级（普通 / 刘海 / 胶囊三形态适配）
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 严格只读，未修改任何 Windows 文件）。
+- **核心改动**：
+  1. **展开态保留阅读 + `+N` 轻提示 + 原地柔换**：展开态收到新通知（同联系人或不同联系人）不再强行收起当前通知，改为实时同步并弹出 `+N` 徽标弹性脉冲（`dp-island-badge-pulse`）+ 壳体对称轻弹反馈；用户点击「知道啦 / 稍后 / 同意」后不缩回刘海，原地执行 120ms 轻模糊淡出微吸气 → 220ms 弹性高度自适应与新内容浮现（约 340ms，紧凑层全程 0 不露出）。
+  2. **半展开态原地微缩弹换 / 直接绽放**：半展开收到新通知时，若同为半展开则在三形态（普通 / 刘海 / 胶囊）下执行约 350ms 原地向内轻捏 + 弹开至新发件人/计数翼宽的弹性换条（始终完整包住物理相机，胶囊保持 `r = h/2`）；若新通知开启自动展开，直接从当前姿态（含外点收回中途）连续绽放至完整展开。
+  3. **Apple 物理引擎与观感细节**：升级为同参数连续速度多轴解析弹簧（中途打断/悬停变向保留动量不急停）、按物理像素残差收敛（消除收回 ~300ms 隐形死尾）、收紧光学模糊（12px / 8px）与缩放（0.88 / 0.93）、外点收回先 180ms 清零完整内容再 150ms 柔和淡入半展开（消除 0→1 硬弹，保持严格 0 重叠）、半展开双翼外滑/内收（10px）。
+- **关键文件**：`UI设计规范.md`、`shared/ui/src/styles.css`、`shared/ui/src/utils/macPopupMotion.ts`、`shared/ui/src/utils/popupInteraction.ts`、`shared/ui/src/components/PopupCard.tsx`、`shared/ui/tests/{mac-popup-motion,popup-interaction}.test.mjs`、`macos/src-tauri/src/smoke.m`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build`（`index-dtMzTx6I.js` / `index-DSMecoPz.css`）通过、UI 单测 **143/143** 通过、Rust 单测（`dearping-core` 118 + `dearping-macos` 7）通过；真机 WKWebView 三形态定向测试 `arrival-notch` / `arrival-plain` / `arrival-capsule` 全部通过（`expanded_inplace`、`compact_pinch`、`compact_bloom` 零关闭回撤、零重叠），已重启测试应用（PID 23441，隔离资料 `release-artifacts/macos-profiles/default`）供用户实机试手感。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；Windows 端后续重建 `shared/ui` 时可同步复验现有队列逻辑与新增 `queued_remaining` 实时同步，所有 Mac 专用物理与令牌仅在 `isMacPopup` 下生效，不影响 Windows 原有弹簧路径。
+
+## 2026-12-04 小金毛待机循环裁切修复（80 帧自然首尾衔接）
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 只读未改）。
+- **根因与修复**：全量 124 帧像素矩阵（48/96px）实测原 `xiaojinmao-idle.svg` 尾段 `113–123` 为导出器拼接的 11 帧人造桥接（含 6 帧停滞漂移、`118→119` 25→57 路径硬切 MAD 3.96 及 5 帧回移），首段 `0–32` 为 57→29 路径过渡导入；原素材内完整的自然晃腿循环恰为连续 80 帧（原 `110–112` + `33–109`，`112→33` 衔接 MAD 2.19 与正常晃腿步幅一致）。已逐路径原样保留该 80 帧（60fps / 1.3333s，不合成插值、不反排），以干净正坐帧 `110` 作为 0 帧与 `xiaojinmao-idle-still.svg`，同步 `manifest.json`（SHA-256 `400fcf22…ed2f1` / `46ff28eb…875bd`，体积 3.79 MB → 2.30 MB）、`svgCompanionAnimation.ts`、`svg-companions.test.mjs`、`macos/tools/verify-ui.swift` 与 `UI设计规范.md`。
+- **另一端待同步事项（Windows）**：Windows 端后续重建 `shared/ui` 即可自动生效最新 80 帧小金毛待机素材。
+
+## 2026-12-04 展开态待读徽标位置优化（A 方案）、macOS 胶囊自动识别与设置兜底及预览文案统一
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 严格只读，未修改任何 Windows 文件）。
+- **核心改动**：
+  1. **展开态待读余量徽标（A 方案）**：将 `.dp-island-queue-badge` 从左侧发件人标签内迁至标题行右侧相对时间旁（`.dp-island-header-meta`），并将三语文案由 `+N` 改为「还有 N 条 / 還有 N 則 / N more」，与发件人名称彻底解耦，避免多联系人排队来信时被误读为同一发件人连续多条；发件人行保持独立省略不与右侧碰撞，保留弹性脉冲动效。
+  2. **macOS 胶囊形态自动识别 + 本机设置兜底**：
+     - `macos/src-tauri/src/native.m`：`dp_popup_shape()` 改为按 `PopupShapeForFrames` 判定，`NSScreen.auxiliaryTopLeftArea/RightArea` 距屏幕顶边存在留空（`rawTop > 0.5pt`）时自动返回 `2`（`capsule`），贴顶挖孔返回 `1`（`notch`），无挖孔返回 `0`（`plain`）。
+     - `shared/core`、`shared/tauri-core`、`macos/src-tauri/src/platform.rs`、`SettingsModal.tsx`：新增向后兼容（`#[serde(default)]`）且仅本机保存（不跨设备同步）的 `popup_display_shape` 偏好（`auto / plain / notch / capsule`），在 macOS 设置「通知与弹窗」中新增「顶部形态 / 頂部形態 / Top shape」下拉项（复用 `112px` `SelectDropdown sm`，Windows 隐藏）；切换后即时重排弹窗并推送 `EVENT_POPUP_LAYOUT`；无真实物理相机的普通屏手动选 `capsule` / `notch` 时不伪造 `185×32` 相机空洞（仅 `DEARPING_DISPLAY_SHAPE` 测试环境变量维持模拟）；`PlatformAdapter::set_preferred_popup_shape` 提供默认空实现保证 Windows 零改动兼容。
+  3. **默认预览文案统一**：将形象预览默认弹窗文案由 `记得喝水!!!` 统一改为与发送页占位文案一致的 `记得喝水！`（`shared/core/src/service.rs`、`shared/ui/src/api.ts`）。
+- **关键文件**：`UI设计规范.md`、`shared/ui/src/{types.ts,api.ts,styles.css,i18n/index.ts}`、`shared/ui/src/components/{PopupCard.tsx,SettingsModal.tsx}`、`shared/core/src/{domain.rs,platform.rs,service.rs,service/devices_tests.rs}`、`shared/tauri-core/src/{commands.rs,lib.rs}`、`macos/src-tauri/src/{native.m,platform.rs}`、`macos/tools/native-smoke.m`、`shared/ui/tests/i18n-history.test.mjs`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build`（`index-ymJN705w.js` / `index-CLBpN8Xh.css`）通过、UI 单测 **144/144**、Rust 单测（`dearping-core` 119 + `dearping-tauri-core` 16 + `dearping-macos` 8）全部通过；Clang `-Wall -Wextra -Werror` 编译并运行 `native-smoke --geometry-only` 通过（含 plain/notch/capsule 及超高 safeTop 胶囊判定）；WKWebView 视觉截图核对设置页（418×534 中深/英浅，3 个下拉均 112px、零横溢）及展开态 A 方案标题行与 `记得喝水！` 预览通过；真实 macOS 原生 `DEARPING_AUDIT_FULL_ARRIVAL=1` 验收通过（`DearPing native flow: passed`）；已重启隔离测试版应用（PID 25226，`DEARPING_DISPLAY_SHAPE=auto`）。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；`PlatformAdapter::set_preferred_popup_shape` 已有默认空实现，`AppPreferences.popup_display_shape` 带 `#[serde(default)]` 且设置项仅在 `data-platform="macos"` 显示，Windows 端后续直接重建 `shared` 即可零改动兼容并同步获得 A 方案标题行与统一预览文案。
+
+## 2026-12-04 移除设置顶部形态手动选项与修复菜单栏二次点击隐藏
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 严格只读未改）。
+- **核心改动**：
+  1. **移除「顶部形态」手动选项**：按用户要求移除设置页「顶部形态」下拉与 `popup_display_shape` 偏好字段（保留 `macos/src-tauri/src/native.m` 的 `PopupShapeForFrames` 全自动 `NSScreen` 普通 / 刘海 / 悬浮胶囊识别，及测试环境变量 `DEARPING_DISPLAY_SHAPE`）。
+  2. **修复菜单栏图标二次点击不隐藏**：主小窗显示时点击菜单栏图标，AppKit 在 `MouseDown` 阶段会先令主小窗失焦触发 `WindowEvent::Focused(false)` 并抢先 `hide()`，随后的 `MouseUp` 看到 `is_visible() == false` 反而立即重新打开窗口。现采用双层协同修复：① `macos/src-tauri/src/native.m` 扩展 `TrayItemScreenFrame` 覆盖完整 `statusWindow.frame`，左键点菜单栏图标时记录 `LastTrayLeftDownTime` 并通过 `PlatformAdapter::is_tray_click_active()` 通知失焦逻辑暂不抢先隐藏（右键与切应用 `Cmd+Tab` 不受影响）；② `shared/tauri-core/src/lib.rs` 新增 `PopoverTrayToggle` 状态机协调 `Focused(false)` 与 `TrayIconEvent::Click` 的 `Down/Up` 完整手势，兼顾快轻点与慢长按且无二次打开冷却延迟。
+- **关键文件**：`UI设计规范.md`、`shared/ui/src/{types.ts,api.ts,i18n/index.ts}`、`shared/ui/src/components/SettingsModal.tsx`、`shared/core/src/{domain.rs,platform.rs,service/devices_tests.rs}`、`shared/tauri-core/src/{commands.rs,lib.rs}`、`macos/src-tauri/src/{native.m,platform.rs}`、`shared/ui/tests/i18n-history.test.mjs`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build` 通过、UI 单测 **144/144**、Rust 单测（`dearping-core` 119 + `dearping-tauri-core` 17 含 `tray_click_hides_visible_or_blur_hidden_popover_without_reopening` + `dearping-macos` 8）全部通过；Clang `-Wall -Wextra -Werror` 编译 `native-smoke --geometry-only` 通过；`cargo build` 零告警；已重启测试版应用（PID 25778）。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；`PlatformAdapter::is_tray_click_active` 具备默认返回 `false` 的向后兼容实现，`PopoverTrayToggle` 状态机在 Windows 重建 `shared/tauri-core` 时自动生效，亦一并消除 Windows 托盘二次点击闪开竞态。
+
+## 2026-12-04 全软件 21 项 UI 审查问题全量修复与主小窗动效审查
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 严格只读，未改动任何 Windows 文件）。
+- **核心改动（全量修复 21 项 UI 审查问题）**：
+  1. **布局与溢流防裁切**：`CreateView.tsx` 引入可滚动 `.dp-create-body`（纳入 `useScrollFades` 监测）与固定 `.dp-create-footer`，保护 `.dp-time-section` 最小高度，编辑模式隐藏「最近发送」；单条每日时间槽折叠禁用 `⊖` 按钮实现满宽右齐且兼容滚动对齐检测；`PeopleView.tsx` 英文/长文好友请求改为「头像+信息 / 右对齐操作」双行卡片；`SettingsModal.tsx` 静态说明行改为 `.dp-setting-row-note` 自适应多行高度；`.dp-settings-toast` 改为 `min-height` 防英文两行裁切；`.dp-empty-state` 居中并限宽 `240px` + `text-wrap: balance` 消除中文孤字与悬尾开引号。
+  2. **对比度、禁用态与毛玻璃修正**：新增 `--danger-fill` / `--danger-hover` / `--text-on-danger`（浅 5.40:1 / 深 5.15:1）、提升 `--text-muted` 与 `--island-text-muted` 至 ≥ 4.5:1；新增 `--bg-card-hover` 与 `--ring-cutout` 修复毛玻璃悬停透明与头像/红点描边丢失；主/更新按钮禁用态改用 `--text-muted` 与可点次按钮明确区分，全站 8 类控件补齐 `:disabled` 样式与 `:not(:disabled)` 悬停/按压守卫；`.dp-ios-switch.on .dp-ios-switch-thumb` 改用 `background-color` 彻底修复 Windows 与网页预览开关开启态滑块变胖问题；虚线添加按钮提亮底色至 8%。
+  3. **浮层菜单、键盘无障碍与表单细节**：`RemindersView.tsx` 与 `HistoryView.tsx` 卡片 `···` 菜单迁入 `<OverlayPortal>` 自动上下翻转，修复外点关闭与滚动裁切，移除 `.has-open-menu` 撑底 hack，并补齐 `-webkit-backdrop-filter`；`SelectDropdown`、卡片菜单、`ConfirmSheet`、`TimeCardInput`、`DateCardInput` 补齐方向键导航、焦点环防裁切（`outline-offset: -2px`）、对话框 `aria-modal` / 焦点陷阱与关闭焦点恢复，且打开时间/日期浮层不再透出下层 `.focused` 光环、统一日历标题分割线。
+  4. **状态一致性、文案与原生置顶**：`ToastBanner` 支持 `variant: "error"` 红色错误态且不再显示绿色对勾，统一改用 `<Collapse>`；`PeopleView` 切 Tab 保留昵称未保存提醒并支持远端昵称同步；`AvatarEditor` 未改动时禁用「完成」；`CreateView` 发送后 1.6s 完成态按类型锁定并在输入/切换时立即清除；`SettingsModal` 加密通道端口改字符串编辑可自由清空校验、`i18n` 与 `ContactEditor` 清理旧「配对口令 / DPF-」术语、清理 `showFeedback` 定时器竞态；`MyDevicesView` 补齐分隔线、右齐补偿、本机标签防折行、状态点映射与按钮统一左齐；`PopupCard` 向上翻转稍后菜单应用 `.flip-up` 并为发件人加 `title`；`UpdateActionButton` 扩宽至 `96px` 并同步令牌；`PlatformAdapter::set_popover_pinned_raw` 同步至 `macos/src-tauri/src/native.m`（`MainPopoverPinned`），解决切窗口复制好友码时外点误隐藏主小窗；同步更新 `UI设计规范.md`（变更记录 58）并清理 10 个废弃 CSS 类。
+  5. **主小窗动效专项审查**：完成主小窗（`native.m` 显隐生命周期、`PopoverApp` 路由导航、全部控件与无障碍/后台绘制）11 项可落地动效优化排查并输出分级报告待用户决策。
+- **关键文件**：`UI设计规范.md`、`shared/ui/src/{types.ts,styles.css,i18n/index.ts,utils/useScrollFades.ts}`、`shared/ui/src/components/{CreateView,RemindersView,HistoryView,SelectDropdown,ConfirmSheet,TimeCardInput,DateCardInput,PeopleView,ToastBanner,AvatarEditor,ContactEditor,SettingsModal,MyDevicesView,UpdateActionButton,PopupCard}.tsx`、`shared/core/src/platform.rs`、`shared/tauri-core/src/commands.rs`、`macos/src-tauri/src/{native.m,platform.rs}`、`macos/tools/{native-smoke.m,verify-ui.swift}`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build`（`index-B93IT9in.js` / `index-BlDicBy0.css`）通过、UI 单测 **144/144**、Rust 单测（`dearping-core` 119 + `dearping-tauri-core` 17 + `dearping-macos` 8）全部通过；Clang `-Wall -Wextra -Werror` `native-smoke --geometry-only`（含 `dp_set_popover_pinned` 外点防隐藏断言）通过；WKWebView `verify-ui` 三组套件 **29/29**（`review` 5 + `post-audit` 5 + `release-edges` 19）零错误通过；24 屏 WKWebView 截图逐屏人工复核通过；原生到达流烟测 `DearPing native flow: passed`；已重启隔离调试应用（PID 40481）。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；`PlatformAdapter::set_popover_pinned_raw` 具备默认空实现（向后兼容），Windows 端重建 `shared/ui` 与 `shared/tauri-core` 后即可自动获得全部前端 UI / 对比度 / 开关滑块 / 菜单 Portal 修复（Windows 主窗外点隐藏由 Tauri `Focused(false)` 走 `SharedAppState.popover_pinned` 控制，无需额外原生适配）。
+
+## 2026-12-04 主窗口 10 项界面动画与手感全量升级
+
+- **范围**：`shared` / `macos` / `docs`（`windows/` 严格只读，未改动任何 Windows 文件）。
+- **核心改动**：
+  1. **macOS 原生毛玻璃窗纯淡入淡出与后台停帧（#1、#9a）**：`PlatformAdapter` 新增默认向后兼容方法 `show_popover_window_raw`、`hide_popover_window_raw`、`is_popover_visible_raw`、`set_popover_visibility_handler`；`macos/src-tauri/src/native.m` 通过 `NSAnimationContext` + `QuartzCore`（`build.rs` 显式链接）驱动 `MainPopoverWindow` 整窗纯淡入淡出（按用户实机反馈去掉内容 4px 位移，收敛为开 `130ms` ease-out / 关 `100ms` ease-in、`MainPopoverAnimGen` 支持淡出中途无缝反转、遵循 `accessibilityDisplayShouldReduceMotion`），并去掉 macOS 冷启动空放的 `dp-popover-appear`；`shared/tauri-core/src/lib.rs` 统一经 `show_main_popover / hide_main_popover / is_main_popover_visible` 广播 `dearping://popover-visibility`，主窗隐藏时前端立即暂停 `PeopleView` / `AvatarEditor` 中的 60fps `AvatarFigure` 与 `SvgCompanionFigure`。
+  2. **方向化路由/Tab/顶栏切换与消除叠加动画（#2、#8）**：`PopoverApp.tsx` 按 `push / pop` 方向提供单层 `.dp-route-stage`（`±8px`）入场，移除全部子页重复的 `.dp-view-enter` / 静态 `.dp-panel-fade`；顶栏返回/右栏/标题对称 `150ms` 淡入，提醒计数徽标仅在数量变化时弹跳；`RemindersView` 与 `PeopleView` 切 Tab 随分段滑块方向做水平 `±6px` 轻淡入；`CreateView` 仅对新增时间槽播放 `.dp-item-pop` + `<Collapse>` 展开并按提交序号刷新底栏状态条。
+  3. **零重渲染池化滚轮与单段 FLIP 删除（#3、#4）**：`WheelPicker.tsx` 改用 7 槽位 DOM ref 池化直写 `translate3d` / 纵深 `scale` / `opacity`（动画期零 React 重渲染），结合触控板尾速缩短吸附等待（`55ms`）与连续临界阻尼解析弹簧；`motion.ts` 的 `useFlip` 在离开首帧（`data-flip-leaving="true"`）即按原位脱离文档流，消除 160ms 空洞停顿让下方卡片立即同步平滑上滑；`MyDevicesView` 修正 FLIP trigger 并改用伪元素分割线避免删除留残线。
+  4. **头像去黑闪、可逆折叠、渐变插值、开关零延迟乐观切换与微交互/无障碍修正（#5、#6、#7、#8、#9b、#10）**：`AvatarFigure.tsx` 增加模块级图集缓存、底层常驻静态图并在 `useLayoutEffect` 同步绘制首帧彻底消除切换黑闪，取消本地打包静态头像全局冗余淡入；`styles.css` 通过 CSS `@property` 对主按钮与更新按钮双色标实现禁用↔可用↔悬停平滑渐变，并将更新对勾改为单一曲线过冲；`Collapse.tsx` 升级为可逆 CSS `grid-template-rows + opacity` 过渡并补全 `CreateView` / `SettingsModal` 挂载 `animateIn` 守卫；`SettingsModal.tsx` 为偏好与自启开关加入按字段令牌隔离的 0ms 乐观更新（失败自动回滚），彻底消除关闭开关松手等待磁盘落盘期间滑块先向右回弹再左滑的卡顿感，同步开关开启态按压 `width/transform` 时长并支持整行点击联动；`DateCardInput` 固定 6 行最小高度（`202px`）防切月跳高并加水平翻月淡入；`SelectDropdown` 遮罩关闭立设 `pointer-events: none` 不吞点击并补菜单方向微移；移除 `.dp-sheet` 冗余内层模糊、`SegmentedPill` 仅在 `value` 变更时启用滑块过渡；`prefers-reduced-motion` 下 `usePresence` / `usePresenceList` 退出延时降为 `0`、时间槽滚动改 `auto`、更新加载图标切换为温和透明呼吸脉冲；同步更新 `UI设计规范.md`（变更记录 59–60）。
+- **关键文件**：`UI设计规范.md`、`shared/core/src/platform.rs`、`shared/tauri-core/src/{lib.rs,commands.rs}`、`macos/src-tauri/{build.rs,src/native.m,src/platform.rs}`、`macos/tools/native-smoke.m`、`shared/ui/src/{api.ts,PopoverApp.tsx,styles.css,utils/motion.ts}`、`shared/ui/src/components/{Collapse,WheelPicker,AvatarFigure,SegmentedPill,CreateView,RemindersView,HistoryView,SelectDropdown,DateCardInput,PeopleView,AvatarEditor,ContactEditor,SettingsModal,MyDevicesView}.tsx`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build`（`index-BbnjpCVU.js` / `index-DBLQh6dE.css`）通过、UI 单测 **144/144**、Rust 单测 **144/144**（`dearping-core` 119 + `dearping-tauri-core` 17 + `dearping-macos` 8）与 `cargo build` 零告警；Clang `-Wall -Wextra -Werror` `native-smoke` 通过几何检查及真实 AppKit 主小窗动画/置顶/淡出中断反转/可见性回调断言（`fadeOutInterruptPreserved=1 visibilityEvents=4`）；WKWebView `verify-ui` 三组套件 **29/29** 零错误通过、实屏截图抽检通过；原生到达流烟测 `DearPing native flow: passed`；已重启调试版应用（PID 42064）。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；`PlatformAdapter` 新增的 4 个弹窗显隐/可见性方法均带默认向后兼容实现，Windows 端沿用既有 `win.show()/hide()` 并同步收到 `dearping://popover-visibility` 后台停帧事件，重建 `shared/ui` 与 `shared/tauri-core` 后即可零改动获得全部前端动效与无障碍升级。
+
+## 2026-12-04 彻底修复开关（尤其关闭方向）手感卡顿与主线程阻塞
+
+- **范围**：`shared` / `docs`（`windows/` 严格只读，未改动任何 Windows 文件）。
+- **根因定位与核心改动**：
+  1. **前端 CSS 跨线程相移与左右不对称修复（`shared/ui/src/styles.css`）**：原 `.dp-ios-switch-thumb` 同时动画 `transform`（CoreAnimation GPU 线程）与 `width`（WebKit 主线程），在关闭（`ON → OFF`）按压期间产生右缘微抖、快点松手 `transform` 中断回跳（`+0.10px`）以及释放首帧右缘 `-5.32px` 双倍叠冲（对比开启态 `+2.39px`）。现改为在 `contain: layout style` 的 `52×24` 固定轨道内用对称 `left`/`right` 定位驱动（切换 `280ms spring`、按压 `120ms ease-out`、滑块颜色 `220ms ease`），实测 WKWebView 逐帧轨迹实现开/关双方向完全镜像（`80ms` 按压 `dL/dR` 严格对称 `3.22/4.25` vs `3.23/4.25`，`30ms` 快点零回跳，右缘按压全程 `52.00px` 零漂移）。
+  2. **后端偏好/自启写入脱离主 UI 线程与副作用按字段门控去重（`shared/tauri-core/src/{commands.rs,lib.rs}`）**：将 `patch_preferences`、`update_preferences`、`set_autostart_enabled` 改为 `pub async fn` 并通过 `tokio::task::spawn_blocking` 执行磁盘序列化与 `F_FULLFSYNC` 落盘，避免每次拨动开关阻塞 macOS AppKit 主线程；`apply_preference_side_effects` 改为仅在 `theme_mode` / `language|dnd_enabled` / `hide_popup_when_screen_sharing` 实际变化时才通过 `run_on_main_thread` 读取最新状态并执行对应原生副作用；`SharedAppState` 新增 `applied_tray_prefs` 去重锁，消除切勿扰/语言时重复重建 `NSMenu` 的开销。
+  3. **规范同步**：更新 `UI设计规范.md` §10.2 / §10.3 及变更记录（61）。
+- **关键文件**：`shared/ui/src/styles.css`、`shared/tauri-core/src/{commands.rs,lib.rs}`、`UI设计规范.md`。
+- **验证**：`tsc --noUnusedLocals --noUnusedParameters` 0 错、`vite build`（`index-DR7GQyHN.js` / `index-DuJTXQtu.css`）通过、UI 单测 **144/144**、Rust 单测 **144/144**（`dearping-core` 119 + `dearping-tauri-core` 17 + `dearping-macos` 8）与 `cargo build` 零告警；WKWebView 逐帧轨迹验证（`ON→OFF` / `OFF→ON` 80ms、30ms 及整行点击）零回跳且双方向镜像；WKWebView `verify-ui` 三组套件 **29/29** 零错误通过且实图复核清晰；真实 macOS 原生 `DEARPING_AUDIT_DND=1` 验收通过（`DearPing native flow: passed`）；`windows/` 零改动；已启动最新调试版应用（PID 44990）。
+- **另一端待同步事项（Windows）**：未修改 `windows/` 目录；上述 CSS 与 `shared/tauri-core` 异步落盘/副作用门控改造完全跨平台兼容，Windows 端重建 `shared` 即可零改动受益。
+
+## 2026-12-04 · macOS Apple Silicon 1.1.0 发行
+
+- **清理与构建（shared / macos）**　删除 Vite 缓存、Finder 元数据及重复的独立 Cargo 构建缓存。`macos/tools/package.mjs` 在临时目录生成安装背景 HTML 和测量数据，并以锁定依赖构建。干净目录按锁文件重装的前端产物与工作区一致。
+- **交互与文案（shared）**　修复中文候选键误发送或误保存、慢速提交吞掉新草稿、旧历史占位混入英文、内置预览消息无法随语言切换。实际用户消息保持原文。关键入口为 `CreateView.tsx`、`MyDevicesView.tsx`、`PopupCard.tsx` 和 `i18n/index.ts`。
+- **存储与通知（shared）**　私密状态文件收紧权限，独立临时文件原子替换。修复删除正在显示的提醒后还会留在屏上、保存失败提前撤下通知，以及 MQTT 重连将纯本机提醒收回。隐私轮询改为只读取所需字段。更新检查只选同一标签下可用的平台安装包，Mac 单独查找最高稳定匹配版本。关键入口为 `storage.rs`、`service.rs`、`platform.rs` 和 `updater.rs`。
+- **原生与显示器（macos / shared）**　菜单栏主窗跟随托盘锚点，通知根据系统主显示器定位。扩展桌面、镜像、远端系统共享及本机录屏分别处理。镜像保留未读，解除最后一项隐藏条件后恢复。调试诊断先检查资料身份并取得实例锁。关键入口为 `macos/src-tauri/src/native.m`、`platform.rs` 与 `shared/tauri-core/src/lib.rs`。
+- **安装窗口（macos / docs）**　660×280 安装背景只保留暖灰底、白色圆角拖放区和一枚蓝色箭头。Finder 提供真实应用图标和「应用程序」链接。移除品牌标题、架构徽标、中英提示和页脚，构建时检查背景正文字符数为零，并在挂载后复核背景摘要。设计源与验收在 `macos/packaging/installer-artwork.tsx`、`macos/tools/render-installer-review.mjs` 和《UI设计规范》§2.1.1。
+- **状态文件边界（shared）**　拒绝把符号链接、断链或多重硬链接当作旧资料读取或保存。收紧 Unix 文件权限前校验内容和打开的文件身份。8 项存储回归连续运行 12 轮，96/96 通过。关键文件为 `shared/core/src/storage.rs`。
+- **另一端待同步事项（Windows）**　Windows 安装包继续 1.0.0。Windows 原生目录与 v1.0.0 一致。84 个独立检查项覆盖视觉、动效、缺陷、覆盖升级、回退、WebView2、DWM、DPI、镜像与远程共享。[Windows 升级交接](WINDOWS_1.0.0_TO_1.1.0.md)
+- **验收（docs）**　168 项 Rust 与 MQTT 测试、147 项前端用例均通过。10 项显示隐私场景、5 轮本地采集、三种顶部形态、1,200 轮 AppKit、300 轮 ASan/UBSan 以及三语界面实图均已复验。实际主副屏切换和真实第二台设备远程观看仍待设备复验。[macOS 发行验收](MACOS_TESTING.md)

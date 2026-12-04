@@ -400,6 +400,23 @@ fn preferences_patch_rejects_unknown_fields_and_wrong_types() {
 }
 
 #[test]
+fn default_preview_popup_uses_unified_copy() {
+    let(a,_b)=pair();
+    let preview=a.svc.trigger_preview_popup(None);
+    assert_eq!(preview.message,"记得喝水！");
+    assert!(preview.is_default_preview);
+    let created = a.svc.create_reminder(CreateReminderInput { title: preview.message.clone(),
+        target_contact_id: "self".into(), schedule: ScheduleRule::Daily { times: vec!["08:00".into()] } }).unwrap();
+    let id = created.reminders.iter().find(|r| r.reminder.title == preview.message).unwrap().reminder.id.clone();
+    let own_preview = a.svc.trigger_preview_popup(Some(id));
+    assert!(own_preview.is_preview);
+    assert!(!own_preview.is_default_preview);
+    let legacy = serde_json::to_value(own_preview).unwrap();
+    assert!(legacy.get("is_default_preview").is_none());
+    assert!(!serde_json::from_value::<PopupPayload>(legacy).unwrap().is_default_preview);
+}
+
+#[test]
 fn failed_preferences_patch_rolls_back_before_the_next_patch_is_saved() {
     use std::sync::atomic::{AtomicBool,Ordering};
     struct FailingStore { value:Mutex<PersistedState>, fail:AtomicBool }

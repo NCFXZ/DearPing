@@ -1,13 +1,50 @@
-# macos/
+# macOS 运行与打包
 
-存放 **DearPing（心念）** 仅能在 **macOS** 平台使用的原生能力适配、系统集成与构建打包配置。
+心念 1.1.0 提供 Apple Silicon 的 DMG，最低系统版本为 macOS 13。菜单栏、窗口和系统集成使用 AppKit，核心和界面与 Windows 共用。[下载安装包](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0)
 
-## 权限与隔离规则
-- **在 Windows 环境下开发时，本目录为只读（Read-Only）**，严禁新增、修改、删除或重命名本目录下任何文件（除非用户明确授权）。
-- 不在本目录重复编写业务逻辑，所有业务规则与跨设备同步逻辑归属 `shared/`。
+## 运行开发版
 
-## 职责范围
-- macOS Menu Bar 状态栏图标与 Popover 窗口定位适配
-- macOS 刘海屏 / 屏幕顶部悬浮动态弹窗适配（`NSPanel` 全屏置顶、不抢焦点）
-- macOS 开机自启（LaunchAgent / SMAppService）、应用权限与系统路径适配
-- macOS 代码签名、公证、DMG 打包与平台专属构建配置
+在本次已编译的工作目录中，双击 [`开始测试.command`](开始测试.command) 即可运行，启动后仅显示菜单栏图标。菜单栏双心图标左键展开/收起，右键依次提供开启/关闭勿扰、设置、分隔线和退出；勿扰开启时仅将前面的心改为勿扰紫色，后面的心保持系统颜色，不显示月亮。测试资料保存在忽略的 `release-artifacts/macos-profiles/default`，与正式 Application Support 资料隔离。
+
+```sh
+# 退出已有测试进程后切换顶部外壳，沿用同一份隔离资料
+./macos/开始测试.command plain
+./macos/开始测试.command notch
+./macos/开始测试.command capsule
+# auto 根据当前显示器的安全区选择外壳
+./macos/开始测试.command auto
+```
+
+自动检测能识别顶部遮挡安全区，无法从公开 API 可靠推断遮挡轮廓；胶囊形态暂用显式参数。刘海卡片保持贴顶，正文位于相机安全区之下；普通屏沿屏顶使用相同轮廓，胶囊完整卡片维持同一浮动外壳，正文贴安全区下缘。刘海半展开与相机连成一体，左右根据内容收紧；胶囊为一体浮动灵动岛，半展开同样显示头像、名称和新消息文字。鼠标进入仅小幅鼓起并保持，点击才完整展开；展开后移出鼠标不会收回，点击外部收回并保留未读，知道啦或稍后则直接收回中央并消失。普通屏名称与新消息组间距100px；三种Mac完整态左右 / 底部12px，并按内容收紧壳高。主窗可见左缘对齐菜单栏图标按钮，顶部紧接菜单栏底线。当前真机为内置 2× Retina 刘海屏，其他硬件不冒充已验。进入“显示桌面”时通知收回顿挫按用户要求暂缓，见 [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)。
+
+## 重新编译
+
+需要 macOS、Command Line Tools、Rust（本次使用 1.94）、Node.js ≥22.18。首次从干净 checkout 开始先安装锁定前端依赖：
+
+```sh
+npm ci --prefix shared/ui
+node macos/tools/test.mjs --rebuild
+# 独立资料目录用于双进程测试
+node macos/tools/test.mjs --shape capsule --profile second
+```
+
+`--rebuild` 用于生成开发版。需要热更新时，可在 `macos/` 下运行锁定的 Tauri CLI `dev`。
+
+## 生成安装包
+
+在 Apple Silicon Mac 的仓库根目录执行：
+
+```sh
+npm ci --prefix shared/ui
+MACOSX_DEPLOYMENT_TARGET=13.0 node macos/tools/package.mjs --build
+```
+
+安装包位于 `macos/src-tauri/target/release/bundle/dmg/`。发布配置启用 hardened runtime，并对应用和 DMG 作 ad-hoc 签名。1.1.0 未经 Apple 公证。
+
+## 验证
+
+完整命令、真实通过结果与未验项见根目录 [`MACOS_TESTING.md`](../MACOS_TESTING.md)。`tools/verify-host.mjs` 以真实系统指针和AppKit点击录制完整流程；`tools/native-smoke.m` 验证原生 panel/焦点/屏幕几何；`tools/verify-ui.swift` 使用独立 WKWebView 截图，不代表真实宿主 IPC 通过。
+
+扩展桌面时，顶部通知定位在系统指定的主显示器。进入显示器镜像后，通知隐藏并保留未读。结束镜像并解除其他隐藏条件后，恢复原提醒。Apple 屏幕共享服务报告有远端观看者时，应用遵循「共享屏幕时不显示弹窗」设置。本地录屏可以继续接收通知。其他会议或远控软件的共享状态可能无法自动识别。[显示器与共享验证](SCREEN_COMPATIBILITY.md)
+
+开发二进制在隔离资料中运行，登录项由正式应用管理。更新操作打开本仓库相应版本的 HTTPS 发行页。

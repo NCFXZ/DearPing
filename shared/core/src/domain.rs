@@ -390,9 +390,12 @@ pub struct PopupPayload {
     /// When false, Dynamic Island opens in compact pill state until clicked.
     #[serde(default)]
     pub auto_expand: bool,
-    /// True for manual "预览顶部灵动岛弹窗" calls so screen-sharing suppression does not block preview.
+    /// True for manual previews; these never create receipts or enter the unread queue.
     #[serde(default)]
     pub is_preview: bool,
+    /// Translate the built-in sample while preserving a user's own reminder text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default_preview: bool,
     /// Number of additional missed/queued popups waiting after this one (0 when queue has only this item).
     #[serde(default)]
     pub queued_remaining: usize,

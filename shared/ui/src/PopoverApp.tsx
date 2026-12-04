@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { CharacterAvatar } from "./components/Avatars";
 import { AvatarEditor } from "./components/AvatarEditor";
@@ -23,10 +23,12 @@ import type {
   ScheduleRule,
 } from "./types";
 import { applyThemeMode, isNativeWindowFrame } from "./utils/appearance";
+import { useScrollFades } from "./utils/useScrollFades";
 import { buildG3RoundedRectPath } from "./utils/g3Squircle";
 import { subscribeWithInitial } from "./utils/subscribeWithInitial";
 import { historyResendAction, type ResendDraft } from "./utils/historyActions";
 import { isContactPaired } from "./utils/contactState";
+import { isComposingKey } from "./utils/keyboard";
 
 /**
  * 导航：唯一根页「发送」；二级页「提醒与记录」「我们」「设置」；
@@ -42,6 +44,8 @@ type Route =
   | { name: "reminder"; reminderId: string }
   | { name: "sync" }
   | { name: "devices" };
+
+type NavDir = "none" | "push" | "pop";
 
 const ROOT: Route = { name: "send" };
 
@@ -87,7 +91,11 @@ const PopoverContent: React.FC<{
   setState: React.Dispatch<React.SetStateAction<AppStateSnapshot | null>>;
 }> = ({ state, setState }) => {
   const { t, localizeNextTrigger } = useI18n();
+  const cardRef = useRef<HTMLDivElement>(null);
+  useScrollFades(cardRef, document.documentElement.dataset.platform === "macos");
+  const [popoverVisible, setPopoverVisible] = useState(true);
   const [stack, setStack] = useState<Route[]>([ROOT]);
+  const [navDir, setNavDir] = useState<NavDir>("none");
   const [activityTab, setActivityTab] = useState<ActivityTab>("reminders");
   const [peopleTab, setPeopleTab] = useState<PeopleTab>("contacts");
   const [toast, setToast] = useState<BannerToast | null>(null);
@@ -96,7 +104,56 @@ const PopoverContent: React.FC<{
   const [pendingNav, setPendingNav] = useState<(() => void) | null>(null);
 
   const route = stack[stack.length - 1];
+  const currentRouteRef = useRef(route);
+  currentRouteRef.current = route;
   const isRoot = stack.length === 1;
+  const activeReminderCount = state
+    ? state.reminders.filter((r) => r.enabled).length
+    : 0;
+  const prevReminderCountRef = useRef<number | null>(null);
+  const [badgePopKey, setBadgePopKey] = useState(0);
+  const [badgePopping, setBadgePopping] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onPopoverVisibility((visible: boolean) => {
+        if (!active) return;
+        setPopoverVisible(visible);
+      })
+      .then((fn: () => void) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!state) return;
+    if (prevReminderCountRef.current === null) {
+      prevReminderCountRef.current = activeReminderCount;
+      return;
+    }
+    if (prevReminderCountRef.current !== activeReminderCount) {
+      prevReminderCountRef.current = activeReminderCount;
+      if (isRoot && activeReminderCount > 0) {
+        setBadgePopKey((k) => k + 1);
+        setBadgePopping(true);
+      }
+    }
+  }, [state, activeReminderCount, isRoot]);
+
+  useEffect(() => {
+    if (!isRoot) setBadgePopping(false);
+  }, [isRoot]);
 
   useEffect(() => {
     document.title = t.appTitle;
@@ -132,11 +189,32 @@ const PopoverContent: React.FC<{
     [dirty]
   );
 
+  // A native menu request uses the same unsaved-edit confirmation as the
+  // toolbar. Keep the listener mounted while the current guard changes.
+  const openSettingsRef = useRef<() => void>(() => {});
+  openSettingsRef.current = () => guard(() => {
+    setDirty(false);
+    setToast(null);
+    setNavDir("push");
+    setStack([ROOT, { name: "settings" }]);
+  });
+  const handledSettingsRequest = useRef(0);
+  useEffect(() => subscribeWithInitial(
+    [api.onOpenSettings], api.getPendingSettingsRequest,
+    revision => {
+      if (!Number.isSafeInteger(revision) || revision <= handledSettingsRequest.current) return;
+      handledSettingsRequest.current = revision;
+      openSettingsRef.current();
+      void api.acknowledgeSettingsRequest(revision).catch(() => undefined);
+    },
+  ), []);
+
   /** 从根页重新进入某条路径（顶栏入口） */
   const openFromRoot = (routes: Route[]) =>
     guard(() => {
       setDirty(false);
       setToast(null);
+      setNavDir("push");
       setStack([ROOT, ...routes]);
     });
 
@@ -144,12 +222,14 @@ const PopoverContent: React.FC<{
     guard(() => {
       setDirty(false);
       setToast(null);
+      setNavDir("push");
       setStack((s) => [...s, next]);
     });
 
   /** 立即返回上一级（已确认或无修改） */
   const popNow = useCallback(() => {
     setDirty(false);
+    setNavDir("pop");
     setStack((s) => (s.length > 1 ? s.slice(0, -1) : s));
   }, []);
 
@@ -158,7 +238,7 @@ const PopoverContent: React.FC<{
   // Escape 逐级返回；根页隐藏小窗（浮层、菜单等会先 preventDefault 自行处理）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.key !== "Escape") return;
+      if (e.defaultPrevented || e.key !== "Escape" || isComposingKey(e)) return;
       if (pendingNav) return;
       if (stack.length > 1) {
         goBack();
@@ -178,6 +258,7 @@ const PopoverContent: React.FC<{
         (route.name === "contact" && route.contactId !== null && !state.contacts.some(c => c.id === route.contactId)))
     ) {
       setDirty(false);
+      setNavDir("pop");
       setStack(s => s[s.length - 1] === route ? s.slice(0, -1) : s);
     }
   }, [state, route, popNow]);
@@ -198,7 +279,7 @@ const PopoverContent: React.FC<{
     return (
       <div className="dp-popover-shell">
         <div className="dp-popover-shadow-wrap" style={wrapStyle}>
-          <div className="dp-popover-card dp-loading" style={cardStyle}>
+          <div ref={cardRef} className="dp-popover-card dp-loading" style={cardStyle}>
             {t.loadingApp}
           </div>
         </div>
@@ -278,7 +359,7 @@ const PopoverContent: React.FC<{
       return;
     }
     // Prepare a fresh send; history actions never send without confirmation.
-    setDirty(false); setToast(null); setStack([{ name: "send", draft: action.draft }]);
+    setDirty(false); setToast(null); setNavDir("pop"); setStack([{ name: "send", draft: action.draft }]);
   };
 
   const handleUpdateReminder = async (
@@ -318,8 +399,13 @@ const PopoverContent: React.FC<{
 
   /** 三级编辑页保存后：返回上一级并在其顶部给出结果 */
   const handleEditorSaved = (next: AppStateSnapshot, message: string) => {
+    // A completed save belongs to the editor that started it. A later page can
+    // have newer state and a different unsaved draft; state events still deliver
+    // the persisted result independently of this editor callback.
+    if (currentRouteRef.current !== route) return;
     setState(next);
     setDirty(false);
+    setNavDir("pop");
     // A sync event may already have returned from this deleted editor.
     setStack(s => s[s.length - 1] === route ? s.slice(0, -1) : s);
     setToast({ title: message });
@@ -352,7 +438,6 @@ const PopoverContent: React.FC<{
   const peer =
     confirmedContacts.find((c) => c.relation === "partner") ?? confirmedContacts[0];
   const requestCount = state.contact_requests.length;
-  const activeReminderCount = state.reminders.filter((r) => r.enabled).length;
   const editingReminder =
     route.name === "reminder"
       ? state.reminders.find((r) => r.id === route.reminderId) ?? null
@@ -383,6 +468,15 @@ const PopoverContent: React.FC<{
       ? t.encryptedChannel
       : "";
 
+  const routeKey =
+    route.name === "send"
+      ? "send"
+      : route.name === "contact"
+      ? `contact:${route.contactId ?? "new"}`
+      : route.name === "reminder"
+      ? `reminder:${route.reminderId}`
+      : route.name;
+
   const pairLabel = [
     t.navPairAria(peer?.name),
     syncTitle,
@@ -394,196 +488,219 @@ const PopoverContent: React.FC<{
   return (
     <div className="dp-popover-shell">
       <div className="dp-popover-shadow-wrap" style={wrapStyle}>
-        <div className="dp-popover-card" style={cardStyle}>
+        <div ref={cardRef} className="dp-popover-card" style={cardStyle}>
           {/* Unified single-row topbar: [左：我们/返回] [中：页面标题] [右：提醒 + 设置] */}
           <header className="dp-topbar" data-tauri-drag-region>
-            <div className="dp-topbar-side dp-topbar-left" data-tauri-drag-region>
-                <button
-                  type="button"
-                  className="dp-topbar-pair-btn"
-                  hidden={!isRoot}
-                  onClick={() => {
-                    setPeopleTab("contacts");
-                    openFromRoot([{ name: "people" }]);
-                  }}
-                  title={pairLabel}
-                  aria-label={pairLabel}
-                >
-                  <span className="dp-pair-avatar">
-                    <CharacterAvatar avatarId={state.profile.avatar_id} customAvatarUrl={state.profile.custom_avatar_url} size={24} />
-                  </span>
-                  {peer ? (
-                    <span className="dp-pair-avatar is-peer">
-                      <CharacterAvatar
-                        avatarId={peer.avatar_id}
-                        customAvatarUrl={peer.custom_avatar_url}
-                        size={24}
-                      />
-                    </span>
-                  ) : (
-                    <span className="dp-pair-avatar is-peer is-empty">
-                      <IconPlus size={12} />
-                    </span>
-                  )}
-                  <span
-                    className={`dp-brand-dot ${syncDotClass}`}
-                    aria-hidden="true"
-                  />
-                  {requestCount > 0 && (
-                    <span className="dp-request-dot dp-icon-pop" aria-hidden="true" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="dp-topbar-back-btn"
-                  hidden={isRoot}
-                  onClick={goBack}
-                >
-                  <IconChevronLeft size={16} />
-                  <span>{t.back}</span>
-                </button>
-            </div>
-
-            <span className="dp-topbar-title" data-tauri-drag-region>
-              {title}
-            </span>
-
-            <div className="dp-topbar-side dp-topbar-right" data-tauri-drag-region>
-              {isRoot && (
-                <>
+              <div className="dp-topbar-side dp-topbar-left" data-tauri-drag-region>
                   <button
                     type="button"
-                    className="dp-topbar-btn"
+                    className="dp-topbar-pair-btn"
+                    hidden={!isRoot}
                     onClick={() => {
-                      setActivityTab("reminders");
-                      openFromRoot([{ name: "activity" }]);
+                      setPeopleTab("contacts");
+                      openFromRoot([{ name: "people" }]);
                     }}
-                    aria-label={t.navRemindersAria(activeReminderCount)}
-                    title={t.navRemindersAria(activeReminderCount)}
+                    title={pairLabel}
+                    aria-label={pairLabel}
                   >
-                    <IconList size={14} />
-                    <span>{t.navRemindersBtn}</span>
-                    {activeReminderCount > 0 && (
-                      <span key={activeReminderCount} className="dp-count-badge dp-icon-pop">
-                        {activeReminderCount}
+                    <span className="dp-pair-avatar">
+                      <CharacterAvatar avatarId={state.profile.avatar_id} customAvatarUrl={state.profile.custom_avatar_url} size={24} />
+                    </span>
+                    {peer ? (
+                      <span className="dp-pair-avatar is-peer">
+                        <CharacterAvatar
+                          avatarId={peer.avatar_id}
+                          customAvatarUrl={peer.custom_avatar_url}
+                          size={24}
+                        />
                       </span>
+                    ) : (
+                      <span className="dp-pair-avatar is-peer is-empty">
+                        <IconPlus size={12} />
+                      </span>
+                    )}
+                    <span
+                      className={`dp-brand-dot ${syncDotClass}`}
+                      aria-hidden="true"
+                    />
+                    {requestCount > 0 && (
+                      <span className="dp-request-dot dp-icon-pop" aria-hidden="true" />
                     )}
                   </button>
                   <button
                     type="button"
-                    className="dp-topbar-icon-btn"
-                    onClick={() => openFromRoot([{ name: "settings" }])}
-                    title={t.settings}
-                    aria-label={t.settings}
+                    className="dp-topbar-back-btn dp-topbar-fade"
+                    hidden={isRoot}
+                    onClick={goBack}
                   >
-                    <IconSettings size={16} />
+                    <IconChevronLeft size={16} />
+                    <span>{t.back}</span>
                   </button>
-                </>
-              )}
-            </div>
-          </header>
+              </div>
 
-          {/* Main body */}
-          <main className="dp-main-content">
-            {route.name === "send" && (
-              <CreateView
-                draft={route.draft}
-                contacts={state.contacts}
-                instantPings={state.instant_pings}
-                dndEnabled={state.preferences.dnd_enabled}
-                timezoneLabel={state.timezone_label}
-                onCreateReminder={handleCreateReminder}
-                onSendInstant={handleSendInstant}
-                onOpenContact={(id) => openContact(id)}
-                onOpenPeople={() => {
-                  setPeopleTab("contacts");
-                  openFromRoot([{ name: "people" }]);
-                }}
-              />
-            )}
+              <span
+                key={title}
+                className={`dp-topbar-title${
+                  title && navDir === "push"
+                    ? " is-push"
+                    : title && navDir === "pop"
+                    ? " is-pop"
+                    : ""
+                }`}
+                data-tauri-drag-region
+              >
+                {title}
+              </span>
 
-            {route.name === "reminder" && editingReminder && (
-              <CreateView
-                key={editingReminder.id}
-                editing={editingReminder}
-                contacts={state.contacts}
-                instantPings={state.instant_pings}
-                dndEnabled={state.preferences.dnd_enabled}
-                timezoneLabel={state.timezone_label}
-                onCreateReminder={handleCreateReminder}
-                onSendInstant={handleSendInstant}
-                onUpdateReminder={handleUpdateReminder}
-                onOpenContact={(id) => openContact(id)}
-                onOpenPeople={() => undefined}
-                onDirtyChange={setDirty}
-              />
-            )}
+              <div className="dp-topbar-side dp-topbar-right" data-tauri-drag-region>
+                {isRoot && (
+                  <div className="dp-topbar-right-group dp-topbar-fade">
+                    <button
+                      type="button"
+                      className="dp-topbar-btn"
+                      onClick={() => {
+                        setActivityTab("reminders");
+                        openFromRoot([{ name: "activity" }]);
+                      }}
+                      aria-label={t.navRemindersAria(activeReminderCount)}
+                      title={t.navRemindersAria(activeReminderCount)}
+                    >
+                      <IconList size={14} />
+                      <span>{t.navRemindersBtn}</span>
+                      {activeReminderCount > 0 && (
+                        <span
+                          key={badgePopKey}
+                          className={`dp-count-badge${badgePopping ? " dp-icon-pop" : ""}`}
+                          onAnimationEnd={() => setBadgePopping(false)}
+                        >
+                          {activeReminderCount}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="dp-topbar-icon-btn"
+                      onClick={() => openFromRoot([{ name: "settings" }])}
+                      title={t.settings}
+                      aria-label={t.settings}
+                    >
+                      <IconSettings size={16} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </header>
 
-            {route.name === "activity" && (
-              <RemindersView
-                reminders={state.reminders}
-                history={state.history}
-                instantPings={state.instant_pings}
-                contacts={state.contacts}
-                activeTab={activityTab}
-                onTabChange={setActivityTab}
-                toast={toast}
-                onDismissToast={() => setToast(null)}
-                onToggleReminder={handleToggleReminder}
-                onDeleteReminder={handleDeleteReminder}
-                onEditReminder={(id) => push({ name: "reminder", reminderId: id })}
-                onResendPing={handleResendPing}
-                onDeleteHistory={handleDeleteHistory}
-              />
-            )}
+            {/* Main body */}
+            <main className="dp-main-content">
+              <div
+                key={routeKey}
+                className={`dp-route-stage${
+                  navDir === "push" ? " is-push" : navDir === "pop" ? " is-pop" : ""
+                }`}
+              >
+                {route.name === "send" && (
+                  <CreateView
+                    draft={route.draft}
+                    contacts={state.contacts}
+                    instantPings={state.instant_pings}
+                    dndEnabled={state.preferences.dnd_enabled}
+                    timezoneLabel={state.timezone_label}
+                    onCreateReminder={handleCreateReminder}
+                    onSendInstant={handleSendInstant}
+                    onOpenContact={(id) => openContact(id)}
+                    onOpenPeople={() => {
+                      setPeopleTab("contacts");
+                      openFromRoot([{ name: "people" }]);
+                    }}
+                  />
+                )}
 
-            {route.name === "people" && (
-              <PeopleView
-                state={state}
-                tab={peopleTab}
-                onTabChange={setPeopleTab}
-                toast={toast}
-                onToast={setToast}
-                onOpenContact={openContact}
-                onOpenAvatarEditor={() => push({ name: "avatar" })}
-                onStateUpdated={setState}
-                onDirtyChange={setDirty}
-              />
-            )}
+                {route.name === "reminder" && editingReminder && (
+                  <CreateView
+                    key={editingReminder.id}
+                    editing={editingReminder}
+                    contacts={state.contacts}
+                    instantPings={state.instant_pings}
+                    dndEnabled={state.preferences.dnd_enabled}
+                    timezoneLabel={state.timezone_label}
+                    onCreateReminder={handleCreateReminder}
+                    onSendInstant={handleSendInstant}
+                    onUpdateReminder={handleUpdateReminder}
+                    onOpenContact={(id) => openContact(id)}
+                    onOpenPeople={() => undefined}
+                    onDirtyChange={setDirty}
+                  />
+                )}
 
-            {route.name === "contact" && (
-              <ContactEditor
-                key={route.contactId ?? "new"}
-                contact={editingContact}
-                onSaved={handleEditorSaved}
-                onRemoved={handleEditorSaved}
-                onDirtyChange={setDirty}
-              />
-            )}
+                {route.name === "activity" && (
+                  <RemindersView
+                    reminders={state.reminders}
+                    history={state.history}
+                    instantPings={state.instant_pings}
+                    contacts={state.contacts}
+                    activeTab={activityTab}
+                    onTabChange={setActivityTab}
+                    toast={toast}
+                    onDismissToast={() => setToast(null)}
+                    onToggleReminder={handleToggleReminder}
+                    onDeleteReminder={handleDeleteReminder}
+                    onEditReminder={(id) => push({ name: "reminder", reminderId: id })}
+                    onResendPing={handleResendPing}
+                    onDeleteHistory={handleDeleteHistory}
+                  />
+                )}
 
-            {route.name === "avatar" && (
-              <AvatarEditor
-                state={state}
-                onSaved={handleEditorSaved}
-                onCancel={popNow}
-                onDirtyChange={setDirty}
-              />
-            )}
+                {route.name === "people" && (
+                  <PeopleView
+                    state={state}
+                    tab={peopleTab}
+                    onTabChange={setPeopleTab}
+                    toast={toast}
+                    onToast={setToast}
+                    onOpenContact={openContact}
+                    onOpenAvatarEditor={() => push({ name: "avatar" })}
+                    onStateUpdated={setState}
+                    onDirtyChange={setDirty}
+                    active={popoverVisible}
+                  />
+                )}
 
-            {route.name === "devices" && <MyDevicesView state={state} onStateUpdated={setState} />}
+                {route.name === "contact" && (
+                  <ContactEditor
+                    key={route.contactId ?? "new"}
+                    contact={editingContact}
+                    onSaved={handleEditorSaved}
+                    onRemoved={handleEditorSaved}
+                    onDirtyChange={setDirty}
+                  />
+                )}
 
-            {(route.name === "settings" || route.name === "sync") && (
-              <SettingsModal
-                key={route.name}
-                state={state}
-                page={route.name === "sync" ? "sync" : "general"}
-                onOpenSync={() => push({ name: "sync" })}
-                onOpenDevices={() => push({ name: "devices" })}
-                onStateUpdated={setState}
-                onDirtyChange={setDirty}
-              />
-            )}
-          </main>
+                {route.name === "avatar" && (
+                  <AvatarEditor
+                    state={state}
+                    onSaved={handleEditorSaved}
+                    onCancel={popNow}
+                    onDirtyChange={setDirty}
+                    active={popoverVisible}
+                  />
+                )}
+
+                {route.name === "devices" && <MyDevicesView state={state} onStateUpdated={setState} />}
+
+                {(route.name === "settings" || route.name === "sync") && (
+                  <SettingsModal
+                    key={route.name}
+                    state={state}
+                    page={route.name === "sync" ? "sync" : "general"}
+                    onOpenSync={() => push({ name: "sync" })}
+                    onOpenDevices={() => push({ name: "devices" })}
+                    onStateUpdated={setState}
+                    onDirtyChange={setDirty}
+                  />
+                )}
+              </div>
+            </main>
 
           {/* 浮层挂载点：时间/日期选择器、二次确认经 OverlayPortal 渲染于此，覆盖整张卡片 */}
           <div id={OVERLAY_ROOT_ID} className="dp-overlay-root" />

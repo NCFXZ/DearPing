@@ -16,6 +16,10 @@ pub const GITHUB_REPO_OWNER: &str = "NCFXZ";
 pub const GITHUB_REPO_NAME: &str = "DearPing";
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/NCFXZ/DearPing/releases/latest";
+// One maximum-size GitHub page finds recent Mac releases independently of
+// the repository-wide Latest designation, within one bounded metadata request.
+const GITHUB_RECENT_RELEASES_API: &str =
+    "https://api.github.com/repos/NCFXZ/DearPing/releases?per_page=100";
 pub const GITHUB_RELEASES_PAGE: &str = "https://github.com/NCFXZ/DearPing/releases/latest";
 
 const MAX_REDIRECTS: usize = 8;
@@ -58,6 +62,20 @@ pub struct ReleaseCheckResult {
     pub asset_size: Option<u64>,
 }
 
+impl ReleaseCheckResult {
+    fn up_to_date(current_version: &str) -> Self {
+        Self {
+            latest_version: current_version.to_string(),
+            has_update: false,
+            release_notes: None,
+            release_url: GITHUB_RELEASES_PAGE.to_string(),
+            asset_name: None,
+            asset_download_url: None,
+            asset_size: None,
+        }
+    }
+}
+
 /// Parses a version tag such as `"v0.2.1"`, `"0.2.1"`, or `"0.2"` into `semver::Version`.
 pub fn parse_semver(raw: &str) -> Option<semver::Version> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
@@ -75,9 +93,16 @@ pub fn parse_semver(raw: &str) -> Option<semver::Version> {
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+        (Some(cur), Some(cand)) => cand.cmp_precedence(&cur).is_gt(),
         _ => false,
     }
+}
+
+fn newer_stable_version(current_version: &str, release: &GitHubRelease) -> Option<semver::Version> {
+    let candidate = parse_semver(&release.tag_name)?;
+    let current = parse_semver(current_version)?;
+    (!release.draft && !release.prerelease && candidate.pre.is_empty()
+        && candidate.cmp_precedence(&current).is_gt()).then_some(candidate)
 }
 
 fn valid_asset_name(name: &str) -> bool {
@@ -187,7 +212,7 @@ pub async fn check_github_latest_release(
     platform: &str,
 ) -> Result<ReleaseCheckResult, String> {
     let (status, body) = https_get_bytes(
-        GITHUB_RELEASES_API,
+        if platform == "macos" { GITHUB_RECENT_RELEASES_API } else { GITHUB_RELEASES_API },
         current_version,
         Some("application/vnd.github+json"),
         Duration::from_secs(15),
@@ -196,46 +221,42 @@ pub async fn check_github_latest_release(
 
     // If the repository has no published releases yet, GitHub returns 404 — treat cleanly as up-to-date.
     if status == StatusCode::NOT_FOUND {
-        return Ok(ReleaseCheckResult {
-            latest_version: current_version.to_string(),
-            has_update: false,
-            release_notes: None,
-            release_url: GITHUB_RELEASES_PAGE.to_string(),
-            asset_name: None,
-            asset_download_url: None,
-            asset_size: None,
-        });
+        return Ok(ReleaseCheckResult::up_to_date(current_version));
     }
 
     if !status.is_success() {
         return Err(format!("GitHub Releases API returned HTTP {}", status.as_u16()));
     }
 
-    let release: GitHubRelease = serde_json::from_slice(&body)
-        .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
-
-    let latest_clean = release
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
-    let has_update = !release.draft && !release.prerelease && is_newer_version(current_version, &latest_clean);
-    let chosen = select_platform_asset(&release.assets, platform).filter(|a| valid_asset_name(&a.name) && release_asset_tag(&a.browser_download_url, &a.name).is_ok());
-    let release_url = if !is_trusted_release_page(&release.html_url) {
-        GITHUB_RELEASES_PAGE.to_string()
+    let releases: Vec<GitHubRelease> = if platform == "macos" {
+        serde_json::from_slice(&body)
     } else {
-        release.html_url
-    };
+        serde_json::from_slice(&body).map(|release| vec![release])
+    }.map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+    Ok(select_platform_release(releases, current_version, platform))
+}
 
-    Ok(ReleaseCheckResult {
-        latest_version: latest_clean,
-        has_update,
-        release_notes: release.body.filter(|b| !b.trim().is_empty()),
-        release_url,
-        asset_name: chosen.map(|a| a.name.clone()),
-        asset_download_url: chosen.map(|a| a.browser_download_url.clone()),
-        asset_size: chosen.and_then(|a| (a.size > 0).then_some(a.size)),
-    })
+fn select_platform_release(releases: Vec<GitHubRelease>, current_version: &str, platform: &str) -> ReleaseCheckResult {
+    let candidates = releases.into_iter().filter_map(|mut release| {
+        let version = newer_stable_version(current_version, &release)?;
+        // Filter before ranking so a mislabeled link cannot hide a valid installer.
+        release.assets.retain(|asset| valid_asset_name(&asset.name)
+            && release_asset_tag(&asset.browser_download_url, &asset.name).ok().as_ref() == Some(&release.tag_name));
+        let asset = select_platform_asset(&release.assets, platform)?;
+        let result = ReleaseCheckResult {
+            latest_version: version.to_string(),
+            has_update: true,
+            release_notes: release.body.filter(|b| !b.trim().is_empty()),
+            release_url: format!("https://github.com/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tag/{}", release.tag_name),
+            asset_name: Some(asset.name.clone()),
+            asset_download_url: Some(asset.browser_download_url.clone()),
+            asset_size: (asset.size > 0).then_some(asset.size),
+        };
+        Some((version, result))
+    });
+    candidates.max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+        .map(|(_, result)| result)
+        .unwrap_or_else(|| ReleaseCheckResult::up_to_date(current_version))
 }
 
 pub async fn download_release_asset<F>(
@@ -251,13 +272,16 @@ where
     if !valid_asset_name(asset_name) { return Err("Invalid release asset filename".into()); }
     let safe_name = asset_name;
     let tag = release_asset_tag(download_url, asset_name)?;
+    if !is_newer_version(current_version, &tag) { return Err("Update must be newer than the installed version".into()); }
     // A download is installable only when GitHub metadata binds this exact repository,
     // tag, filename, size and SHA-256. Redirect locations are checked independently.
     let metadata_url = format!("https://api.github.com/repos/{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}/releases/tags/{tag}");
     let (metadata_status, metadata) = https_get_bytes(&metadata_url, current_version, Some("application/vnd.github+json"), Duration::from_secs(20)).await?;
     if !metadata_status.is_success() { return Err("Could not verify update metadata".into()); }
     let release: GitHubRelease = serde_json::from_slice(&metadata).map_err(|_| "Invalid update metadata")?;
-    if release.draft || release.prerelease { return Err("Unpublished or prerelease updates are not installable".into()); }
+    if release.tag_name != tag || newer_stable_version(current_version, &release).is_none() {
+        return Err("Update metadata does not match a newer published stable release".into());
+    }
     let asset = release.assets.iter().find(|a| a.name == safe_name && a.browser_download_url == download_url).ok_or("Update asset is not part of this release")?;
     let expected_digest = asset.digest.as_deref().and_then(parse_sha256).ok_or("Update asset is missing a valid SHA-256 digest")?;
     if asset.size == 0 || asset.size > MAX_ASSET_BYTES { return Err("Update asset size is invalid".into()); }
@@ -332,15 +356,20 @@ where
     drop(file);
     if let Err(error) = streamed { let _ = tokio::fs::remove_file(&part_path).await; return Err(error); }
 
-    if final_path.exists() {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| format!("Failed to finalize downloaded update: {e}"))?;
+    finalize_download(&part_path, &final_path).await?;
 
     on_progress(downloaded, total_bytes.or(Some(downloaded)));
     Ok(final_path)
+}
+
+async fn finalize_download(part_path: &Path, final_path: &Path) -> Result<(), String> {
+    // Rename replaces an existing file on Unix and Windows. Never unlink the
+    // previous verified download first: a failed rename must leave it usable.
+    if let Err(error) = tokio::fs::rename(part_path, final_path).await {
+        let _ = tokio::fs::remove_file(part_path).await;
+        return Err(format!("Failed to finalize downloaded update: {error}"));
+    }
+    Ok(())
 }
 
 async fn https_get_bytes(
@@ -486,6 +515,24 @@ async fn send_single_get(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn failed_download_replacement_preserves_the_previous_verified_file() {
+        let dir = std::env::temp_dir().join(format!("dearping-finalize-update-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let final_path = dir.join("DearPing-setup.exe");
+        let part_path = dir.join("new.part");
+        tokio::fs::write(&final_path, b"previous verified download").await.unwrap();
+        // A missing partial file (for example, external temporary-file cleanup)
+        // must not destroy the already verified installer.
+        assert!(finalize_download(&part_path, &final_path).await.is_err());
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"previous verified download");
+        tokio::fs::write(&part_path, b"new verified download").await.unwrap();
+        finalize_download(&part_path, &final_path).await.unwrap();
+        assert_eq!(tokio::fs::read(&final_path).await.unwrap(), b"new verified download");
+        assert!(!part_path.exists());
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
     #[test]
     fn semver_comparison_handles_v_prefix_and_two_part_tags() {
         assert!(is_newer_version("0.1.0", "v0.2.0"));
@@ -494,6 +541,56 @@ mod tests {
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
         assert!(!is_newer_version("0.2.0", "v0.2.0-beta.1"));
+        assert!(!is_newer_version("1.1.0", "v1.1.0+build.2"));
+    }
+
+    fn release_asset(tag: &str, name: &str) -> GitHubReleaseAsset {
+        GitHubReleaseAsset {
+            name: name.into(),
+            browser_download_url: format!("https://github.com/NCFXZ/DearPing/releases/download/{tag}/{name}"),
+            size: 100,
+            digest: None,
+        }
+    }
+
+    fn release(tag: &str, name: &str) -> GitHubRelease {
+        GitHubRelease { tag_name: tag.into(), html_url: GITHUB_RELEASES_PAGE.into(), body: None,
+            draft: false, prerelease: false, assets: vec![release_asset(tag, name)] }
+    }
+
+    #[test]
+    fn release_check_requires_the_exact_tag_and_ranks_only_matching_installers() {
+        let mut release = release("v1.1.0", "DearPing.msi");
+        release.assets.insert(0, release_asset("v1.0.0", "old-setup.exe"));
+        let result = select_platform_release(vec![release.clone()], "1.0.0", "windows");
+        assert!(result.has_update);
+        assert_eq!(result.asset_name.as_deref(), Some("DearPing.msi"));
+
+        release.assets.pop();
+        let result = select_platform_release(vec![release], "1.0.0", "windows");
+        assert!(!result.has_update);
+        assert_eq!(result.latest_version, "1.0.0");
+        assert!(result.asset_download_url.is_none());
+        assert_eq!(result.release_url, GITHUB_RELEASES_PAGE);
+    }
+
+    #[test]
+    fn mac_releases_use_semantic_precedence_and_platform_assets_independently_of_latest() {
+        let mut draft = release("v4.0.0", "preview.dmg");
+        draft.draft = true;
+        let mut prerelease = release("v3.0.0", "preview.dmg");
+        prerelease.prerelease = true;
+        let history = vec![draft, prerelease, release("v2.0.0-rc.1", "preview.dmg"),
+            release("v1.12.0", "windows-setup.exe"), release("v1.2.0", "older.dmg"),
+            release("v1.10.1", "current.dmg"), release("v1.0.0", "old.dmg")];
+        let mac = select_platform_release(history.clone(), "1.1.0", "macos");
+        assert!(mac.has_update);
+        assert_eq!(mac.latest_version, "1.10.1");
+        assert_eq!(mac.asset_name.as_deref(), Some("current.dmg"));
+        assert_eq!(mac.release_url, "https://github.com/NCFXZ/DearPing/releases/tag/v1.10.1");
+        assert!(!select_platform_release(history, "1.10.1+local", "macos").has_update);
+        assert!(!select_platform_release(vec![release("v1.1.0", "Mac.dmg")], "1.0.0", "windows").has_update);
+        assert!(!select_platform_release(vec![], "1.1.0", "macos").has_update);
     }
 
     #[test]

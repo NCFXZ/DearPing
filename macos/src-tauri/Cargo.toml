@@ -1,0 +1,30 @@
+[package]
+name = "dearping-macos"
+version = "1.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "macOS menu-bar host and AppKit adapter for DearPing"
+
+[[bin]]
+name = "DearPing"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+cc = "1"
+
+[dependencies]
+dearping-core = { path = "../../shared/core" }
+dearping-tauri-core = { path = "../../shared/tauri-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+libc = "0.2"
+
+# Older Rust strip tooling can produce misaligned proc-macro dylibs on macOS 27.
+# Keep compile-time tools unstripped; this does not change the application profile.
+# https://github.com/rust-lang/rust/issues/157750
+[profile.release.build-override]
+strip = false

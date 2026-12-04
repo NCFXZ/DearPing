@@ -174,6 +174,42 @@ fn invalid_requests_are_rejected_on_both_sides() {
 }
 
 #[test]
+fn public_inbox_rejects_invalid_sender_identifiers_and_oversized_metadata() {
+    let recipient = User::new("Recipient");
+    let inbox = contact_requests::inbox_room(&recipient.code()).unwrap();
+    for (index, sender) in [String::new(), " ".into(), "sender/user".into(), "x".repeat(65)].iter().enumerate() {
+        let id = format!("invalid-sender-{index}");
+        let request = request_with_metadata(&recipient, &id, sender, RelationKind::Friend);
+        recipient.receive((inbox.clone(), id, Some(request)));
+    }
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "sender_user_id":"other-user", "sender_name":"Sender", "sender_avatar_id":"boy_sunny",
+        "sender_custom_avatar_url":null, "relation":"friend", "sent_at_ms":1,
+        "future_padding":"x".repeat(600 * 1024),
+    })).unwrap();
+    let (_, sealed) = crate::friend_crypto::create_request(&recipient.code(), "large-metadata", &metadata).unwrap();
+    recipient.receive((inbox, "large-metadata".into(), Some(WireContactRequest::Request { sealed })));
+    assert!(recipient.svc.get_snapshot().contact_requests.is_empty());
+    assert!(recipient.svc.get_active_popup().is_none());
+}
+
+#[test]
+fn public_inbox_still_accepts_the_maximum_supported_custom_avatar() {
+    let recipient = User::new("Recipient");
+    let prefix = "data:image/png;base64,";
+    let avatar = format!("{prefix}{}", "A".repeat((512 * 1024 - prefix.len()) / 4 * 4));
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "sender_user_id":"other-user", "sender_name":"Sender", "sender_avatar_id":"boy_sunny",
+        "sender_custom_avatar_url":avatar, "relation":"friend", "sent_at_ms":1,
+    })).unwrap();
+    let (_, sealed) = crate::friend_crypto::create_request(&recipient.code(), "large-valid-avatar", &metadata).unwrap();
+    recipient.receive((contact_requests::inbox_room(&recipient.code()).unwrap(), "large-valid-avatar".into(), Some(WireContactRequest::Request { sealed })));
+    let state = recipient.svc.get_snapshot();
+    assert_eq!(state.contact_requests.len(), 1);
+    assert_eq!(state.contact_requests[0].sender_custom_avatar_url.as_ref().unwrap().len(), avatar.len());
+}
+
+#[test]
 fn resending_to_a_corrected_code_withdraws_the_old_copy() {
     let a = User::new("甲"); let b = User::new("乙"); let c = User::new("丙");
     a.ask(&b, RelationKind::Friend).unwrap();

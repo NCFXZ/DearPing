@@ -112,19 +112,26 @@ impl DearPingService {
     }
 
     pub(super) fn handle_device_sync_started(&self) {
-        let snapshot = {
+        let (snapshot, pause_popups) = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.persisted.device_sync.pairing_code.is_empty() { return; }
             inner.devices_ready = false;
             inner.device_barrier = false;
             inner.device_received.clear();
             inner.device_data_received.clear();
             inner.device_pending_snapshots.clear();
             inner.device_membership_confirmed = false;
-            defer_active_popup(&mut inner);
-            let _ = self.save_inner(&mut inner);
-            build_snapshot(&inner)
+            // Still perform the transport preflight for a group containing
+            // only this device. There are no remote receipts to wait for locally.
+            let group = &inner.persisted.device_sync;
+            let pause_popups = group.removed || group.joining || group.members.len() > 1;
+            if pause_popups {
+                defer_active_popup(&mut inner);
+                let _ = self.save_inner(&mut inner);
+            }
+            (build_snapshot(&inner), pause_popups)
         };
-        let _ = self.events_tx.send(ServiceEvent::PopupDismissed);
+        if pause_popups { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         self.emit_state_changed(snapshot);
     }
 
@@ -164,10 +171,11 @@ impl DearPingService {
     pub(super) fn handle_device_caught_up(&self) {
         let (next, dismissed, snapshot, rooms_changed, dnd_changed) = {
             let mut inner = self.inner.lock().unwrap();
+            let checkpoint = inner.clone();
             inner.device_barrier = true;
             refresh_device_readiness(&mut inner);
             let (next, dismissed, rooms_changed, dnd_changed) = apply_ready_device_records(&mut inner);
-            let _ = self.save_inner(&mut inner);
+            if self.save_transaction(&mut inner, checkpoint).is_err() { return; }
             (next, dismissed, build_snapshot(&inner), rooms_changed, dnd_changed)
         };
         if rooms_changed { self.reconfigure_sync_transport(); }
@@ -181,6 +189,7 @@ impl DearPingService {
         let (next, dismissed, app, rooms_changed, dnd_changed) = {
             let mut inner = self.inner.lock().unwrap();
             if snapshot.user_id != inner.persisted.device_sync.user_id || snapshot.device_id == inner.persisted.profile.device_id || inner.persisted.device_sync.removed_members.contains_key(&snapshot.device_id) { return; }
+            let checkpoint = inner.clone();
             let sender = snapshot.device_id.clone();
             let rooms_before=contact_rooms(&inner.persisted);
             device_sync::merge_membership(&mut inner.persisted, &snapshot);
@@ -208,7 +217,27 @@ impl DearPingService {
                 let paused = was_ready && !inner.devices_ready;
                 if paused { defer_active_popup(&mut inner); }
                 let (next, dismissed, rooms_changed, dnd_changed) = apply_ready_device_records(&mut inner);
-                let _ = self.save_inner(&mut inner);
+                let revocations = (inner.persisted.device_sync.removed_members != checkpoint.persisted.device_sync.removed_members
+                    || inner.persisted.revoked_pairings != checkpoint.persisted.revoked_pairings).then(||
+                    (inner.persisted.device_sync.removed_members.clone(), inner.persisted.revoked_pairings.clone()));
+                if self.save_transaction(&mut inner, checkpoint).is_err() {
+                    // Ordinary records roll back; an authenticated revocation
+                    // must remain fail-closed even while storage is unavailable.
+                    if let Some((removed, revoked)) = revocations {
+                        inner.persisted.device_sync.members.retain(|id, _| !removed.contains_key(id));
+                        inner.persisted.device_sync.removed_members = removed;
+                        inner.persisted.revoked_pairings = revoked;
+                        device_sync::purge_revoked_contacts(&mut inner.persisted);
+                        super::pairing::clear_orphaned_active(&mut inner);
+                        inner.devices_ready = false;
+                        inner.device_barrier = false;
+                        defer_active_popup(&mut inner);
+                        drop(inner);
+                        self.reconfigure_sync_transport();
+                        let _ = self.events_tx.send(ServiceEvent::PopupDismissed);
+                    }
+                    return;
+                }
                 (next, dismissed || paused, build_snapshot(&inner), rooms_changed || rooms_before!=contact_rooms(&inner.persisted), dnd_changed)
             }
         };
@@ -363,7 +392,7 @@ pub(super) fn recover_unread_pings(inner: &mut InnerState) {
             header_label: format!("来自 {}", p.sender_name), message: p.content, avatar_id: p.sender_avatar_id,
             custom_avatar_url: p.sender_custom_avatar_url, sender_name: p.sender_name, created_at_ms: p.created_at_ms,
             is_snooze_followup: false, origin_contact_id: Some(p.target_contact_id), auto_expand: inner.persisted.preferences.auto_expand_popup,
-            is_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: None,
+            is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: None,
         };
         // Recovery is queued first, then promoted only after the subscription/receipt barrier.
         if !receipt_blocks(&inner.persisted, &popup, Utc::now().timestamp_millis()) &&

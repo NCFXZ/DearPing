@@ -63,13 +63,6 @@ export const IconPlus: React.FC<IconProps> = (p) => (
   </FluentSvg>
 );
 
-/** Fluent: subtract_16_regular */
-export const IconMinus: React.FC<IconProps> = (p) => (
-  <FluentSvg {...p}>
-    <path d="M3 8c0-.28.22-.5.5-.5h9a.5.5 0 0 1 0 1h-9A.5.5 0 0 1 3 8" />
-  </FluentSvg>
-);
-
 /** Fluent: more_horizontal_16_regular */
 export const IconMore: React.FC<IconProps> = (p) => (
   <FluentSvg {...p}>
@@ -109,13 +102,6 @@ export const IconList: React.FC<IconProps> = (p) => (
 export const IconClock: React.FC<IconProps> = (p) => (
   <FluentSvg {...p}>
     <path d="M2 8a6 6 0 1 1 12 0A6 6 0 0 1 2 8m6-7a7 7 0 1 0 0 14A7 7 0 0 0 8 1m0 3.5a.5.5 0 0 0-1 0v4c0 .28.22.5.5.5h3a.5.5 0 0 0 0-1H8z" />
-  </FluentSvg>
-);
-
-/** Fluent: arrow_clockwise_16_regular */
-export const IconRefresh: React.FC<IconProps> = (p) => (
-  <FluentSvg {...p}>
-    <path d="M3 8a5 5 0 0 1 9-3h-2a.5.5 0 0 0 0 1h3a.5.5 0 0 0 .5-.5v-3a.5.5 0 0 0-1 0v1.53A5.99 5.99 0 0 0 2 8a6 6 0 0 0 11.98.54.5.5 0 0 0-1-.08A5 5 0 0 1 3 8" />
   </FluentSvg>
 );
 

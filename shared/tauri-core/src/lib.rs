@@ -1,7 +1,7 @@
 pub mod commands;
 
 use commands::SharedAppState;
-use dearping_core::domain::{AppLanguage, PopupPayload, ThemeMode, UpdateState, UpdateStatusInfo};
+use dearping_core::domain::{AppLanguage, AppStateSnapshot, PopupPayload, PreferencesPatch, ThemeMode, UpdateState, UpdateStatusInfo};
 use dearping_core::platform::{PlatformAdapter, TrayRect, WindowBackdrop, WindowPosition};
 use dearping_core::service::{DearPingService, ServiceEvent};
 use dearping_core::storage::{JsonFileStore, StateStore};
@@ -9,21 +9,152 @@ use dearping_core::sync::SyncTransport;
 use dearping_core::sync::mqtt::MqttSyncTransport;
 use dearping_core::updater::{check_github_latest_release, download_release_asset};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent};
 use tokio::sync::mpsc;
 
 pub const EVENT_STATE_CHANGED: &str = "dearping://state";
 pub const EVENT_POPUP_TRIGGERED: &str = "dearping://popup";
 pub const EVENT_POPUP_DISMISSED: &str = "dearping://popup-dismiss";
+pub const EVENT_POPUP_LAYOUT: &str = "dearping://popup-layout";
+pub const EVENT_POPUP_COLLAPSE: &str = "dearping://popup-collapse";
+pub const EVENT_POPUP_CLICK: &str = "dearping://popup-click";
+pub const EVENT_POPUP_POINTER: &str = "dearping://popup-pointer";
+pub const EVENT_PREPARE_QUIT: &str = "dearping://prepare-quit";
+pub const EVENT_OPEN_SETTINGS: &str = "dearping://open-settings";
+pub const EVENT_POPOVER_VISIBILITY: &str = "dearping://popover-visibility";
 
+static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
 static POPUP_WARMED: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, serde::Serialize)]
+struct PopupPointer {
+    x: f64,
+    y: f64,
+    inside_window: bool,
+}
+
+/// A completion belongs to this quit request, never an earlier notification close.
+#[derive(Default)]
+struct QuitState {
+    token: AtomicU64,
+    ready: AtomicBool,
+}
+impl QuitState {
+    fn request(&self) -> Option<u64> {
+        self.token.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| 1)
+    }
+    fn complete(&self, token: u64) -> bool {
+        if token == 0 || self.token.load(Ordering::SeqCst) != token { return false; }
+        self.ready.store(true, Ordering::SeqCst);
+        true
+    }
+}
+
+pub(crate) fn request_quit(app: &AppHandle) {
+    if app.state::<SharedAppState>().adapter.platform_name() != "macos" { app.exit(0); return; }
+    let state = app.state::<QuitState>();
+    let Some(token) = state.request() else { return; };
+    if !POPUP_VISIBLE.load(Ordering::SeqCst) {
+        if state.complete(token) { app.exit(0); }
+        return;
+    }
+    if let Some(popup) = app.get_webview_window("popup") {
+        let _ = popup.emit(EVENT_PREPARE_QUIT, token);
+    }
+    // The UI owns the visual timing. A stopped/crashed renderer cannot prevent quitting forever.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if app.state::<QuitState>().complete(token) { app.exit(0); }
+    });
+}
+
+#[tauri::command]
+fn popup_animation_finished(app: AppHandle, quit_token: Option<u64>) {
+    if let Some(token) = quit_token {
+        if app.state::<QuitState>().complete(token) { app.exit(0); }
+        return;
+    }
+    if app.state::<SharedAppState>().service.get_active_popup().is_none() {
+        if let Some(window) = app.get_webview_window("popup") { hide_popup_surface_on_ui(&app, &window); }
+    }
+}
+
+/// Coordinates focus-loss auto-hide with tray/menu-bar click toggling so clicking the
+/// icon while the popover is open never hides on mouse-down and reopens on mouse-up.
+#[derive(Default)]
+struct PopoverTrayToggle {
+    blur_hidden_at: Option<Instant>,
+    hide_on_up: bool,
+}
+
+impl PopoverTrayToggle {
+    const BLUR_TOGGLE_WINDOW: Duration = Duration::from_millis(250);
+
+    fn recently_blur_hidden(&self, now: Instant) -> bool {
+        self.blur_hidden_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= Self::BLUR_TOGGLE_WINDOW)
+    }
+
+    fn record_blur_hide(&mut self, now: Instant) {
+        self.blur_hidden_at = Some(now);
+    }
+
+    fn on_left_down(&mut self, is_visible: bool, now: Instant) {
+        self.hide_on_up = is_visible || self.recently_blur_hidden(now);
+        self.blur_hidden_at = None;
+    }
+
+    /// Returns true if the popover should be shown, false if it should hide / stay hidden.
+    fn on_left_up(&mut self, is_visible: bool, now: Instant) -> bool {
+        let should_hide = is_visible || self.hide_on_up || self.recently_blur_hidden(now);
+        self.hide_on_up = false;
+        self.blur_hidden_at = None;
+        !should_hide
+    }
+
+    fn on_explicit_show(&mut self) {
+        self.blur_hidden_at = None;
+        self.hide_on_up = false;
+    }
+}
+
+/// Retain menu navigation until the main webview has registered its listener.
+/// Acknowledging an older delivery must not clear a newer menu click.
+#[derive(Default)]
+struct SettingsNavigation {
+    next_revision: AtomicU64,
+    pending_revision: AtomicU64,
+}
+
+impl SettingsNavigation {
+    fn request(&self) -> u64 {
+        let revision = self.next_revision.fetch_add(1, Ordering::SeqCst) + 1;
+        self.pending_revision.store(revision, Ordering::SeqCst);
+        revision
+    }
+
+    fn acknowledge(&self, revision: u64) {
+        let _ = self.pending_revision.compare_exchange(revision, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+fn get_pending_settings_request(state: State<'_, SettingsNavigation>) -> u64 {
+    state.pending_revision.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn acknowledge_settings_request(state: State<'_, SettingsNavigation>, revision: u64) {
+    state.acknowledge(revision);
+}
 
 /// Subscribe before native setup mutations or the inbound MQTT bridge can emit events.
 /// The receiver buffers early retained friend requests until native forwarding is ready.
@@ -36,7 +167,11 @@ fn service_with_events(
 }
 
 pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
-    tauri::Builder::default()
+    let graceful_quit = adapter.platform_name() == "macos";
+    let app = tauri::Builder::default()
+        .manage(SettingsNavigation::default())
+        .manage(QuitState::default())
+        .manage(Mutex::new(PopoverTrayToggle::default()))
         .plugin(tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
             .on_navigation(|_, url| allowed_app_navigation(url))
             .build())
@@ -52,8 +187,10 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             let (service, mut events_rx) = service_with_events(store, transport)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            service.set_update_status(UpdateStatusInfo::idle(app.package_info().version.to_string()));
+
             // Apply the default once; later launches respect changes made in the app or OS.
-            if first_launch {
+            if first_launch && adapter.supports_autostart() {
                 match commands::set_autostart_transaction(&service, &*adapter, true) {
                     Ok(_) => {}
                     Err(error) if error == "autostart_change_failed" => {
@@ -73,11 +210,52 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 adapter: adapter.clone(),
                 popover_pinned: AtomicBool::new(false),
                 popover_backdrop: Mutex::new(WindowBackdrop::None),
-                autostart_change: Mutex::new(()),
+                autostart_change: Arc::new(Mutex::new(())),
+                applied_tray_prefs: Mutex::new(None),
             };
             app.manage(shared_state);
 
+            let system_quit_app = app.handle().clone();
+            adapter.set_system_quit_handler(Arc::new(move || request_quit(&system_quit_app)));
+
+            let collapse_app = app.handle().clone();
+            adapter.set_popup_collapse_handler(Arc::new(move || {
+                let _ = collapse_app.emit(EVENT_POPUP_COLLAPSE, ());
+            }));
+            let pointer_app = app.handle().clone();
+            adapter.set_popup_pointer_handler(Arc::new(move |x, y, inside_window| {
+                if !x.is_finite() || !y.is_finite() { return; }
+                if let Some(popup) = pointer_app.get_webview_window("popup") {
+                    let _ = popup.emit(EVENT_POPUP_POINTER, PopupPointer { x, y, inside_window });
+                }
+            }));
+
+            let click_app = app.handle().clone();
+            adapter.set_popup_click_handler(Arc::new(move |x, y, inside_window| {
+                if !x.is_finite() || !y.is_finite() { return; }
+                if let Some(popup) = click_app.get_webview_window("popup") {
+                    let _ = popup.emit(EVENT_POPUP_CLICK, PopupPointer { x, y, inside_window });
+                }
+            }));
+
+            let vis_app = app.handle().clone();
+            adapter.set_popover_visibility_handler(Arc::new(move |visible| {
+                if let Some(main) = vis_app.get_webview_window("main") {
+                    let _ = main.emit(EVENT_POPOVER_VISIBILITY, visible);
+                }
+            }));
+
             let initial_prefs = service.get_snapshot().preferences;
+            if adapter.platform_name() == "macos" {
+                if let Some(raw) = app.get_webview_window("popup").as_ref().and_then(extract_raw_window_handle) {
+                    adapter.set_popup_capture_excluded(raw, initial_prefs.hide_popup_when_screen_sharing);
+                }
+            }
+            let display_app = app.handle().clone();
+            adapter.set_popup_display_change_handler(Arc::new(move || {
+                sync_popup_privacy_on_ui(&display_app, true);
+            }));
+            sync_popup_privacy_on_ui(app.handle(), false);
 
             // Configure native styles for both windows via the platform adapter
             if let Some(main_win) = app.get_webview_window("main") {
@@ -93,18 +271,42 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
 
                 let app_handle_for_blur = app.handle().clone();
                 main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let state = app_handle_for_blur.state::<SharedAppState>();
+                        if let Some(w) = app_handle_for_blur.get_webview_window("main") {
+                            hide_main_popover(&w, &*state.adapter);
+                        }
+                    }
+                    if let WindowEvent::ThemeChanged(_) = event {
+                        let state = app_handle_for_blur.state::<SharedAppState>();
+                        if let Some(w) = app_handle_for_blur.get_webview_window("main") {
+                            let applied = apply_popover_backdrop(&w, &*state.adapter);
+                            if let Ok(mut slot) = state.popover_backdrop.lock() { *slot = applied; }
+                        }
+                    }
                     if let WindowEvent::Focused(false) = event {
                         let state = app_handle_for_blur.state::<SharedAppState>();
-                        if !state.popover_pinned.load(Ordering::Relaxed) {
+                        if !state.popover_pinned.load(Ordering::Relaxed)
+                            && !state.adapter.is_tray_click_active()
+                        {
                             if let Some(w) = app_handle_for_blur.get_webview_window("main") {
-                                let _ = w.hide();
+                                if is_main_popover_visible(&w, &*state.adapter) {
+                                    hide_main_popover(&w, &*state.adapter);
+                                    if let Ok(mut toggle) = app_handle_for_blur.state::<Mutex<PopoverTrayToggle>>().lock() {
+                                        toggle.record_blur_hide(Instant::now());
+                                    }
+                                }
                             }
                         }
                     }
                 });
             }
 
-            if let Some(popup_win) = app.get_webview_window("popup") {
+            // The macOS panel is created lazily on first use. This compositor
+            // warm-up is only needed by the other platform's native surface.
+            if adapter.platform_name() != "macos" {
+              if let Some(popup_win) = app.get_webview_window("popup") {
                 if let Some(raw) = extract_raw_window_handle(&popup_win) {
                     adapter.configure_popup_window_raw(raw);
                     adapter.set_popup_capture_excluded(
@@ -115,18 +317,19 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 position_popup_window(&popup_win, &*adapter);
                 // Briefly warm up the transparent empty popup surface off-focus so WebView2 initializes
                 // its GPU compositor ahead of the very first notification, then hide cleanly.
-                let _ = popup_win.show();
+                show_popup_surface(&popup_win, &*adapter);
                 let popup_warm_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(320)).await;
                     let state = popup_warm_handle.state::<SharedAppState>();
                     if state.service.get_active_popup().is_none() {
                         if let Some(w) = popup_warm_handle.get_webview_window("popup") {
-                            let _ = w.hide();
+                            hide_popup_surface_on_ui(&popup_warm_handle, &w);
                         }
                     }
                     POPUP_WARMED.store(true, Ordering::Relaxed);
                 });
+              }
             }
 
             // Build system tray / menu bar icon and context menu
@@ -140,20 +343,15 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 }
             });
 
-            // Periodic scheduler loop (every 2 seconds), also tracking screen-share suppression for backlog flushing
+            // Display callbacks handle changes immediately on supported hosts.
+            // Poll as a fallback and serialize privacy transitions with UI shows.
             let svc_sched = service.clone();
-            let adapter_sched = adapter.clone();
+            let privacy_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(2));
                 loop {
                     ticker.tick().await;
-                    let hide_on_share = svc_sched
-                        .get_snapshot()
-                        .preferences
-                        .hide_popup_when_screen_sharing;
-                    let suppressed =
-                        hide_on_share && adapter_sched.is_screen_sharing_or_presenting();
-                    svc_sched.set_runtime_suppressed(suppressed);
+                    sync_popup_privacy_on_ui(&privacy_app, false);
                     svc_sched.tick_scheduler();
                 }
             });
@@ -171,46 +369,40 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             let adapter_events = adapter.clone();
             let service_events = service.clone();
             tauri::async_runtime::spawn(async move {
+                let mut tray_preferences = (initial_prefs.language, initial_prefs.dnd_enabled);
                 loop {
-                    match events_rx.recv().await {
-                        Ok(ServiceEvent::StateChanged(snapshot)) => {
+                    let batch = match events_rx.recv().await {
+                        Ok(event) => [Some(event), None],
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "Recovering native windows from current service state");
+                            recovered_service_events(service_events.get_snapshot()).map(Some)
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    for event in batch.into_iter().flatten() {
+                      match event {
+                        ServiceEvent::StateChanged(_) => {
+                            // A burst may leave old snapshots buffered. Always publish the
+                            // current committed state, including after overflow recovery.
+                            let snapshot = service_events.get_snapshot();
+                            let next_preferences = (snapshot.preferences.language, snapshot.preferences.dnd_enabled);
+                            if adapter_events.platform_name() == "macos" && next_preferences != tray_preferences {
+                                tray_preferences = next_preferences;
+                                let app = app_handle_events.clone();
+                                let _ = app_handle_events.run_on_main_thread(move || {
+                                    let state = app.state::<SharedAppState>();
+                                    apply_tray_language(&app, &*state.adapter);
+                                });
+                            }
                             let _ = app_handle_events.emit(EVENT_STATE_CHANGED, snapshot);
                         }
-                        Ok(ServiceEvent::PopupTriggered(payload)) => {
-                            let hide_on_share = service_events
-                                .get_snapshot()
-                                .preferences
-                                .hide_popup_when_screen_sharing;
-                            if !payload.is_preview
-                                && hide_on_share
-                                && adapter_events.is_screen_sharing_or_presenting()
-                            {
-                                service_events.set_runtime_suppressed(true);
-                                service_events.requeue_active_popup();
-                            } else {
-                                show_top_popup(
-                                    &app_handle_events,
-                                    &*adapter_events,
-                                    &payload,
-                                    hide_on_share,
-                                );
-                            }
+                        ServiceEvent::PopupTriggered(payload) => {
+                            show_top_popup(&app_handle_events, adapter_events.clone(), &payload);
                         }
-                        Ok(ServiceEvent::PopupDismissed) => {
-                            let _ = app_handle_events.emit(EVENT_POPUP_DISMISSED, ());
-                            let app_clone = app_handle_events.clone();
-                            tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(440)).await;
-                                let state = app_clone.state::<SharedAppState>();
-                                if state.service.get_active_popup().is_none() {
-                                    if let Some(w) = app_clone.get_webview_window("popup") {
-                                        let _ = w.hide();
-                                    }
-                                }
-                            });
+                        ServiceEvent::PopupDismissed => {
+                            reconcile_popup_dismissal_on_ui(&app_handle_events);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                      }
                     }
                 }
             });
@@ -221,6 +413,12 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::get_app_state,
             commands::get_system_appearance,
             commands::get_active_popup,
+            commands::popup_layout,
+            commands::set_popup_input_region,
+            commands::present_next_pending_popup,
+            popup_animation_finished,
+            get_pending_settings_request,
+            acknowledge_settings_request,
             commands::create_reminder,
             commands::toggle_reminder,
             commands::update_reminder,
@@ -253,21 +451,87 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::hide_popover,
             commands::quit_app,
         ])
-        .run(context)
-        .expect("error while running DearPing");
+        .build(context)
+        .expect("error while building DearPing");
+    app.run(move |app, event| {
+        if graceful_quit {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if !app.state::<QuitState>().ready.load(Ordering::SeqCst) {
+                    api.prevent_exit();
+                    request_quit(app);
+                }
+            }
+        }
+    });
+}
+
+/// A bounded broadcast can drop an entire trigger/dismiss pair during a burst.
+/// Recover both the data view and the actual active notification from one snapshot.
+fn recovered_service_events(snapshot: AppStateSnapshot) -> [ServiceEvent; 2] {
+    let popup = current_popup_presentation(&snapshot);
+    [ServiceEvent::StateChanged(snapshot), popup]
+}
+
+fn current_popup_presentation(snapshot: &AppStateSnapshot) -> ServiceEvent {
+    snapshot.active_popup.clone().map(ServiceEvent::PopupTriggered)
+        .unwrap_or(ServiceEvent::PopupDismissed)
 }
 
 fn allowed_app_navigation(url: &tauri::Url) -> bool {
     if !url.username().is_empty() || url.password().is_some() { return false; }
     let app_origin = url.host_str() == Some("localhost") && url.scheme() == "tauri" && url.port().is_none()
         || url.host_str() == Some("tauri.localhost") && matches!(url.scheme(), "http" | "https") && url.port().is_none();
-    let dev_origin = cfg!(debug_assertions) && url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && url.port() == Some(1420);
+    let dev_origin = cfg!(debug_assertions) && tauri::is_dev() && url.scheme() == "http" && matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && url.port() == Some(1420);
     app_origin || dev_origin
 }
 
 #[cfg(test)]
 mod navigation_tests {
     use super::{allowed_app_navigation, tray_labels, tray_in_monitor, position_on_screen, popup_delivery_is_current, AppLanguage, PopupPayload, TrayRect, WindowPosition, PhysicalPosition};
+
+    #[test]
+    fn quit_requires_its_own_completion_and_duplicate_requests_do_not_restart_it() {
+        use super::{QuitState, Ordering};
+        let quit = QuitState::default();
+        assert!(!quit.complete(0));
+        assert!(!quit.complete(1));
+        assert_eq!(quit.request(), Some(1));
+        assert_eq!(quit.request(), None);
+        assert!(!quit.complete(0));
+        assert!(!quit.complete(2));
+        assert!(!quit.ready.load(Ordering::SeqCst));
+        assert!(quit.complete(1));
+        assert!(quit.ready.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn tray_click_hides_visible_or_blur_hidden_popover_without_reopening() {
+        use super::{Duration, Instant, PopoverTrayToggle};
+        let t0 = Instant::now();
+        let mut toggle = PopoverTrayToggle::default();
+        // Hidden popover -> click shows it.
+        toggle.on_left_down(false, t0);
+        assert!(toggle.on_left_up(false, t0 + Duration::from_millis(40)));
+        // Visible popover -> blur fires right before mouse-down, then slow 800ms hold before mouse-up -> stays hidden!
+        let t1 = t0 + Duration::from_secs(2);
+        toggle.record_blur_hide(t1);
+        toggle.on_left_down(false, t1 + Duration::from_millis(15));
+        assert!(!toggle.on_left_up(false, t1 + Duration::from_millis(815)));
+        // Immediate next click 80ms later -> opens cleanly with no dead cooldown!
+        let t2 = t1 + Duration::from_millis(895);
+        toggle.on_left_down(false, t2);
+        assert!(toggle.on_left_up(false, t2 + Duration::from_millis(30)));
+        // Visible popover where Focused(false) was suppressed -> Down sees visible, Up hides.
+        let t3 = t2 + Duration::from_secs(1);
+        toggle.on_left_down(true, t3);
+        assert!(!toggle.on_left_up(true, t3 + Duration::from_millis(50)));
+        // Blur hide from clicking another app 1s ago -> clicking tray opens popover normally.
+        let t4 = t3 + Duration::from_secs(2);
+        toggle.record_blur_hide(t4);
+        let t5 = t4 + Duration::from_secs(1);
+        toggle.on_left_down(false, t5);
+        assert!(toggle.on_left_up(false, t5 + Duration::from_millis(30)));
+    }
 
     #[test]
     fn startup_buffers_friend_request_and_setup_events_before_native_forwarding_starts() {
@@ -332,7 +596,7 @@ mod navigation_tests {
             id:"message".into(), occurrence_key:Some("2026-12-03 10:00".into()), source_kind:PopupSourceKind::ScheduledReminder,
             header_label:"Header".into(), message:"Message".into(), avatar_id:"girl_warm".into(), custom_avatar_url:None,
             sender_name:"Peer".into(), created_at_ms:1234, is_snooze_followup:false, origin_contact_id:Some("peer".into()),
-            auto_expand:true, is_preview:false, queued_remaining:0, is_daily_reminder:true, relation:None,
+            auto_expand:true, is_preview:false, is_default_preview:false, queued_remaining:0, is_daily_reminder:true, relation:None,
         };
         assert!(popup_delivery_is_current(Some(&expected), &expected));
         assert!(!popup_delivery_is_current(None, &expected));
@@ -360,6 +624,121 @@ mod navigation_tests {
     }
 
     #[test]
+    fn macos_menu_only_exposes_settings_current_dnd_action_and_quit() {
+        use super::tray_menu_entries;
+        assert_eq!(tray_menu_entries(AppLanguage::Auto, Some("zh-CN"), "macos", false),
+            [("toggle_dnd", "开启勿扰"), ("settings", "设置"), ("quit", "退出")]);
+        assert_eq!(tray_menu_entries(AppLanguage::ZhCn, Some("en"), "macos", true)[0], ("toggle_dnd", "关闭勿扰"));
+        assert_eq!(tray_menu_entries(AppLanguage::Auto, Some("zh-Hant-HK"), "macos", true),
+            [("toggle_dnd", "關閉勿擾"), ("settings", "設定"), ("quit", "結束")]);
+        assert_eq!(tray_menu_entries(AppLanguage::En, Some("zh-CN"), "macos", false)[0], ("toggle_dnd", "Turn On Do Not Disturb"));
+        assert_eq!(tray_menu_entries(AppLanguage::En, None, "macos", true)[0], ("toggle_dnd", "Turn Off Do Not Disturb"));
+        for dnd in [false, true] {
+            assert_eq!(tray_menu_entries(AppLanguage::En, None, "windows", dnd),
+                [("open", "Open DearPing"), ("preview", "Preview Notification"), ("quit", "Quit DearPing")]);
+        }
+    }
+
+    #[test]
+    fn settings_request_survives_initial_loading_and_old_acknowledgements() {
+        use super::{SettingsNavigation, Ordering};
+        let navigation = SettingsNavigation::default();
+        let first = navigation.request();
+        assert_eq!(navigation.pending_revision.load(Ordering::SeqCst), first);
+        // Reading pending navigation is non-destructive, including StrictMode's
+        // discarded initial load. Only the receiver acknowledges delivery.
+        assert_eq!(navigation.pending_revision.load(Ordering::SeqCst), first);
+        let second = navigation.request();
+        assert!(second > first);
+        navigation.acknowledge(first);
+        assert_eq!(navigation.pending_revision.load(Ordering::SeqCst), second);
+        navigation.acknowledge(second);
+        assert_eq!(navigation.pending_revision.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn menu_dnd_toggle_preserves_other_preferences_and_publishes_saved_state() {
+        use super::{toggle_tray_dnd, service_with_events, Arc, Mutex, StateStore, ServiceEvent};
+        use dearping_core::domain::{AppPreferences, PersistedState};
+        use dearping_core::storage::StorageError;
+        use dearping_core::sync::NoopSyncTransport;
+        struct Store(Mutex<PersistedState>);
+        impl StateStore for Store {
+            fn load(&self) -> Result<PersistedState, StorageError> { Ok(self.0.lock().unwrap().clone()) }
+            fn save(&self, state: &PersistedState) -> Result<(), StorageError> { *self.0.lock().unwrap() = state.clone(); Ok(()) }
+        }
+        let mut persisted = PersistedState::new_default();
+        persisted.preferences = AppPreferences { theme_mode: super::ThemeMode::Dark,
+            language: AppLanguage::ZhTw, dnd_enabled: false, auto_expand_popup: false,
+            hide_popup_when_screen_sharing: false, auto_download_updates: false };
+        let store = Arc::new(Store(Mutex::new(persisted)));
+        let (service, mut events) = service_with_events(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        let original = service.get_snapshot().preferences;
+        for enabled in [true, false] {
+            toggle_tray_dnd(&service).unwrap();
+            let saved = store.0.lock().unwrap().preferences.clone();
+            assert_eq!(saved.dnd_enabled, enabled);
+            let mut expected = original.clone(); expected.dnd_enabled = enabled;
+            assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(expected).unwrap());
+            match events.try_recv().unwrap() {
+                ServiceEvent::StateChanged(state) => assert_eq!(state.preferences.dnd_enabled, enabled),
+                _ => panic!("DND toggle must publish the committed state"),
+            }
+        }
+    }
+
+    #[test]
+    fn broadcast_overflow_recovers_final_active_popup_and_dismissal() {
+        use super::{recovered_service_events, service_with_events, Arc, Mutex, StateStore, ServiceEvent};
+        use dearping_core::domain::{PersistedState, PreferencesPatch};
+        use dearping_core::storage::StorageError;
+        use dearping_core::sync::NoopSyncTransport;
+        struct Store(Mutex<PersistedState>);
+        impl StateStore for Store {
+            fn load(&self) -> Result<PersistedState, StorageError> { Ok(self.0.lock().unwrap().clone()) }
+            fn save(&self, state: &PersistedState) -> Result<(), StorageError> { *self.0.lock().unwrap() = state.clone(); Ok(()) }
+        }
+        let (service, mut events) = service_with_events(Arc::new(Store(Mutex::new(PersistedState::new_default()))), Arc::new(NoopSyncTransport)).unwrap();
+        for i in 0..256 {
+            service.patch_preferences(PreferencesPatch { dnd_enabled:Some(i%2==0), ..Default::default() }).unwrap();
+        }
+        let popup = service.trigger_preview_popup(None);
+        assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))));
+        let [state, notification] = recovered_service_events(service.get_snapshot());
+        assert!(matches!(state, ServiceEvent::StateChanged(s) if !s.preferences.dnd_enabled));
+        assert!(matches!(notification, ServiceEvent::PopupTriggered(p) if p.id == popup.id && p.created_at_ms == popup.created_at_ms));
+        service.clear_active_popup();
+        let [_, notification] = recovered_service_events(service.get_snapshot());
+        assert!(matches!(notification, ServiceEvent::PopupDismissed));
+    }
+
+    #[test]
+    fn a_late_dismissal_cannot_replace_the_new_active_popup_with_an_empty_view() {
+        use super::{current_popup_presentation, ServiceEvent};
+        use super::{Arc, Mutex, StateStore};
+        use dearping_core::domain::PersistedState;
+        use dearping_core::storage::StorageError;
+        struct Store(Mutex<PersistedState>);
+        impl StateStore for Store {
+            fn load(&self)->Result<PersistedState,StorageError>{Ok(self.0.lock().unwrap().clone())}
+            fn save(&self,s:&PersistedState)->Result<(),StorageError>{*self.0.lock().unwrap()=s.clone();Ok(())}
+        }
+        let service=dearping_core::service::DearPingService::new(Arc::new(Store(Mutex::new(PersistedState::new_default()))),Arc::new(dearping_core::sync::NoopSyncTransport)).unwrap();
+        use dearping_core::domain::SendInstantPingInput;
+        service.send_instant_ping(SendInstantPingInput{content:"A".into(),target_contact_id:"self".into()}).unwrap();
+        let old=service.get_active_popup().unwrap();
+        service.acknowledge_popup().unwrap();
+        service.send_instant_ping(SendInstantPingInput{content:"B".into(),target_contact_id:"self".into()}).unwrap();
+        let new=service.get_active_popup().unwrap();
+        assert_ne!(old.id,new.id);
+        // A delayed Dismissed(old) reaches the main-thread presentation decision
+        // only after Triggered(new); the current service state wins.
+        assert!(matches!(current_popup_presentation(&service.get_snapshot()), ServiceEvent::PopupTriggered(p) if p.id==new.id && p.created_at_ms==new.created_at_ms));
+        service.clear_active_popup();
+        assert!(matches!(current_popup_presentation(&service.get_snapshot()), ServiceEvent::PopupDismissed));
+    }
+
+    #[test]
     fn embedded_windows_never_navigate_to_remote_or_credentialed_pages() {
         for raw in ["tauri://localhost/index.html#popup", "http://tauri.localhost/index.html", "https://tauri.localhost/"] {
             assert!(allowed_app_navigation(&raw.parse().unwrap()), "{raw}");
@@ -367,33 +746,59 @@ mod navigation_tests {
         for raw in ["https://github.com/NCFXZ/DearPing", "https://evil.test/", "tauri://localhost.evil/", "http://tauri.localhost.evil/", "http://user@tauri.localhost/", "https://tauri.localhost:8443/", "file:///C:/Windows/test.html", "data:text/html,hello"] {
             assert!(!allowed_app_navigation(&raw.parse().unwrap()), "{raw}");
         }
-        assert_eq!(allowed_app_navigation(&"http://127.0.0.1:1420/".parse().unwrap()), cfg!(debug_assertions));
+        assert_eq!(allowed_app_navigation(&"http://127.0.0.1:1420/".parse().unwrap()), cfg!(debug_assertions) && tauri::is_dev());
         assert!(!allowed_app_navigation(&"http://127.0.0.1:1430/".parse().unwrap()));
+        for raw in ["javascript:alert(1)", "data:text/html,<script>0</script>", "about:blank", "https://tauri.localhost./", "https://tauri.localhost@evil.test/", "http://evil.test@127.0.0.1:1420/", "tauri://localhost:1420/", "https://localhost:1420/", "http://127.0.0.1:1421/", "https://tauri.localhost:8443/", "http://[::1]:1420/"] {
+            assert!(!allowed_app_navigation(&raw.parse().unwrap()), "origin confusion accepted: {raw}");
+        }
     }
 }
 
 fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Result<()> {
-    let language = app.state::<SharedAppState>().service.get_snapshot().preferences.language;
-    let menu = build_tray_menu(app, language, adapter.system_locale().as_deref())?;
+    let preferences = app.state::<SharedAppState>().service.get_snapshot().preferences;
+    let menu = build_tray_menu(app, preferences.language, adapter.system_locale().as_deref(),
+        adapter.platform_name(), preferences.dnd_enabled)?;
 
     let mut builder = TrayIconBuilder::with_id("dearping-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("DearPing · 心念");
 
-    if let Some(icon) = app.default_window_icon() {
+    if let Some(png) = adapter.tray_icon_png() {
+        builder = builder.icon_templated(tauri::image::Image::from_bytes(png)?);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 
     let adapter_for_click = adapter.clone();
-    builder
+    let tray = builder
         .on_menu_event(|app, event| match event.id.as_ref() {
+            "settings" => {
+                let state = app.state::<SharedAppState>();
+                if state.adapter.platform_name() != "macos" { return; }
+                let revision = app.state::<SettingsNavigation>().request();
+                if let Some(win) = app.get_webview_window("main") {
+                    if let Ok(mut toggle) = app.state::<Mutex<PopoverTrayToggle>>().lock() {
+                        toggle.on_explicit_show();
+                    }
+                    show_main_popover(&win, &*state.adapter, None);
+                    let _ = win.emit(EVENT_OPEN_SETTINGS, revision);
+                }
+            }
+            "toggle_dnd" => {
+                let state = app.state::<SharedAppState>();
+                if state.adapter.platform_name() != "macos" { return; }
+                if let Err(error) = toggle_tray_dnd(&state.service) {
+                    tracing::warn!(%error, "Could not change Do Not Disturb from the menu bar");
+                }
+            }
             "open" => {
                 if let Some(win) = app.get_webview_window("main") {
+                    if let Ok(mut toggle) = app.state::<Mutex<PopoverTrayToggle>>().lock() {
+                        toggle.on_explicit_show();
+                    }
                     let state = app.state::<SharedAppState>();
-                    position_popover_window(&win, &*state.adapter, None);
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                    show_main_popover(&win, &*state.adapter, None);
                 }
             }
             "preview" => {
@@ -401,76 +806,156 @@ fn setup_tray(app: &AppHandle, adapter: Arc<dyn PlatformAdapter>) -> tauri::Resu
                 state.service.trigger_preview_popup(None);
             }
             "quit" => {
-                app.exit(0);
+                request_quit(app);
             }
             _ => {}
         })
         .on_tray_icon_event(move |tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
+                button_state,
                 rect,
                 ..
             } = event
             {
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("main") {
-                    let visible = win.is_visible().unwrap_or(false);
-                    if visible {
-                        let _ = win.hide();
-                    } else {
-                        let (rx, ry) = match rect.position {
-                            tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
-                            tauri::Position::Logical(p) => (p.x, p.y),
-                        };
-                        let (rw, rh) = match rect.size {
-                            tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
-                            tauri::Size::Logical(s) => (s.width, s.height),
-                        };
-                        let tray_rect = TrayRect {
-                            x: rx,
-                            y: ry,
-                            width: rw,
-                            height: rh,
-                        };
-                        position_popover_window(&win, &*adapter_for_click, Some(tray_rect));
-                        let _ = win.show();
-                        let _ = win.set_focus();
+                    let visible = is_main_popover_visible(&win, &*adapter_for_click);
+                    let now = Instant::now();
+                    match button_state {
+                        MouseButtonState::Down => {
+                            if let Ok(mut toggle) = app.state::<Mutex<PopoverTrayToggle>>().lock() {
+                                toggle.on_left_down(visible, now);
+                            }
+                        }
+                        MouseButtonState::Up => {
+                            let should_show = app
+                                .state::<Mutex<PopoverTrayToggle>>()
+                                .lock()
+                                .map(|mut toggle| toggle.on_left_up(visible, now))
+                                .unwrap_or(!visible);
+                            if !should_show {
+                                if visible {
+                                    hide_main_popover(&win, &*adapter_for_click);
+                                }
+                            } else {
+                                let (rx, ry) = match rect.position {
+                                    tauri::Position::Physical(p) => (p.x as f64, p.y as f64),
+                                    tauri::Position::Logical(p) => (p.x, p.y),
+                                };
+                                let (rw, rh) = match rect.size {
+                                    tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
+                                    tauri::Size::Logical(s) => (s.width, s.height),
+                                };
+                                let tray_rect = TrayRect {
+                                    x: rx,
+                                    y: ry,
+                                    width: rw,
+                                    height: rh,
+                                };
+                                show_main_popover(&win, &*adapter_for_click, Some(tray_rect));
+                            }
+                        }
                     }
                 }
             }
         })
         .build(app)?;
 
+    #[cfg(target_os = "macos")]
+    {
+        let anchor_adapter = adapter.clone();
+        tray.with_inner_tray_icon(move |inner| {
+            if let Some(item) = inner.ns_status_item() {
+                anchor_adapter.configure_tray_icon_raw(&*item as *const _ as usize);
+            }
+        })?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray;
+    adapter.set_tray_dnd(preferences.dnd_enabled);
+    if let Ok(mut applied) = app.state::<SharedAppState>().applied_tray_prefs.lock() {
+        *applied = Some((preferences.language, preferences.dnd_enabled));
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        position_popover_window(&win, &*adapter, None);
+    }
     Ok(())
 }
 
-fn tray_labels(language: AppLanguage, locale: Option<&str>) -> [&'static str; 3] {
+fn resolved_tray_language(language: AppLanguage, locale: Option<&str>) -> AppLanguage {
     let locale = locale.unwrap_or("en").to_ascii_lowercase();
-    let language = if language != AppLanguage::Auto { language }
+    if language != AppLanguage::Auto { language }
         else if locale.starts_with("zh-tw") || locale.starts_with("zh-hk") || locale.starts_with("zh-mo") || locale.starts_with("zh-hant") { AppLanguage::ZhTw }
-        else if locale.starts_with("zh") { AppLanguage::ZhCn } else { AppLanguage::En };
-    match language {
+        else if locale.starts_with("zh") { AppLanguage::ZhCn } else { AppLanguage::En }
+}
+
+fn tray_labels(language: AppLanguage, locale: Option<&str>) -> [&'static str; 3] {
+    match resolved_tray_language(language, locale) {
         AppLanguage::ZhCn => ["打开心念面板", "预览顶部提醒弹窗", "退出心念"],
         AppLanguage::ZhTw => ["打開心念面板", "預覽頂部提醒彈窗", "結束心念"],
         _ => ["Open DearPing", "Preview Notification", "Quit DearPing"],
     }
 }
 
-fn build_tray_menu(app: &AppHandle, language: AppLanguage, locale: Option<&str>) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let labels = tray_labels(language, locale);
-    let show = MenuItemBuilder::with_id("open", labels[0]).build(app)?;
-    let preview = MenuItemBuilder::with_id("preview", labels[1]).build(app)?;
-    let quit = MenuItemBuilder::with_id("quit", labels[2]).build(app)?;
-    MenuBuilder::new(app).items(&[&show, &preview, &quit]).build()
+fn tray_menu_entries(language: AppLanguage, locale: Option<&str>, platform: &str, dnd: bool) -> [(&'static str, &'static str); 3] {
+    if platform == "macos" {
+        let labels = match resolved_tray_language(language, locale) {
+            AppLanguage::ZhCn => ["设置", if dnd { "关闭勿扰" } else { "开启勿扰" }, "退出"],
+            AppLanguage::ZhTw => ["設定", if dnd { "關閉勿擾" } else { "開啟勿擾" }, "結束"],
+            _ => ["Settings", if dnd { "Turn Off Do Not Disturb" } else { "Turn On Do Not Disturb" }, "Quit"],
+        };
+        [("toggle_dnd", labels[1]), ("settings", labels[0]), ("quit", labels[2])]
+    } else {
+        let labels = tray_labels(language, locale);
+        [("open", labels[0]), ("preview", labels[1]), ("quit", labels[2])]
+    }
 }
 
-pub(crate) fn apply_tray_language(app: &AppHandle, language: AppLanguage, adapter: &dyn PlatformAdapter) {
-    if let Some(tray) = app.tray_by_id("dearping-tray") {
-        match build_tray_menu(app, language, adapter.system_locale().as_deref()) {
-            Ok(menu) => { let _ = tray.set_menu(Some(menu)); }
-            Err(error) => tracing::warn!(%error, "Could not update tray language"),
+fn toggle_tray_dnd(service: &DearPingService) -> Result<(), String> {
+    let enabled = service.get_snapshot().preferences.dnd_enabled;
+    service.patch_preferences(PreferencesPatch { dnd_enabled: Some(!enabled), ..PreferencesPatch::default() })?;
+    Ok(())
+}
+
+fn build_tray_menu(app: &AppHandle, language: AppLanguage, locale: Option<&str>, platform: &str, dnd: bool) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let entries = tray_menu_entries(language, locale, platform, dnd);
+    let first = MenuItemBuilder::with_id(entries[0].0, entries[0].1).build(app)?;
+    let second = MenuItemBuilder::with_id(entries[1].0, entries[1].1).build(app)?;
+    let quit = MenuItemBuilder::with_id(entries[2].0, entries[2].1).build(app)?;
+    if platform == "macos" {
+        MenuBuilder::new(app).items(&[&first, &second]).separator().item(&quit).build()
+    } else {
+        MenuBuilder::new(app).items(&[&first, &second, &quit]).build()
+    }
+}
+
+pub(crate) fn apply_tray_language(app: &AppHandle, adapter: &dyn PlatformAdapter) {
+    let Some(tray) = app.tray_by_id("dearping-tray") else { return; };
+    let state = app.state::<SharedAppState>();
+    let prefs = state.service.get_snapshot().preferences;
+    let next = (prefs.language, prefs.dnd_enabled);
+    if let Ok(applied) = state.applied_tray_prefs.lock() {
+        if *applied == Some(next) {
+            return;
         }
+    }
+    adapter.set_tray_dnd(prefs.dnd_enabled);
+    match build_tray_menu(
+        app,
+        prefs.language,
+        adapter.system_locale().as_deref(),
+        adapter.platform_name(),
+        prefs.dnd_enabled,
+    ) {
+        Ok(menu) => {
+            if tray.set_menu(Some(menu)).is_ok() {
+                if let Ok(mut applied) = state.applied_tray_prefs.lock() {
+                    *applied = Some(next);
+                }
+            }
+        }
+        Err(error) => tracing::warn!(%error, "Could not update tray language"),
     }
 }
 
@@ -478,7 +963,16 @@ pub(crate) fn apply_tray_language(app: &AppHandle, language: AppLanguage, adapte
 /// webview. Skipped when the user asked the OS to reduce transparency.
 fn apply_popover_backdrop(win: &WebviewWindow, adapter: &dyn PlatformAdapter) -> WindowBackdrop {
     let appearance = adapter.system_appearance();
-    if appearance.reduce_transparency {
+    if adapter.platform_name() == "macos" {
+        // The adapter masks its own material to the visible card. A Tauri window
+        // effect would also blur the transparent 26pt shadow margin.
+        if let Some(raw) = extract_raw_window_handle(win) {
+            adapter.configure_popover_window_raw(raw);
+        }
+        return if appearance.reduce_transparency { WindowBackdrop::None } else { appearance.window_backdrop };
+    }
+    if appearance.reduce_transparency || appearance.window_backdrop == WindowBackdrop::None {
+        let _ = win.set_effects(None::<tauri::utils::config::WindowEffectsConfig>);
         return WindowBackdrop::None;
     }
     let effect = match appearance.window_backdrop {
@@ -511,16 +1005,18 @@ pub(crate) fn apply_window_theme(app: &AppHandle, mode: ThemeMode) {
     }
 }
 
-pub(crate) fn apply_popup_capture_exclusion(
-    app: &AppHandle,
-    adapter: &dyn PlatformAdapter,
-    excluded: bool,
-) {
-    if let Some(win) = app.get_webview_window("popup") {
-        if let Some(raw) = extract_raw_window_handle(&win) {
-            adapter.set_popup_capture_excluded(raw, excluded);
+pub(crate) fn apply_popup_capture_exclusion(app: &AppHandle) {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_clone.state::<SharedAppState>();
+        let excluded = state.service.hide_popup_when_screen_sharing();
+        if let Some(win) = app_clone.get_webview_window("popup") {
+            if let Some(raw) = extract_raw_window_handle(&win) {
+                state.adapter.set_popup_capture_excluded(raw, excluded);
+            }
         }
-    }
+        sync_popup_privacy_on_ui(&app_clone, false);
+    });
 }
 
 fn now_epoch_ms() -> i64 {
@@ -556,7 +1052,12 @@ pub(crate) fn spawn_update_check(
         let checked_at = now_epoch_ms();
 
         let should_download = match check_res {
-            Ok(info) if info.has_update => {
+            Ok(mut info) if info.has_update => {
+                if !adapter.supports_in_app_updates() {
+                    info.asset_name = None;
+                    info.asset_download_url = None;
+                    info.asset_size = None;
+                }
                 let auto_dl = allow_auto_download
                     && service.get_snapshot().preferences.auto_download_updates
                     && info.asset_download_url.is_some();
@@ -690,24 +1191,124 @@ async fn run_update_download_inner(
     }
 }
 
+/// Serialize the active-state check and UI delivery with all popup shows. An
+/// acknowledgement may publish its old dismissal after another thread creates B.
+fn reconcile_popup_dismissal_on_ui(app: &AppHandle) {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_clone.state::<SharedAppState>();
+        let snapshot = state.service.get_snapshot();
+        if let ServiceEvent::PopupTriggered(current) = current_popup_presentation(&snapshot) {
+            show_top_popup_on_ui(&app_clone, &*state.adapter, &current);
+            return;
+        }
+        let _ = app_clone.emit(EVENT_POPUP_DISMISSED, ());
+        let app_for_hide = app_clone.clone();
+        let delay = if state.adapter.platform_name() == "macos" { Duration::from_secs(2) } else { Duration::from_millis(440) };
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let state = app_for_hide.state::<SharedAppState>();
+            if state.service.get_active_popup().is_none() {
+                if let Some(window) = app_for_hide.get_webview_window("popup") {
+                    hide_popup_surface_on_ui(&app_for_hide, &window);
+                }
+            }
+        });
+    });
+}
+
+fn sharing_suppresses_popup(service: &DearPingService, adapter: &dyn PlatformAdapter) -> bool {
+    adapter.popup_privacy_state().suppresses_popup(service.hide_popup_when_screen_sharing())
+}
+
+fn sync_popup_privacy_on_ui(app: &AppHandle, display_changed: bool) {
+    let current = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if current.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
+        let state = current.state::<SharedAppState>();
+        let suppressed = sharing_suppresses_popup(&state.service, &*state.adapter);
+        state.service.set_runtime_suppressed(suppressed);
+        if state.service.get_active_popup().is_none() { return; }
+        if suppressed {
+            defer_popup_for_sharing(&current, &state.service);
+        } else if display_changed && POPUP_VISIBLE.load(Ordering::SeqCst) {
+            if let Some(win) = current.get_webview_window("popup") {
+                position_popup_window(&win, &*state.adapter);
+                let _ = win.emit(EVENT_POPUP_LAYOUT, state.adapter.popup_layout());
+                show_popup_surface(&win, &*state.adapter);
+            }
+        }
+    });
+}
+
+/// Keep the notification unread and queued; privacy changes hide immediately, without a close animation.
+fn defer_popup_for_sharing(app: &AppHandle, service: &DearPingService) {
+    service.requeue_active_popup();
+    let _ = app.emit(EVENT_POPUP_DISMISSED, ());
+    if let Some(win) = app.get_webview_window("popup") {
+        hide_popup_surface_on_ui(app, &win);
+    }
+}
+
 fn show_top_popup(
+    app: &AppHandle,
+    adapter: Arc<dyn PlatformAdapter>,
+    payload: &PopupPayload,
+) {
+    let app_clone = app.clone();
+    let payload = payload.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_top_popup_on_ui(&app_clone, &*adapter, &payload);
+    });
+}
+
+fn show_popup_surface(win: &WebviewWindow, adapter: &dyn PlatformAdapter) {
+    POPUP_VISIBLE.store(true, Ordering::SeqCst);
+    if extract_raw_window_handle(win).is_some_and(|raw| adapter.show_popup_window_raw(raw)) { return; }
+    let _ = win.show();
+}
+
+fn hide_popup_surface_on_ui(app: &AppHandle, win: &WebviewWindow) {
+    let win = win.clone();
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_clone.state::<SharedAppState>();
+        // A newer popup can replace the dismissed one while this action is queued.
+        if state.service.get_active_popup().is_some()
+            && !sharing_suppresses_popup(&state.service, &*state.adapter) { return; }
+        POPUP_VISIBLE.store(false, Ordering::SeqCst);
+        if extract_raw_window_handle(&win).is_some_and(|raw| state.adapter.hide_popup_window_raw(raw)) { return; }
+        let _ = win.hide();
+    });
+}
+
+fn show_top_popup_on_ui(
     app: &AppHandle,
     adapter: &dyn PlatformAdapter,
     payload: &PopupPayload,
-    exclude_from_capture: bool,
 ) {
+    let state = app.state::<SharedAppState>();
+    if app.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
+    let active = state.service.get_active_popup();
+    if !popup_delivery_is_current(active.as_ref(), payload) { return; }
+    if sharing_suppresses_popup(&state.service, adapter) {
+        state.service.set_runtime_suppressed(true);
+        defer_popup_for_sharing(app, &state.service);
+        return;
+    }
     if let Some(win) = app.get_webview_window("popup") {
         position_popup_window(&win, adapter);
         if let Some(raw) = extract_raw_window_handle(&win) {
             adapter.configure_popup_window_raw(raw);
-            adapter.set_popup_capture_excluded(raw, exclude_from_capture);
+            adapter.set_popup_capture_excluded(raw, state.service.hide_popup_when_screen_sharing());
         }
+        let _ = win.emit(EVENT_POPUP_LAYOUT, adapter.popup_layout());
         let was_visible = win.is_visible().unwrap_or(false);
-        let _ = win.show();
+        show_popup_surface(&win, adapter);
 
         // Give Windows DWM + WebView2 compositor 1–2 frames to wake up before starting frame 0
         // of the Dynamic Island spring animation so there is zero cold-start stutter.
-        let delay_ms = if was_visible {
+        let delay_ms = if adapter.platform_name() == "macos" || was_visible {
             0
         } else if POPUP_WARMED.load(Ordering::Relaxed) {
             24
@@ -722,11 +1323,41 @@ fn show_top_popup(
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             let active = win_clone.state::<SharedAppState>().service.get_active_popup();
-            if popup_delivery_is_current(active.as_ref(), &payload_clone) {
+            let state = win_clone.state::<SharedAppState>();
+            if !sharing_suppresses_popup(&state.service, &*state.adapter) && popup_delivery_is_current(active.as_ref(), &payload_clone) {
                 let _ = win_clone.emit(EVENT_POPUP_TRIGGERED, active.unwrap());
             }
         });
     }
+}
+
+pub(crate) fn is_main_popover_visible(win: &WebviewWindow, adapter: &dyn PlatformAdapter) -> bool {
+    if let Some(visible) = extract_raw_window_handle(win).and_then(|raw| adapter.is_popover_visible_raw(raw)) {
+        return visible;
+    }
+    win.is_visible().unwrap_or(false)
+}
+
+pub(crate) fn show_main_popover(
+    win: &WebviewWindow,
+    adapter: &dyn PlatformAdapter,
+    tray_rect: Option<TrayRect>,
+) {
+    position_popover_window(win, adapter, tray_rect);
+    if extract_raw_window_handle(win).is_some_and(|raw| adapter.show_popover_window_raw(raw)) {
+        return;
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = win.emit(EVENT_POPOVER_VISIBILITY, true);
+}
+
+pub(crate) fn hide_main_popover(win: &WebviewWindow, adapter: &dyn PlatformAdapter) {
+    if extract_raw_window_handle(win).is_some_and(|raw| adapter.hide_popover_window_raw(raw)) {
+        return;
+    }
+    let _ = win.hide();
+    let _ = win.emit(EVENT_POPOVER_VISIBILITY, false);
 }
 
 fn position_popover_window(
@@ -734,6 +1365,7 @@ fn position_popover_window(
     adapter: &dyn PlatformAdapter,
     tray_rect: Option<TrayRect>,
 ) {
+    if extract_raw_window_handle(win).is_some_and(|raw| adapter.position_popover_window_raw(raw, tray_rect)) { return; }
     let monitor = tray_rect.and_then(|rect| win.monitor_from_point(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0).ok().flatten())
         .or_else(|| win.current_monitor().ok().flatten())
         .or_else(|| win.primary_monitor().ok().flatten());
@@ -759,6 +1391,7 @@ fn position_popover_window(
 }
 
 fn position_popup_window(win: &WebviewWindow, adapter: &dyn PlatformAdapter) {
+    if extract_raw_window_handle(win).is_some_and(|raw| adapter.position_popup_window_raw(raw)) { return; }
     let Ok(Some(monitor)) = win.primary_monitor() else {
         return;
     };

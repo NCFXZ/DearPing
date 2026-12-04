@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { AppStateSnapshot, Contact, RelationKind } from "../types";
 import { usePresence } from "../utils/motion";
 import { contactSaveIntent, isContactPaired } from "../utils/contactState";
+import { Collapse } from "./Collapse";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { IconClock } from "./Icons";
 import { SegmentedPill } from "./SegmentedPill";
@@ -39,13 +40,16 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
   const [saving, setSaving] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const feedbackTimerRef = useRef<number | undefined>(undefined);
   const feedbackToast = usePresence(feedback);
 
-  useEffect(() => {
-    if (!feedback) return;
-    const timer = window.setTimeout(() => setFeedback(null), 2200);
-    return () => window.clearTimeout(timer);
-  }, [feedback]);
+  const showFeedback = (msg: string) => {
+    window.clearTimeout(feedbackTimerRef.current);
+    setFeedback(msg);
+    feedbackTimerRef.current = window.setTimeout(() => setFeedback(null), 2200);
+  };
+
+  useEffect(() => () => window.clearTimeout(feedbackTimerRef.current), []);
 
   const relationOptions = useMemo<{ value: RelationKind; label: string }[]>(
     () => [
@@ -94,7 +98,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
       onSaved(next, t.feedbackSavedContact);
     } catch (err) {
       setSaving(false);
-      setFeedback(localizeError(err, t.feedbackSaveFailed));
+      showFeedback(localizeError(err, t.feedbackSaveFailed));
     }
   };
 
@@ -110,26 +114,22 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
       );
     } catch (err) {
       setSaving(false);
-      setFeedback(localizeError(err, t.feedbackDeleteFailed));
+      showFeedback(localizeError(err, t.feedbackDeleteFailed));
     }
   };
 
   return (
-    <div className="dp-settings-view dp-view-enter">
+    <div className="dp-settings-view">
       {feedbackToast.item && (
-        <div
-          className={`dp-collapsible is-entering ${
-            feedbackToast.closing ? "is-closing" : ""
-          }`}
-        >
-          <div className="dp-collapsible-inner">
-            <div className="dp-settings-toast">{feedbackToast.item}</div>
+        <Collapse closing={feedbackToast.closing}>
+          <div className="dp-settings-toast" role="status" aria-live="polite">
+            {feedbackToast.item}
           </div>
-        </div>
+        </Collapse>
       )}
 
       <div className="dp-settings-body">
-        <div className="dp-settings-section dp-panel-fade">
+        <div className="dp-settings-section">
           <div className="dp-field-group">
             <label htmlFor="dp-contact-name">{t.contactNameLabel}</label>
             <input
@@ -139,6 +139,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
               onChange={(e) => setName(e.target.value)}
               placeholder={t.contactNamePlaceholder}
               maxLength={16}
+              disabled={saving}
             />
           </div>
 
@@ -149,6 +150,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
               value={relation}
               onChange={setRelation}
               options={relationOptions}
+              disabled={saving}
             />
           </div>
 
@@ -160,10 +162,11 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
                 className="dp-text-input dp-mono"
                 value={code}
                 onChange={(e) => setCode(e.target.value.toUpperCase())}
-                placeholder="DPF-XXXX-XXXX-XXXX"
+                placeholder="DPF2-…"
                 autoComplete="off"
                 spellCheck={false}
                 maxLength={96}
+                disabled={saving}
               />
               {pending ? (
                 <p className="dp-helper-text dp-pending-status" role="status">
@@ -186,7 +189,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
             disabled={saving}
             onClick={() => setConfirmRemove(true)}
           >
-            {pending ? t.friends.withdraw : t.unpairContact}
+            {pending ? t.friends.withdraw : paired ? t.unpairContact : t.remove}
           </button>
         )}
         <div className="dp-editor-footer-right">
@@ -206,11 +209,11 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
         title={
           pending
             ? t.friends.withdrawTitle(contact?.name ?? "")
-            : t.confirmUnpairTitle(contact?.name ?? "")
+            : paired ? t.confirmUnpairTitle(contact?.name ?? "") : t.confirmRemoveContactTitle(contact?.name ?? "")
         }
         desc={pending ? t.friends.withdrawDesc : paired ? t.confirmUnpairDesc : t.confirmRemoveDesc}
         cancelLabel={t.cancel}
-        confirmLabel={pending ? t.friends.withdraw : t.confirmUnpairBtn}
+        confirmLabel={pending ? t.friends.withdraw : paired ? t.confirmUnpairBtn : t.remove}
         onCancel={() => setConfirmRemove(false)}
         onConfirm={() => void handleRemove()}
       />

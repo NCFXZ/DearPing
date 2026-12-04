@@ -79,6 +79,25 @@ test("unknown text passes through unchanged", () => {
   }
 });
 
+test("historical schedules without a next time omit the native placeholder and preserve the full contact name", () => {
+  const name = "Alice · 下次 Bob";
+  assert.equal(i18n("en").localizeHistoryDetail(`发给 ${name} · 下次 已设定`), `To ${name}`);
+  assert.equal(i18n("zh-TW").localizeHistoryDetail("发给 Alice · 下次 已设定"), "傳給 Alice");
+  assert.equal(i18n("en").localizeHistoryDetail(`发给 ${name} · 下次 明天 11:00`), `To ${name} · Next Tomorrow 11:00`);
+});
+
+test("only the built-in preview sample follows the chosen language, even when a real reminder uses identical text", () => {
+  const message = "记得喝水！";
+  const sample = { message, source_kind: "scheduled_reminder", is_preview: true, is_default_preview: true };
+  for (const [lang, expected] of [["zh-CN", message], ["zh-TW", "記得喝水！"], ["en", "Remember to drink water!"]]) {
+    const ctx = i18n(lang);
+    assert.equal(ctx.localizePopupMessage(sample), expected);
+    assert.equal(ctx.localizePopupMessage({ ...sample, is_default_preview: undefined }), message);
+    assert.equal(ctx.localizePopupMessage({ ...sample, is_preview: false }), message);
+    assert.equal(ctx.localizePopupMessage({ message, source_kind: "instant_ping" }), message);
+  }
+});
+
 test("all three dictionaries expose matching keys and nonempty strings including device errors and all twelve avatars",()=>{
   const leaves=(value,prefix="")=>Object.entries(value).flatMap(([key,item])=>item&&typeof item==="object"&&!Array.isArray(item)?leaves(item,`${prefix}${key}.`):[[`${prefix}${key}`,item]]);
   const dictionaries=["zh-CN","zh-TW","en"].map(lang=>leaves(i18n(lang).t));
@@ -92,6 +111,18 @@ test("all three dictionaries expose matching keys and nonempty strings including
     }
   }
   for(const lang of ["zh-CN","zh-TW","en"]) assert.equal(Object.keys(i18n(lang).t.avatarLabels).length,12);
+});
+
+test("English dictionary leaves and interpolated UI text contain no untranslated Chinese",()=>{
+  const visit=(value,path="")=>{
+    for(const [key,item] of Object.entries(value)){
+      const name=`${path}${key}`;
+      if(typeof item==="string") assert.doesNotMatch(item,/[一-鿿]/u,name);
+      else if(typeof item==="function") assert.doesNotMatch(item("Alice","Bob","Carol"),/[一-鿿]/u,name);
+      else if(item&&typeof item==="object") visit(item,`${name}.`);
+    }
+  };
+  visit(i18n("en").t);
 });
 
 test("backend input failures are translated and arbitrary/prototype error text uses a safe fallback",()=>{
@@ -211,4 +242,20 @@ test("peer names with punctuation, emoji or receipt words are preserved without 
   const record=systemAck({peer_name:name,title:`${name} 已点击「知道啦」`});
   assert.equal(i18n("zh-TW").localizeHistoryTitle(record),`${name} 已點擊「知道啦」`);
   assert.equal(i18n("en").localizeHistoryTitle(record),`${name} tapped "Got It"`);
+});
+
+
+test("three-language interpolated messages preserve the same user placeholders",()=>{
+  const functions=value=>Object.entries(value).flatMap(([key,item])=>typeof item==="function"?[[key,item]]:item&&typeof item==="object"?functions(item).map(([path,fn])=>[`${key}.${path}`,fn]):[]);
+  const maps=["zh-CN","zh-TW","en"].map(lang=>new Map(functions(i18n(lang).t)));
+  for(const [key]of maps[0]){
+    const markers=maps.map(map=>{const text=map.get(key)("__FIRST__","__SECOND__","__THIRD__");assert.doesNotMatch(text,/undefined|null/,key);return ["__FIRST__","__SECOND__","__THIRD__"].filter(m=>text.includes(m));});
+    assert.deepEqual(markers[1],markers[0],key);assert.deepEqual(markers[2],markers[0],key);
+  }
+});
+
+test("expanded queue remaining badge is localized across all three languages",()=>{
+  assert.equal(i18n("zh-CN").t.popupQueueRemaining(5),"还有 5 条");
+  assert.equal(i18n("zh-TW").t.popupQueueRemaining(5),"還有 5 則");
+  assert.equal(i18n("en").t.popupQueueRemaining(5),"5 more");
 });

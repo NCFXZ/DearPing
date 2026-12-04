@@ -3,7 +3,7 @@ export type SvgCompanionActivity = "idle" | "received";
 export const SVG_COMPANION_FPS = 60;
 export const SVG_COMPANION_CLIPS = {
   xiaobai: { idle: { frames: 142, mirrored: false }, received: { frames: 182, mirrored: true } },
-  xiaojinmao: { idle: { frames: 124, mirrored: true }, received: { frames: 168, mirrored: false } },
+  xiaojinmao: { idle: { frames: 80, mirrored: true }, received: { frames: 168, mirrored: false } },
 } as const;
 
 export function isSvgCompanionId(id: string | null | undefined): id is SvgCompanionId {

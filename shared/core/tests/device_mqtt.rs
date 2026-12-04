@@ -24,6 +24,20 @@ async fn real_mqtt_pair_read_and_offline_reconnect_do_not_replay_read_messages()
     wait(||!b.service.get_snapshot().device_sync.ready).await;
     a.service.send_instant_ping(SendInstantPingInput{content:"B 离线时已读".into(),target_contact_id:"self".into()}).unwrap();
     a.service.acknowledge_popup().unwrap();
+    // The API commits locally and queues a publication; another client's
+    // subscription cannot order writes still pending on A's connection.
+    // Verify the test's already-read retained-state premise at the broker.
+    use dearping_core::{crypto::{decrypt_payload, EncryptedEnvelope}, device_sync::{DeviceValue, DeviceWireSnapshot, ReceiptStatus}, storage::{JsonFileStore, StateStore}};
+    let saved=JsonFileStore::new(dir.join("a.json")).load().unwrap();
+    let room=dearping_core::device_sync::device_room(&saved).unwrap();
+    let topic=format!("dearping/v1/{}/devices/{}",room.room_id,saved.profile.device_id);
+    let read_id=a.service.get_snapshot().instant_pings.iter().find(|p|p.content=="B 离线时已读").unwrap().id.clone();
+    wait(||broker.retained_payload(&topic)
+        .and_then(|raw|serde_json::from_slice::<EncryptedEnvelope>(&raw).ok())
+        .and_then(|envelope|decrypt_payload(&room.enc_key,topic.as_bytes(),&envelope).ok())
+        .and_then(|plain|serde_json::from_slice::<DeviceWireSnapshot>(&plain).ok())
+        .is_some_and(|snapshot|snapshot.records.iter().any(|record|matches!(&record.value,
+            Some(DeviceValue::Receipt(receipt)) if receipt.ref_id==read_id && receipt.status==ReceiptStatus::Acknowledged)))).await;
     let mut events=b.service.subscribe();
     b.transport.set_online(true);
     wait(||b.service.get_snapshot().device_sync.ready && b.service.get_snapshot().instant_pings.len()==2).await;

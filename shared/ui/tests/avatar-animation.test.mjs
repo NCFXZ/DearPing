@@ -8,6 +8,26 @@ const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 const motion = readPortraitMotion({ getPropertyValue: key => css.match(new RegExp(`${key}:\\s*([^;]+);`))?.[1] ?? "" });
 const make = (extra = {}) => new PortraitAnimator({motion, seed:0.3, random:()=>0, ...extra});
 
+test("production CSS time-unit minification preserves every portrait animation duration", () => {
+  const getPropertyValue = key => css.match(new RegExp(`${key}:\\s*([^;]+);`))?.[1] ?? "";
+  const optimized = readPortraitMotion({ getPropertyValue: key => {
+    const value = getPropertyValue(key).trim();
+    return value.endsWith("ms") ? `${parseFloat(value) / 1000}s` : value;
+  } });
+  assert.deepEqual(optimized, motion);
+  assert.equal(optimized.inhale, 1.8);
+  assert.equal(optimized.headLag, 0.12);
+  const mixed = readPortraitMotion({ getPropertyValue: key => key === "--portrait-inhale" ? "1.8s" : getPropertyValue(key) });
+  assert.deepEqual(mixed, motion);
+});
+
+test("missing or invalid portrait time units still fail explicitly", () => {
+  for (const value of ["", "1800", "1.8sec", "Infinitys", "NaNms", "1.8s trailing"]) {
+    assert.throws(() => readPortraitMotion({ getPropertyValue: key => key === "--portrait-inhale" ? value
+      : css.match(new RegExp(`${key}:\\s*([^;]+);`))?.[1] ?? "" }), /Missing portrait token: inhale/);
+  }
+});
+
 test("idle breathing is continuous, visible, and head/chest do not scale together",()=>{
   assert.equal(PORTRAIT_FPS,60);
   const a=make();const frames=Array.from({length:721},(_,i)=>a.sampleAt(i/PORTRAIT_FPS));

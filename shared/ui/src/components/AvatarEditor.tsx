@@ -8,8 +8,8 @@ import { CharacterAvatar } from "./Avatars";
 import { AvatarFigure } from "./AvatarFigure";
 import { IconPlus } from "./Icons";
 
-interface AvatarEditorProps { state: AppStateSnapshot; onSaved: (next: AppStateSnapshot, message: string) => void; onCancel: () => void; onDirtyChange?: (dirty: boolean) => void }
-export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCancel, onDirtyChange }) => {
+interface AvatarEditorProps { state: AppStateSnapshot; onSaved: (next: AppStateSnapshot, message: string) => void; onCancel: () => void; onDirtyChange?: (dirty: boolean) => void; active?: boolean }
+export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCancel, onDirtyChange, active = true }) => {
   const { t, localizeError } = useI18n();
   const [initial] = useState(() => ({ presetId: resolvePresetId(state.profile.avatar_id), customUrl: customAvatarSource(state.profile.custom_avatar_url) }));
   const [presetId, setPresetId] = useState<AvatarPresetId>(initial.presetId);
@@ -20,7 +20,8 @@ export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCa
   const [error, setError] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null), uploadRequest = useRef(0);
   useEffect(() => () => { uploadRequest.current++; }, []);
-  useEffect(() => { onDirtyChange?.((presetId !== initial.presetId || customUrl !== initial.customUrl || uploading) && !saving); }, [presetId, customUrl, uploading, initial, saving, onDirtyChange]);
+  const dirty = presetId !== initial.presetId || customUrl !== initial.customUrl;
+  useEffect(() => { onDirtyChange?.((dirty || uploading) && !saving); }, [dirty, uploading, saving, onDirtyChange]);
   const upload = async (file: File) => {
     const request = ++uploadRequest.current;
     setUploading(true); setError(null);
@@ -38,10 +39,10 @@ export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCa
     try { const next = await api.updateProfile({ display_name: state.profile.display_name, avatar_id: presetId, custom_avatar_url: customUrl }); onSaved(next, t.feedbackProfileUpdated); }
     catch (err) { setSaving(false); setError(localizeError(err, t.feedbackUpdateFailed)); }
   };
-  return <div className="dp-settings-view dp-view-enter">
-    <div className="dp-avatar-stage" aria-label={customUrl ? t.avatarEditor.customAvatar : t.avatarLabels[presetId]}><div className="dp-avatar-stage-figure"><AvatarFigure presetId={presetId} customAvatarUrl={customUrl} /></div></div>
+  return <div className="dp-settings-view">
+    <div className="dp-avatar-stage" aria-label={customUrl ? t.avatarEditor.customAvatar : t.avatarLabels[presetId]}><div className="dp-avatar-stage-figure"><AvatarFigure presetId={presetId} customAvatarUrl={customUrl} active={active} /></div></div>
     {error && <div className="dp-error-msg dp-avatar-upload-error" role="alert">{error}</div>}
-    <div className="dp-settings-body"><div className="dp-settings-section dp-panel-fade"><div className="dp-avatar-grid">
+    <div className="dp-settings-body"><div className="dp-settings-section"><div className="dp-avatar-grid">
       <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" aria-label={t.avatarEditor.upload} hidden onChange={e => { const file = e.currentTarget.files?.[0]; e.currentTarget.value = ""; if (file) void upload(file); }} />
       <button type="button" className={`dp-avatar-option${customUrl ? " selected" : ""}`} aria-pressed={!!customUrl} disabled={saving || uploading} onClick={() => { setError(null); if (uploadedUrl && !customUrl) setCustomUrl(uploadedUrl); else fileRef.current?.click(); }}>
         {uploadedUrl ? <CharacterAvatar avatarId={presetId} customAvatarUrl={uploadedUrl} size={46} /> : <span className="dp-avatar-upload-placeholder"><IconPlus size={16} /></span>}
@@ -49,6 +50,6 @@ export const AvatarEditor: React.FC<AvatarEditorProps> = ({ state, onSaved, onCa
       </button>
       {AVATAR_PRESET_IDS.map(id => <button key={id} type="button" className={`dp-avatar-option${!customUrl && presetId === id ? " selected" : ""}`} aria-pressed={!customUrl && presetId === id} disabled={saving || uploading} onClick={() => { setPresetId(id); setCustomUrl(null); setError(null); }}><CharacterAvatar avatarId={id} size={46} /><span>{t.avatarLabels[id]}</span></button>)}
     </div></div></div>
-    <div className="dp-settings-footer"><button type="button" className="dp-soft-btn" disabled={saving} onClick={onCancel}>{t.cancel}</button><button type="button" className="dp-primary-btn" disabled={saving || uploading} onClick={() => void save()}>{t.done}</button></div>
+    <div className="dp-settings-footer"><button type="button" className="dp-soft-btn" disabled={saving} onClick={onCancel}>{t.cancel}</button><button type="button" className="dp-primary-btn" disabled={!dirty || saving || uploading} onClick={() => void save()}>{t.done}</button></div>
   </div>;
 };

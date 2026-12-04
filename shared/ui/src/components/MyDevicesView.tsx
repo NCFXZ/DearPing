@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { AppStateSnapshot } from "../types";
 import { Collapse } from "./Collapse";
+import { createDeviceNameQueue } from "../utils/deviceNameQueue";
+import { isComposingKey } from "../utils/keyboard";
 import { ConfirmSheet } from "./ConfirmSheet";
 import { IconCheck } from "./Icons";
 import { useFlip, usePresence, usePresenceList } from "../utils/motion";
@@ -27,14 +29,19 @@ export const MyDevicesView: React.FC<{
   const [confirmRemove, setConfirmRemove] = useState(false);
   const deviceListRef = useRef<HTMLDivElement>(null);
   const deviceRows = usePresenceList(sync.devices, d => d.id);
-  useFlip(deviceListRef, deviceRows.map(d => `${d.key}:${d.state}`).join("|"));
+  useFlip(
+    deviceListRef,
+    JSON.stringify(deviceRows.map(d => [d.key, d.state === "leaving"]))
+  );
   useEffect(() => {
     if (sync.removed) { setCode(""); setCopied(false); setConfirmRemove(false); }
   }, [sync.removed]);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const nameTimer = useRef<number | undefined>(undefined);
+  const composingName = useRef(false);
   const pendingName = useRef<string | null>(null);
   const savedName = useRef(sync.device_name);
+  const nameQueue = useMemo(() => createDeviceNameQueue(api.renameMyDevice), []);
   savedName.current = sync.device_name;
   // 输入中不被保存回来的值覆盖，避免吞掉保存期间新敲的字
   useEffect(() => {
@@ -44,8 +51,8 @@ export const MyDevicesView: React.FC<{
     window.clearTimeout(nameTimer.current);
     pendingName.current = null;
     const next = raw.trim();
-    if (!next || next === savedName.current) return;
-    try { onStateUpdated(await api.renameMyDevice(next)); setError(""); }
+    if (!next || (!nameQueue.isPending() && next === savedName.current)) return;
+    try { onStateUpdated(await nameQueue.save(next)); setError(""); }
     catch (e) { setError(localizeError(e, m.failed)); }
   };
   const editName = (value: string) => {
@@ -66,20 +73,35 @@ export const MyDevicesView: React.FC<{
   };
   const offline = !state.sync_settings.enabled || state.sync_status.state === "error" || state.sync_status.state === "disabled";
   const status = sync.removed ? m.removed : !sync.enabled ? m.notLinked : offline ? m.offline : sync.ready ? m.ready : m.syncing;
+  const statusState = sync.removed ? "error" : !sync.enabled ? "idle" : offline ? "error" : sync.ready ? "connected" : "connecting";
   return (
-    <div className="dp-settings-view dp-view-enter">
+    <div className="dp-settings-view">
       <div className="dp-settings-body">
-        <div className="dp-settings-section dp-panel-fade">
+        <div className="dp-settings-section">
           <p className="dp-helper-text">{sync.removed ? m.removedHelp : m.description}</p>
-          <div className={`dp-sync-pill state-${sync.ready ? "connected" : "idle"}`} role="status">
+          <div className={`dp-sync-pill state-${statusState}`} role="status">
             <span className="dp-status-dot" /><span>{status}</span>
           </div>
           <div className="dp-field-group">
             <label htmlFor="dp-device-name">{m.name}</label>
             <input
               ref={nameInputRef} id="dp-device-name" className="dp-text-input" value={name} maxLength={40} disabled={busy} autoComplete="off"
-              onChange={e => editName(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter") void saveName(e.currentTarget.value); }}
+              onCompositionStart={() => {
+                composingName.current = true;
+                window.clearTimeout(nameTimer.current);
+                pendingName.current = null;
+              }}
+              onCompositionEnd={e => {
+                composingName.current = false;
+                editName(e.currentTarget.value);
+              }}
+              onChange={e => {
+                if (composingName.current) setName(e.target.value);
+                else editName(e.target.value);
+              }}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) void saveName(e.currentTarget.value);
+              }}
               onBlur={e => {
                 // 清空后离开：恢复原名称，不保存空名（读输入框当前值，不依赖渲染时的闭包）
                 const value = e.currentTarget.value;
@@ -111,7 +133,7 @@ export const MyDevicesView: React.FC<{
           {(!sync.enabled || sync.devices.length <= 1 || sync.joining) && <div className="dp-field-group">
             <label htmlFor="dp-device-join">{m.joinLabel}</label>
             <input id="dp-device-join" className="dp-text-input dp-mono" value={joinCode} placeholder="DP-MY-…" disabled={busy} onChange={e => setJoinCode(e.target.value)} autoComplete="off" spellCheck={false} />
-            <button type="button" className="dp-primary-btn dp-align-right" disabled={busy || !joinCode.trim() || !name.trim()} onClick={() => void run(async () => {
+            <button type="button" className="dp-primary-btn dp-align-left" disabled={busy || !joinCode.trim() || !name.trim()} onClick={() => void run(async () => {
               onStateUpdated(await api.joinMyDevices(joinCode, name)); setJoinCode(""); setCode("");
             })}>{busy ? m.working : m.join}</button>
           </div>}
@@ -119,13 +141,23 @@ export const MyDevicesView: React.FC<{
           {sync.enabled && <div className="dp-field-group">
             <label>{m.devices}</label>
             <div className="dp-settings-utility-card" ref={deviceListRef}>
-              {deviceRows.map(entry => {
+              {deviceRows.map((entry) => {
                 const device = sync.devices.find(d => d.id === entry.key) ?? entry.item;
-                return <div key={device.id} data-flip={device.id} className={`dp-device-row ${entry.state === "leaving" ? "is-leaving" : entry.state === "entering" ? "dp-item-pop" : ""}`}>
-                <span className="dp-device-name">{device.name}</span>
-                {device.id === state.profile.device_id ? <span className="dp-helper-text">{m.thisDevice}</span> :
-                  <button type="button" className="dp-text-btn dp-device-remove" aria-label={m.removeDevice(device.name)} disabled={busy || entry.state === "leaving"} onClick={() => { setRemoveTarget(device); setConfirmRemove(true); }}>{t.remove}</button>}
-              </div>; })}
+                const leaving = entry.state === "leaving";
+                return (
+                  <div
+                    key={device.id}
+                    data-flip={device.id}
+                    data-flip-leaving={leaving ? "true" : undefined}
+                    aria-hidden={leaving || undefined}
+                    className={`dp-device-row ${leaving ? "is-leaving" : entry.state === "entering" ? "dp-item-pop" : ""}`}
+                  >
+                    <span className="dp-device-name">{device.name}</span>
+                    {device.id === state.profile.device_id ? <span className="dp-helper-text dp-device-self-tag">{m.thisDevice}</span> :
+                      <button type="button" className="dp-text-btn dp-text-btn-trailing dp-device-remove" aria-label={m.removeDevice(device.name)} disabled={busy || leaving} onClick={() => { setRemoveTarget(device); setConfirmRemove(true); }}>{t.remove}</button>}
+                  </div>
+                );
+              })}
             </div>
           </div>}
           {sync.enabled && !sync.ready && <p className="dp-helper-text">{m.waiting}</p>}

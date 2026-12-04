@@ -69,10 +69,10 @@
       "still": "xiaojinmao-idle-still.svg",
       "source": "animated/xiaojimao-idle.svg",
       "sourceSha256": "7392707d73a233065a13fe056ec3e0a14aa5aa6e4e01274db9ac303199ea4858",
-      "sha256": "be8d944b1d2d52b45f6ad0e391b4baf9140919102f0ae8c535653d3c403ce8a6",
-      "frames": 124,
+      "sha256": "400fcf22022da4da959e66a2091e08d1380fb5867eb79a762151803651ced2f1",
+      "frames": 80,
       "fps": 60,
-      "durationSeconds": 2.066666666666667,
+      "durationSeconds": 1.3333333333333333,
       "loop": true,
       "mirrored": true,
       "viewBox": [
@@ -81,7 +81,7 @@
         340,
         340
       ],
-      "bytes": 3790033
+      "bytes": 2297995
     },
     {
       "id": "xiaojinmao",

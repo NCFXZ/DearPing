@@ -1,0 +1,42 @@
+{
+  "version": "1.1.0",
+  "geometry": {
+    "width": 660,
+    "height": 280,
+    "appX": 180,
+    "targetX": 480,
+    "iconY": 112,
+    "iconSize": 80
+  },
+  "layout": {
+    "arrow": {
+      "x": 330,
+      "y": 112
+    },
+    "arrowCount": 1,
+    "dpi": 144,
+    "height": 280,
+    "imageCount": 0,
+    "overflow": false,
+    "pixelHeight": 560,
+    "pixelWidth": 1320,
+    "slots": [
+      {
+        "id": "app-slot",
+        "x": 180,
+        "y": 112
+      },
+      {
+        "id": "applications-slot",
+        "x": 480,
+        "y": 112
+      }
+    ],
+    "visibleTextLength": 0,
+    "width": 660
+  },
+  "originalAppIcon": "shared/assets/icon/app-icon.svg",
+  "arrow": "shared/ui/src/components/Icons.tsx:IconChevronRight",
+  "backgroundHasFinderIcons": false,
+  "sha256": "b76babed435670b76c5f88cf351071efab2f5e4876e2ae3904fb39f3f859514f"
+}

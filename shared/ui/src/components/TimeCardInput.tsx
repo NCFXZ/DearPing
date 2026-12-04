@@ -25,6 +25,9 @@ function formatHHMM(h: number, m: number): string {
   ).padStart(2, "0")}`;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
 export const TimeCardInput: React.FC<TimeCardInputProps> = ({
   value,
   onChange,
@@ -34,7 +37,35 @@ export const TimeCardInput: React.FC<TimeCardInputProps> = ({
   const [open, setOpen] = useState(false);
   const sheet = usePresence(open);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
   const [hour, minute] = parseHHMM(value);
+
+  useEffect(() => {
+    if (open) {
+      wasOpenRef.current = true;
+      previousFocusRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : triggerRef.current;
+      const dialog = dialogRef.current;
+      const first = dialog?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? dialog)?.focus();
+      return;
+    }
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const target = triggerRef.current?.isConnected
+        ? triggerRef.current
+        : previousFocusRef.current?.isConnected
+        ? previousFocusRef.current
+        : null;
+      previousFocusRef.current = null;
+      target?.focus();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -43,6 +74,32 @@ export const TimeCardInput: React.FC<TimeCardInputProps> = ({
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        return;
+      }
+      if (e.key === "Tab") {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+        );
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !focusables.includes(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (!active || active === last || !focusables.includes(active)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -57,8 +114,11 @@ export const TimeCardInput: React.FC<TimeCardInputProps> = ({
   return (
     <div ref={rootRef} className="dp-time-card-wrap">
       <button
+        ref={triggerRef}
         type="button"
-        className={`dp-picker-card ${open ? "focused" : ""}`}
+        className="dp-picker-card"
+        aria-haspopup="dialog"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
         {caption !== null && (
@@ -81,7 +141,14 @@ export const TimeCardInput: React.FC<TimeCardInputProps> = ({
               if (e.target === e.currentTarget) setOpen(false);
             }}
           >
-            <div className="dp-sheet dp-time-popover" role="dialog" aria-label={t.selectTimeAria}>
+            <div
+              ref={dialogRef}
+              className="dp-sheet dp-time-popover"
+              role="dialog"
+              aria-modal="true"
+              aria-label={t.selectTimeAria}
+              tabIndex={-1}
+            >
               <div className="dp-time-pop-header">
                 <span className="dp-time-pop-title">{t.selectTimeAria}</span>
                 <button
