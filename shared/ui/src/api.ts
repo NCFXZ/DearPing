@@ -7,6 +7,8 @@ import type {
   AppStateSnapshot,
   NotificationRef,
   CreateReminderInput,
+  PatchContactInput,
+  PatchReminderInput,
   PopupPayload,
   PopupLayout,
   PopupPointer,
@@ -22,6 +24,8 @@ import type {
   UpsertContactInput,
 } from "./types";
 import { normalizePopupLayout, previewPopupLayout } from "./utils/popupLayout";
+import { canQuickSendTo } from "./utils/quickSend";
+import { DEFAULT_QUICK_SEND_SHORTCUT } from "./utils/shortcut";
 
 export const EVENT_STATE_CHANGED = "dearping://state";
 export const EVENT_POPUP_TRIGGERED = "dearping://popup";
@@ -30,6 +34,7 @@ export const EVENT_POPUP_LAYOUT = "dearping://popup-layout";
 export const EVENT_POPUP_POINTER = "dearping://popup-pointer";
 export const EVENT_POPUP_CLICK = "dearping://popup-click";
 export const EVENT_POPUP_COLLAPSE = "dearping://popup-collapse";
+export const EVENT_POPUP_QUICK_SEND = "dearping://popup-quick-send";
 export const EVENT_PREPARE_QUIT = "dearping://prepare-quit";
 export const EVENT_OPEN_SETTINGS = "dearping://open-settings";
 export const EVENT_POPOVER_VISIBILITY = "dearping://popover-visibility";
@@ -41,6 +46,17 @@ export function isTauriRuntime(): boolean {
 const PREVIEW_AUTO_EXPAND_KEY = "dearping_preview_auto_expand";
 const PREVIEW_AUTOSTART_KEY = "dearping_preview_autostart";
 const PREVIEW_LANGUAGE_KEY = "dearping_preview_language";
+const PREVIEW_SHORTCUT_KEY = "dearping_preview_quick_send_shortcut";
+
+function readPreviewShortcut(): string {
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_SHORTCUT_KEY);
+    if (typeof raw === "string") return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_QUICK_SEND_SHORTCUT;
+}
 
 function readPreviewBoolean(key: string, fallback: boolean): boolean {
   try {
@@ -77,6 +93,7 @@ function readPreviewLanguage(): AppPreferences["language"] {
 }
 
 let previewDeviceCode = "";
+let previewUpdateHash: string | undefined;
 const mockState: AppStateSnapshot = {
   device_sync: { enabled: false, user_id: "preview-dev", device_name: "浏览器预览", devices: [], ready: false, joining: false, removed: false },
   profile: {
@@ -157,6 +174,7 @@ const mockState: AppStateSnapshot = {
     auto_expand_popup: readPreviewBoolean(PREVIEW_AUTO_EXPAND_KEY, true),
     hide_popup_when_screen_sharing: true,
     auto_download_updates: true,
+    quick_send_shortcut: readPreviewShortcut(),
   },
   app_version: previewVersion,
   update_status: {
@@ -202,6 +220,17 @@ function normalizePreviewFriendCode(raw: string): string | null {
 
 const previewStateListeners = new Set<(state: AppStateSnapshot) => void>();
 const previewPopupTriggerListeners = new Set<(payload: PopupPayload) => void>();
+export interface QuickSendState { revision: number; open: boolean }
+
+function readPairingFlags(state: AppStateSnapshot): AppStateSnapshot {
+  if (!state.paired_contact_ids) return state;
+  const pairedIds = new Set(state.paired_contact_ids);
+  return { ...state, contacts: state.contacts.map(contact => ({ ...contact, is_paired: pairedIds.has(contact.id) })) };
+}
+
+const previewQuickSendListeners = new Set<(state: QuickSendState) => void>();
+const quickSendDemo = typeof window !== "undefined" && window.location.hash.includes("demo=quick-send");
+let previewQuickSendState: QuickSendState = { revision: quickSendDemo ? 1 : 0, open: quickSendDemo };
 const previewPopupQueue: PopupPayload[] = [];
 
 /** 与后端 scheduler::format_trigger_label 同格式：今天 / 明天 / M月D日 + HH:mm（界面层再本地化） */
@@ -247,6 +276,42 @@ function buildPreviewPopupFromHash(): PopupPayload {
     };
   }
 
+  if (hash.includes("demo=reply-long")) {
+    return {
+      id: "demo-reply-long",
+      source_kind: "instant_ping",
+      header_label: "回复 今天降温很厉害，出门记得把围巾戴上，晚上加班别太晚，我已经把你最喜欢的玉米排骨汤炖好了",
+      reply_to_message: "今天降温很厉害，出门记得把围巾戴上，晚上加班别太晚，我已经把你最喜欢的玉米排骨汤炖好了",
+      message: "收到啦，已经戴上围巾了，马上就回家喝汤~",
+      avatar_id: "boy_beanie",
+      sender_name: "老公",
+      created_at_ms: now - 30_000,
+      is_snooze_followup: false,
+      origin_contact_id: "family-mom",
+      auto_expand: true,
+      is_preview: true,
+      queued_remaining: 0,
+    };
+  }
+
+  if (hash.includes("demo=reply")) {
+    return {
+      id: "demo-reply",
+      source_kind: "instant_ping",
+      header_label: "回复 记得喝水！",
+      reply_to_message: "记得喝水！",
+      message: "好哒，这就去倒一杯温水~",
+      avatar_id: "boy_beanie",
+      sender_name: "老公",
+      created_at_ms: now - 15_000,
+      is_snooze_followup: false,
+      origin_contact_id: "family-mom",
+      auto_expand: true,
+      is_preview: true,
+      queued_remaining: 0,
+    };
+  }
+
   if (hash.includes("demo=long")) {
     return {
       id: "demo-long",
@@ -258,6 +323,7 @@ function buildPreviewPopupFromHash(): PopupPayload {
       sender_name: "老公",
       created_at_ms: now - 12 * 60_000,
       is_snooze_followup: false,
+      origin_contact_id: "family-mom",
       auto_expand: true,
       is_preview: true,
       queued_remaining: 0,
@@ -318,6 +384,7 @@ function buildPreviewPopupFromHash(): PopupPayload {
     sender_name: "老公",
     created_at_ms: now - 2 * 60_000,
     is_snooze_followup: false,
+    origin_contact_id: "family-mom",
     auto_expand: autoExpand,
     is_preview: true,
     is_default_preview: true,
@@ -397,6 +464,77 @@ const baseApi = {
   async getAppState(): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const hash = typeof window !== "undefined" ? window.location.hash : "";
+      if (hash.includes("demo=quick-send") && !mockState.instant_pings.some((p) => p.id === "demo-qs-last-out")) {
+        const now = Date.now();
+        mockState.instant_pings.unshift({
+          id: "demo-qs-last-out",
+          content: "晚上想吃什么呀？",
+          sender_device_id: mockState.profile.device_id,
+          sender_name: mockState.profile.display_name,
+          sender_avatar_id: mockState.profile.avatar_id,
+          sender_custom_avatar_url: mockState.profile.custom_avatar_url,
+          target_contact_id: "family-mom",
+          target_name: "妈妈",
+          direction: "outgoing",
+          created_at_ms: now - 10 * 60_000,
+        });
+      }
+      if (hash.includes("demo=history") && !mockState.history.some((h) => h.id === "demo-hist-in-1")) {
+        const now = Date.now();
+        mockState.instant_pings.unshift(
+          {
+            id: "demo-ping-in-1",
+            content: "晚上回家吃饭呀，做了你爱吃的红烧肉！",
+            sender_device_id: "peer-mom",
+            sender_name: "妈妈",
+            sender_avatar_id: "family_elder",
+            sender_custom_avatar_url: null,
+            target_contact_id: "family-mom",
+            target_name: mockState.profile.display_name,
+            direction: "incoming",
+            created_at_ms: now - 5 * 60_000,
+            acknowledged_at_ms: now - 4 * 60_000,
+          },
+          {
+            id: "demo-ping-out-1",
+            content: "记得按时吃午饭~",
+            sender_device_id: mockState.profile.device_id,
+            sender_name: mockState.profile.display_name,
+            sender_avatar_id: mockState.profile.avatar_id,
+            sender_custom_avatar_url: mockState.profile.custom_avatar_url,
+            target_contact_id: "family-mom",
+            target_name: "妈妈",
+            direction: "outgoing",
+            created_at_ms: now - 30 * 60_000,
+          }
+        );
+        mockState.history.unshift(
+          {
+            id: "demo-hist-in-1",
+            ref_id: "demo-ping-in-1",
+            title: "晚上回家吃饭呀，做了你爱吃的红烧肉！",
+            peer_name: "妈妈",
+            direction: "incoming",
+            kind: "instant",
+            status: "acknowledged",
+            timestamp_ms: now - 4 * 60_000,
+            detail: "已点击「知道啦」",
+          },
+          {
+            id: "demo-hist-out-1",
+            ref_id: "demo-ping-out-1",
+            title: "记得按时吃午饭~",
+            peer_name: "妈妈",
+            direction: "outgoing",
+            kind: "instant",
+            status: "sent",
+            timestamp_ms: now - 30 * 60_000,
+            detail: "立即发送给 妈妈",
+          }
+        );
+      }
+      if (hash === previewUpdateHash) return structuredClone(mockState);
+      previewUpdateHash = hash;
       if (hash.includes("update-demo=downloading")) {
         mockState.update_status = {
           ...mockState.update_status,
@@ -432,11 +570,13 @@ const baseApi = {
       }
       return structuredClone(mockState);
     }
-    return invoke<AppStateSnapshot>("get_app_state");
+    return readPairingFlags(await invoke<AppStateSnapshot>("get_app_state"));
   },
 
   async getActivePopup(): Promise<PopupPayload | null> {
     if (!isTauriRuntime()) {
+      const hash = typeof window !== "undefined" ? window.location.hash : "";
+      if (hash.includes("demo=quick-send")) return mockState.active_popup ?? null;
       return mockState.active_popup ?? buildPreviewPopupFromHash();
     }
     return invoke<PopupPayload | null>("get_active_popup");
@@ -444,6 +584,51 @@ const baseApi = {
 
   async setPopupInputRegion(region: PopupInputRegion): Promise<void> {
     if (isTauriRuntime()) await invoke("set_popup_input_region", { region });
+  },
+
+  async setPopupFocusable(focusable: boolean): Promise<void> {
+    if (isTauriRuntime()) await invoke("set_popup_focusable", { focusable });
+  },
+
+  async getQuickSendOpen(): Promise<QuickSendState> {
+    if (!isTauriRuntime()) return previewQuickSendState;
+    return invoke<QuickSendState>("get_quick_send_open");
+  },
+
+  async closeQuickSend(revision: number): Promise<void> {
+    if (!isTauriRuntime()) {
+      if (previewQuickSendState.open && previewQuickSendState.revision === revision) {
+        previewQuickSendState = { revision: revision + 1, open: false };
+      }
+      return;
+    }
+    await invoke("close_quick_send", { revision });
+  },
+
+  async triggerQuickSend(): Promise<void> {
+    if (!isTauriRuntime()) {
+      previewQuickSendState = {
+        revision: previewQuickSendState.revision + 1,
+        open: !previewQuickSendState.open,
+      };
+      previewQuickSendListeners.forEach((cb) => cb(previewQuickSendState));
+      return;
+    }
+    await invoke("trigger_quick_send");
+  },
+
+  async setShortcutRecording(recording: boolean): Promise<void> {
+    if (isTauriRuntime()) await invoke("set_shortcut_recording", { recording });
+  },
+
+  async onPopupQuickSend(cb: (state: QuickSendState) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) {
+      previewQuickSendListeners.add(cb);
+      return () => {
+        previewQuickSendListeners.delete(cb);
+      };
+    }
+    return listen<QuickSendState>(EVENT_POPUP_QUICK_SEND, (event) => cb(event.payload));
   },
 
   async getPopupLayout(): Promise<PopupLayout> {
@@ -466,7 +651,7 @@ const baseApi = {
     return listen<PopupLayout>(EVENT_POPUP_LAYOUT, event => cb(normalizePopupLayout(event.payload)));
   },
 
-  async createReminder(input: CreateReminderInput): Promise<AppStateSnapshot> {
+  async createReminder(input: CreateReminderInput, expectedRecipient?: string): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const contact =
         mockState.contacts.find((c) => c.id === input.target_contact_id) ??
@@ -493,33 +678,44 @@ const baseApi = {
       });
       return emitPreviewState();
     }
-    return invoke<AppStateSnapshot>("create_reminder", { input });
+    return invoke<AppStateSnapshot>("create_reminder", { input, expectedRecipient });
   },
 
   async updateReminder(input: UpdateReminderInput): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const rem = mockState.reminders.find((r) => r.id === input.id);
       if (!rem) throw "提醒不存在";
+      return baseApi.patchReminder({ ...input, expected_target_contact_id: rem.target_contact_id });
+    }
+    return invoke<AppStateSnapshot>("update_reminder", { input });
+  },
+
+  async patchReminder(input: PatchReminderInput, expectedRecipient?: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const rem = mockState.reminders.find((r) => r.id === input.id);
+      if (!rem) throw "提醒不存在";
       if (rem.direction === "incoming") throw "对方设置的提醒不能修改";
-      const contact =
-        mockState.contacts.find((c) => c.id === input.target_contact_id) ??
-        mockState.contacts[0];
+      if (rem.target_contact_id !== input.expected_target_contact_id) throw "reminder_recipient_changed";
+      const contact = mockState.contacts.find(c => c.id === (input.target_contact_id ?? rem.target_contact_id));
+      if (!contact) throw "未找到对应的提醒对象";
+      const proposed = input.schedule ?? rem.schedule;
       const schedule: ScheduleRule =
-        input.schedule.type === "daily"
+        proposed.type === "daily"
           ? {
               type: "daily",
-              times: Array.from(new Set(input.schedule.times)).sort(),
+              times: Array.from(new Set(proposed.times)).sort(),
             }
-          : input.schedule;
+          : proposed;
+      const timingChanged = rem.target_contact_id !== contact.id || JSON.stringify(rem.schedule) !== JSON.stringify(schedule);
       Object.assign(rem, {
-        title: input.title.trim(),
+        title: input.title?.trim() ?? rem.title,
         target_contact_id: contact.id,
         target_name: contact.name,
         direction: contact.is_self ? "self_only" : "outgoing",
         schedule,
         updated_at_ms: Date.now(),
-        last_fired_slot: null,
-        snoozed_until_ms: null,
+        last_fired_slot: timingChanged ? null : rem.last_fired_slot,
+        snoozed_until_ms: timingChanged ? null : rem.snoozed_until_ms,
         next_trigger_label:
           schedule.type === "daily"
             ? `今天 ${schedule.times[0] ?? "11:00"}`
@@ -527,7 +723,7 @@ const baseApi = {
       });
       return emitPreviewState();
     }
-    return invoke<AppStateSnapshot>("update_reminder", { input });
+    return invoke<AppStateSnapshot>("patch_reminder", { input, expectedRecipient });
   },
 
   async toggleReminder(reminderId: string, enabled: boolean): Promise<AppStateSnapshot> {
@@ -555,12 +751,14 @@ const baseApi = {
     return invoke<AppStateSnapshot>("delete_history", { id });
   },
 
-  async sendInstantPing(input: SendInstantPingInput): Promise<AppStateSnapshot> {
+  async sendInstantPing(input: SendInstantPingInput, expectedRecipient?: string): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const contact =
         mockState.contacts.find((c) => c.id === input.target_contact_id) ??
         mockState.contacts[0];
       const now = Date.now();
+      const replyToMessage = input.reply_to_message?.trim() || null;
+      const replyToId = input.reply_to_id?.trim() || null;
       mockState.instant_pings.unshift({
         id: `preview-ping-${now}`,
         content: input.content.trim(),
@@ -572,6 +770,8 @@ const baseApi = {
         target_name: contact.name,
         direction: contact.is_self ? "self_only" : "outgoing",
         created_at_ms: now,
+        reply_to_id: replyToId,
+        reply_to_message: replyToMessage,
       });
       // 与 Rust 端一致：发出即时消息时写入一条「已发送」记录（ref_id = 消息 id）
       mockState.history.unshift({
@@ -583,11 +783,24 @@ const baseApi = {
         kind: "instant",
         status: "sent",
         timestamp_ms: now,
-        detail: `立即发送给 ${contact.name}`,
+        detail: replyToMessage ? `回复 ${contact.name}` : `立即发送给 ${contact.name}`,
       });
       return emitPreviewState();
     }
-    return invoke<AppStateSnapshot>("send_instant_ping", { input });
+    return invoke<AppStateSnapshot>("send_instant_ping", { input, expectedRecipient });
+  },
+
+  async sendQuickPing(input: SendInstantPingInput, revision: number, expectedRecipient?: string): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      if (!previewQuickSendState.open || previewQuickSendState.revision !== revision) {
+        throw "Quick send session is no longer open";
+      }
+      if (!canQuickSendTo(mockState.contacts.find((contact) => contact.id === input.target_contact_id))) {
+        throw "quick_send_recipient_unavailable";
+      }
+      return baseApi.sendInstantPing(input);
+    }
+    return invoke<AppStateSnapshot>("send_quick_ping", { input, revision, expectedRecipient });
   },
 
   async updateProfile(input: UpdateProfileInput): Promise<AppStateSnapshot> {
@@ -633,6 +846,21 @@ const baseApi = {
       return emitPreviewState();
     }
     return invoke<AppStateSnapshot>("upsert_contact", { input });
+  },
+
+  async patchContact(input: PatchContactInput): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const contact = mockState.contacts.find(c => c.id === input.id && !c.is_self);
+      if (!contact) throw "未找到对应的提醒对象";
+      if (input.name !== undefined) {
+        const name = input.name.trim();
+        contact.name_is_remark = Boolean(name);
+        contact.name = name || contact.peer_nickname?.name || "TA";
+      }
+      if (input.relation !== undefined) contact.relation = input.relation;
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("patch_contact", { input });
   },
 
   async deleteContact(contactId: string): Promise<AppStateSnapshot> {
@@ -734,6 +962,11 @@ const baseApi = {
     return invoke<AppStateSnapshot>("update_sync_settings", { settings });
   },
 
+  async getSyncSettings(): Promise<SyncSettings> {
+    if (!isTauriRuntime()) return structuredClone(mockState.sync_settings);
+    return invoke<SyncSettings>("get_sync_settings");
+  },
+
   async setAutostartEnabled(enabled: boolean): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       mockState.autostart_enabled = enabled;
@@ -760,6 +993,7 @@ const baseApi = {
           String(preferences.auto_expand_popup)
         );
         window.localStorage.setItem(PREVIEW_LANGUAGE_KEY, preferences.language);
+        window.localStorage.setItem(PREVIEW_SHORTCUT_KEY, preferences.quick_send_shortcut ?? "");
       } catch {
         // ignore storage errors
       }
@@ -882,6 +1116,36 @@ const baseApi = {
     return invoke<AppStateSnapshot>("snooze_popup", { minutes, expected: expected ?? null });
   },
 
+  async replyPopup(content: string, expected?: NotificationRef): Promise<AppStateSnapshot> {
+    if (!isTauriRuntime()) {
+      const trimmed = content.trim();
+      if (!trimmed) throw "请输入想说的话";
+      const current = mockState.active_popup ?? buildPreviewPopupFromHash();
+      const orig = current.message.replace(/\s+/g, " ").trim().slice(0, 200);
+      const now = Date.now();
+      const replyPayload: PopupPayload = {
+        id: `preview-reply-${now}`,
+        source_kind: "instant_ping",
+        header_label: orig ? `回复 ${orig}` : `来自 ${mockState.profile.display_name}`,
+        reply_to_message: orig || null,
+        message: trimmed,
+        avatar_id: mockState.profile.avatar_id,
+        custom_avatar_url: mockState.profile.custom_avatar_url ?? null,
+        sender_name: mockState.profile.display_name,
+        created_at_ms: now,
+        is_snooze_followup: false,
+        origin_contact_id: "self",
+        auto_expand: true,
+        is_preview: true,
+        queued_remaining: previewPopupQueue.length,
+      };
+      mockState.active_popup = replyPayload;
+      previewPopupTriggerListeners.forEach((cb) => cb(replyPayload));
+      return emitPreviewState();
+    }
+    return invoke<AppStateSnapshot>("reply_popup", { content, expected: expected ?? null });
+  },
+
   async setPopoverPinned(pinned: boolean): Promise<void> {
     if (!isTauriRuntime()) return;
     await invoke("set_popover_pinned", { pinned });
@@ -904,7 +1168,7 @@ const baseApi = {
         previewStateListeners.delete(cb);
       };
     }
-    return listen<AppStateSnapshot>(EVENT_STATE_CHANGED, (event) => cb(event.payload));
+    return listen<AppStateSnapshot>(EVENT_STATE_CHANGED, (event) => cb(readPairingFlags(event.payload)));
   },
 
   async onPopupTriggered(cb: (payload: PopupPayload) => void): Promise<UnlistenFn> {

@@ -33,7 +33,7 @@ async fn friend_request_reaches_an_offline_receiver_and_approval_pairs_both_side
     wait("requester sees the approval",||a.service.get_snapshot().contacts.iter().any(|c|c.id==id&&c.pending_request.is_none()&&c.avatar_synced)).await;
     wait("approval notice",||a.service.get_active_popup().map_or(false,|p|p.source_kind==PopupSourceKind::ContactAccepted)).await;
     a.service.acknowledge_popup().unwrap();
-    a.service.send_instant_ping(SendInstantPingInput{content:"配对成功".into(),target_contact_id:id}).unwrap();
+    a.service.send_instant_ping(SendInstantPingInput{content:"配对成功".into(),target_contact_id:id,..Default::default()}).unwrap();
     wait("message over the new pairing",||b.service.get_active_popup().map_or(false,|p|p.message=="配对成功")).await;
     assert!(b.service.get_snapshot().contact_requests.is_empty());
     assert!(dir.starts_with(std::env::temp_dir()));let _=std::fs::remove_dir_all(&dir);
@@ -143,7 +143,7 @@ async fn offline_sender_receives_one_bound_approval_after_receiver_restart(){
     b.service.update_profile(UpdateProfileInput{display_name:"B restarted".into(),avatar_id:"cat_peach".into(),custom_avatar_url:None}).unwrap();
     wait("new profile reaches A after reconnect",||a.service.get_snapshot().contacts.iter().any(|c|c.id==contact.id&&c.avatar_id=="cat_peach")).await;
     assert!(a.service.get_active_popup().is_none(),"replayed approval must not show a second notice");
-    a.service.send_instant_ping(SendInstantPingInput{content:"Message after approval restart".into(),target_contact_id:contact.id}).unwrap();
+    a.service.send_instant_ping(SendInstantPingInput{content:"Message after approval restart".into(),target_contact_id:contact.id,..Default::default()}).unwrap();
     wait("message over the restored pairing",||b.service.get_active_popup().map_or(false,|p|p.message=="Message after approval restart")).await;
     let mut approvals=0;
     while let Ok(event)=events.try_recv(){if let ServiceEvent::PopupTriggered(p)=event {if p.source_kind==PopupSourceKind::ContactAccepted {approvals+=1;}}}

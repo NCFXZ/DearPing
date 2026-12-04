@@ -291,6 +291,7 @@ async fn run_mqtt_supervisor(
                                         continue;
                                     }
                                     let (state_filter, live_filter) = if room.contact_id == DEVICE_ROOM_CONTACT {
+                                        filters.push(SubscribeFilter::new(format!("{TOPIC_PREFIX}/{room_id}/device-control/+"), QoS::AtLeastOnce));
                                         (format!("{TOPIC_PREFIX}/{room_id}/devices/+"), format!("{TOPIC_PREFIX}/{room_id}/barrier/{my_device_id}"))
                                     } else {
                                         (format!("{TOPIC_PREFIX}/{room_id}/unpair/+"), format!("{TOPIC_PREFIX}/{room_id}/contact-barrier/{my_device_id}"))
@@ -435,11 +436,10 @@ async fn run_mqtt_supervisor(
                 });
             }
             MqttCmd::PublishState { room, snapshot } => {
-                state_cache.lock().unwrap().insert(room.room_id.clone(), snapshot.clone());
+                let previous = state_cache.lock().unwrap().insert(room.room_id.clone(), snapshot.clone());
                 if let Some(active) = &session {
                     if !active.contacts_allowed.load(Ordering::SeqCst) || !active.contact_started.lock().unwrap().contains(&room.room_id) || !active.rooms.iter().any(|r| normal_contact(r) && r.room_id == room.room_id) { continue; }
-                    publish_encrypted_state(&active.client, &active.device_id, &room, &snapshot)
-                        .await;
+                    publish_contact_state(&active.client, &active.device_id, &room, &snapshot, previous.as_ref()).await;
                 }
             }
             MqttCmd::PublishDevices { room, snapshot } => {
@@ -506,9 +506,39 @@ async fn activate_ready_contacts(active:&ActiveSession, cache:&Arc<Mutex<HashMap
     for room in active.rooms.iter().filter(|r| normal_contact(r)) {
         if !active.contact_authorized.lock().unwrap().contains(&room.room_id) || !active.contact_started.lock().unwrap().insert(room.room_id.clone()) { continue; }
         let _=active.client.subscribe(format!("{TOPIC_PREFIX}/{}/state/+",room.room_id),QoS::AtLeastOnce).await;
+        let _=active.client.subscribe(format!("{TOPIC_PREFIX}/{}/backlog/+",room.room_id),QoS::AtLeastOnce).await;
         let _=active.client.subscribe(format!("{TOPIC_PREFIX}/{}/live/+",room.room_id),QoS::AtLeastOnce).await;
         let cached=cache.lock().unwrap().get(&room.room_id).cloned();
-        if let Some(snapshot)=cached { publish_encrypted_state(&active.client,&active.device_id,room,&snapshot).await; }
+        if let Some(snapshot)=cached { publish_contact_state(&active.client,&active.device_id,room,&snapshot,None).await; }
+    }
+}
+
+async fn publish_contact_state(
+    client: &AsyncClient, device_id: &str, room: &RoomSubscription, snapshot: &WireStateSnapshot, previous: Option<&WireStateSnapshot>,
+) {
+    publish_encrypted_state(client, device_id, room, snapshot).await;
+    let previous_pages = previous.map_or(&[][..], |state| state.backlog_pages.as_slice());
+    let mut page = WireStateSnapshot {
+        sender_user_id: snapshot.sender_user_id.clone(), contact_approval: snapshot.contact_approval.clone(),
+        notification_receipts: vec![], reminder_versions: Default::default(), deleted_reminders: Default::default(),
+        sender_device_id: snapshot.sender_device_id.clone(), sender_name: snapshot.sender_name.clone(),
+        sender_avatar_id: snapshot.sender_avatar_id.clone(), sender_custom_avatar_url: snapshot.sender_custom_avatar_url.clone(),
+        sender_animated_avatar_url: snapshot.sender_animated_avatar_url.clone(), sender_dnd_enabled: snapshot.sender_dnd_enabled,
+        reminders: vec![], recent_pings: vec![], updated_at_ms: snapshot.updated_at_ms,
+        backlog_pages: vec![], backlog_only: false,
+    };
+    for index in 0..snapshot.backlog_pages.len().max(previous_pages.len()) {
+        let pings = snapshot.backlog_pages.get(index).map_or(&[][..], Vec::as_slice);
+        if previous_pages.get(index).is_some_and(|old| old.as_slice() == pings) { continue; }
+        let sender_page = format!("{device_id}.{index}");
+        if pings.is_empty() {
+            let topic = format!("{TOPIC_PREFIX}/{}/backlog/{sender_page}", room.room_id);
+            let _ = client.publish(topic, QoS::AtLeastOnce, true, Vec::new()).await;
+        } else {
+            page.recent_pings.clear();
+            page.recent_pings.extend_from_slice(pings);
+            publish_json(client, room, &sender_page, "backlog", true, &page).await;
+        }
     }
 }
 
@@ -516,8 +546,15 @@ async fn publish_device_hello(client: &AsyncClient, device_id: &str, room: &Room
     let mut hello = snapshot.clone();
     hello.records.clear();
     hello.animated_avatars.clear();
+    hello.static_avatars.clear();
+    hello.reminder_scope_tombstones.clear();
     hello.membership_only = true;
-    publish_device_snapshot(client, device_id, room, &hello).await;
+    publish_json(client, room, device_id, "device-control", true, &hello).await;
+    // Legacy peers listen only on the data topic. Let connected ones hear
+    // enrollment and revocations without displacing its retained records.
+    if snapshot.membership_only || !snapshot.removed_members.is_empty() || !snapshot.revoked_pairings.is_empty() {
+        publish_json(client, room, device_id, "devices", false, &hello).await;
+    }
 }
 
 async fn publish_json<T: serde::Serialize>(client: &AsyncClient, room: &RoomSubscription, device_id: &str, channel: &str, retained: bool, value: &T) {
@@ -612,9 +649,9 @@ fn handle_incoming_publish(
     };
 
     match channel {
-        "devices" if room.contact_id == DEVICE_ROOM_CONTACT => {
+        "devices" | "device-control" if room.contact_id == DEVICE_ROOM_CONTACT => {
             if let Ok(snapshot) = serde_json::from_slice::<DeviceWireSnapshot>(&plaintext) {
-                if snapshot.device_id == sender_device_id {
+                if snapshot.device_id == sender_device_id && (channel == "devices" || snapshot.membership_only) {
                     let _ = inbound_tx.send(SyncInbound::DeviceSnapshot(snapshot));
                 }
             }
@@ -635,6 +672,17 @@ fn handle_incoming_publish(
                     contact_id: room.contact_id.clone(),
                     room_id: room_id.to_string(),
                     snapshot,
+                });
+            }
+        }
+        "backlog" if normal_contact(room) => {
+            let Some((sender, index)) = sender_device_id.rsplit_once('.') else { return; };
+            if sender == my_device_id || index.parse::<u64>().is_err() { return; }
+            if let Ok(mut snapshot) = serde_json::from_slice::<WireStateSnapshot>(&plaintext) {
+                if snapshot.sender_device_id != sender || snapshot.recent_pings.is_empty() || snapshot.recent_pings.len() > 30 { return; }
+                snapshot.backlog_only = true;
+                let _ = inbound_tx.send(SyncInbound::StateSnapshot {
+                    contact_id: room.contact_id.clone(), room_id: room_id.to_string(), snapshot,
                 });
             }
         }

@@ -41,6 +41,7 @@ interface RemindersViewProps {
   onDeleteReminder: (id: string) => Promise<void>;
   onEditReminder: (id: string) => void;
   onResendPing: (historyId: string) => void;
+  onReplyHistory: (historyId: string) => void;
   onDeleteHistory: (id: string) => Promise<void>;
 }
 
@@ -57,6 +58,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   onDeleteReminder,
   onEditReminder,
   onResendPing,
+  onReplyHistory,
   onDeleteHistory,
 }) => {
   const { t, localizeNextTrigger, localizeError } = useI18n();
@@ -299,9 +301,11 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
           key="history"
           history={history}
           instantPings={instantPings}
+          reminders={reminders}
           contacts={contacts}
           tabSlideClass={tabSlideClass}
           onResendPing={onResendPing}
+          onReplyHistory={onReplyHistory}
           onDeleteHistory={onDeleteHistory}
         />
       ) : (

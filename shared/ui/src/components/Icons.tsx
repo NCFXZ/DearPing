@@ -118,3 +118,17 @@ export const IconMoon: React.FC<IconProps> = (p) => (
     <path d="M8 1a7 7 0 1 1-6.46 9.7A.5.5 0 0 1 2 10a6 6 0 0 0 5.53-8.3A.5.5 0 0 1 8 1" />
   </FluentSvg>
 );
+
+/** Fluent: arrow_reply_16_regular */
+export const IconReply: React.FC<IconProps> = (p) => (
+  <FluentSvg {...p}>
+    <path d="M5.65 2.65L2.15 6.15a.5.5 0 0 0 0 .7l3.5 3.5a.5.5 0 0 0 .7-.7L3.71 7H9.5A3.5 3.5 0 0 1 13 10.5v2a.5.5 0 0 0 1 0v-2A4.5 4.5 0 0 0 9.5 6H3.71l2.64-2.65a.5.5 0 0 0-.7-.7Z" />
+  </FluentSvg>
+);
+
+/** Fluent: send_16_filled */
+export const IconSend: React.FC<IconProps> = (p) => (
+  <FluentSvg {...p}>
+    <path d="M1.72 2.05a.75.75 0 0 1 .81-.08l11.9 5.36a.75.75 0 0 1 0 1.34l-11.9 5.36a.75.75 0 0 1-1.03-.88L2.88 8.8a.5.5 0 0 1 .42-.35l5.45-.45-5.45-.45a.5.5 0 0 1-.42-.35L1.5 2.85a.75.75 0 0 1 .22-.8Z" />
+  </FluentSvg>
+);

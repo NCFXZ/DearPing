@@ -22,6 +22,7 @@ export interface AppPreferences {
   auto_expand_popup: boolean;
   hide_popup_when_screen_sharing: boolean;
   auto_download_updates: boolean;
+  quick_send_shortcut: string;
 }
 
 export type UpdateState =
@@ -67,6 +68,8 @@ export interface Contact {
   avatar_id: string;
   custom_avatar_url?: string | null;
   pairing_secret: string;
+  /** Pairing eligibility from snapshots that omit room secrets. */
+  is_paired?: boolean;
   is_self: boolean;
   remote_dnd_enabled: boolean;
   avatar_synced: boolean;
@@ -130,6 +133,8 @@ export interface InstantPing {
   created_at_ms: number;
   acknowledged_at_ms?: number | null;
   snoozed_until_ms?: number | null;
+  reply_to_id?: string | null;
+  reply_to_message?: string | null;
 }
 
 export type HistoryKind = "daily" | "once" | "instant";
@@ -196,6 +201,8 @@ export interface PopupPayload {
   is_daily_reminder?: boolean;
   /** 好友请求通知：请求的关系 */
   relation?: RelationKind | null;
+  /** 回复原消息内容（若本条为回复） */
+  reply_to_message?: string | null;
 }
 
 export interface SyncSettings {
@@ -225,6 +232,9 @@ export interface AppStateSnapshot {
   device_sync: DeviceSyncView;
   profile: UserProfile;
   contacts: Contact[];
+  /** Present on snapshots that withhold room secrets. */
+  paired_contact_ids?: string[];
+  recipient_tokens?: Record<string, string>;
   reminders: ReminderView[];
   instant_pings: InstantPing[];
   history: HistoryEntry[];
@@ -266,9 +276,19 @@ export interface UpdateReminderInput {
   schedule: ScheduleRule;
 }
 
+export interface PatchReminderInput {
+  id: string;
+  expected_target_contact_id: string;
+  title?: string;
+  target_contact_id?: string;
+  schedule?: ScheduleRule;
+}
+
 export interface SendInstantPingInput {
   content: string;
   target_contact_id: string;
+  reply_to_id?: string | null;
+  reply_to_message?: string | null;
 }
 
 export interface UpsertContactInput {
@@ -278,6 +298,12 @@ export interface UpsertContactInput {
   avatar_id: string;
   custom_avatar_url?: string | null;
   pairing_secret: string;
+}
+
+export interface PatchContactInput {
+  id: string;
+  name?: string;
+  relation?: RelationKind;
 }
 
 export interface UpdateProfileInput {
@@ -314,4 +340,6 @@ export interface SystemAppearance {
   screen_share_suppression_supported?: boolean;
   /** A bare macOS debug executable cannot register a bundle as a login item. */
   autostart_supported?: boolean;
+  /** Whether the native host supports registering a system-wide quick-send shortcut. */
+  global_shortcut_supported?: boolean;
 }

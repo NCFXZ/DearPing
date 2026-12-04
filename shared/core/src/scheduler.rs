@@ -42,6 +42,25 @@ pub fn normalize_schedule_rule(rule: ScheduleRule) -> Result<ScheduleRule, Strin
     }
 }
 
+pub(crate) fn validate_future_once(schedule: &ScheduleRule, now: NaiveDateTime) -> Result<(), String> {
+    if let ScheduleRule::Once { date, time } = schedule {
+        let target = NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M")
+            .map_err(|_| "请选择有效的提醒时间")?;
+        if target.checked_add_signed(Duration::minutes(1)).is_some_and(|end| end <= now) {
+            return Err("once_time_in_past".into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn schedule_contains_occurrence(schedule: &ScheduleRule, occurrence: &str) -> bool {
+    let Some((day, time)) = occurrence.split_once(' ') else { return false; };
+    match schedule {
+        ScheduleRule::Once { date, time: scheduled } => day == date && time == scheduled,
+        ScheduleRule::Daily { times } => times.iter().any(|scheduled| scheduled == time),
+    }
+}
+
 /// Computes the next upcoming local datetime for a reminder given `now`.
 pub fn next_trigger_local(
     reminder: &Reminder,
@@ -183,6 +202,11 @@ pub fn check_reminder_due(
         }
     }
 
+    check_reminder_slot_due(reminder, now_local, now_ms)
+}
+
+pub(crate) fn check_reminder_slot_due(reminder: &Reminder, now_local: NaiveDateTime, now_ms: i64) -> Option<DueTrigger> {
+    if !reminder.enabled || reminder.direction == MessageDirection::Outgoing { return None; }
     let today_str = now_local.format("%Y-%m-%d").to_string();
     let hm_str = now_local.format("%H:%M").to_string();
     let current_slot = format!("{today_str} {hm_str}");

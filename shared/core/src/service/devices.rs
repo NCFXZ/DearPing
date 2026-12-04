@@ -2,6 +2,7 @@ use super::*;
 use crate::device_sync::{self, DeviceWireSnapshot, LinkedDevice, NotificationReceipt, ReceiptStatus};
 use crate::storage::StorageError;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 impl DearPingService {
     pub(super) fn save_inner(&self, inner: &mut InnerState) -> Result<(), StorageError> {
@@ -84,7 +85,6 @@ impl DearPingService {
             inner.devices_ready = false;
             inner.device_barrier = false;
             inner.device_received.clear();
-            inner.device_data_received.clear();
             inner.device_pending_snapshots.clear();
             inner.device_membership_confirmed = false;
             defer_active_popup(&mut inner);
@@ -118,7 +118,6 @@ impl DearPingService {
             inner.devices_ready = false;
             inner.device_barrier = false;
             inner.device_received.clear();
-            inner.device_data_received.clear();
             inner.device_pending_snapshots.clear();
             inner.device_membership_confirmed = false;
             // Still perform the transport preflight for a group containing
@@ -158,7 +157,6 @@ impl DearPingService {
             }
             if let Err(error) = self.save_inner(&mut inner) { inner.persisted = checkpoint; return Err(error.to_string()); }
             inner.device_received.remove(&device_id);
-            inner.device_data_received.remove(&device_id);
             inner.device_pending_snapshots.remove(&device_id);
             refresh_device_readiness(&mut inner);
             build_snapshot(&inner)
@@ -179,14 +177,14 @@ impl DearPingService {
             (next, dismissed, build_snapshot(&inner), rooms_changed, dnd_changed)
         };
         if rooms_changed { self.reconfigure_sync_transport(); }
-        if rooms_changed || dnd_changed { self.publish_all_room_states(); }
+        if rooms_changed || dnd_changed || snapshot.device_sync.ready { self.publish_all_room_states(); }
         if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         if let Some(next) = next { let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next)); }
         self.emit_state_changed(snapshot);
     }
 
     pub(super) fn handle_device_snapshot(&self, snapshot: DeviceWireSnapshot) {
-        let (next, dismissed, app, rooms_changed, dnd_changed) = {
+        let (next, dismissed, app, rooms_changed, publish_rooms) = {
             let mut inner = self.inner.lock().unwrap();
             if snapshot.user_id != inner.persisted.device_sync.user_id || snapshot.device_id == inner.persisted.profile.device_id || inner.persisted.device_sync.removed_members.contains_key(&snapshot.device_id) { return; }
             let checkpoint = inner.clone();
@@ -199,7 +197,6 @@ impl DearPingService {
                 inner.device_membership_confirmed = false;
                 inner.device_pending_snapshots.clear();
                 inner.device_received.clear();
-                inner.device_data_received.clear();
                 inner.active_popup = None;
                 inner.persisted.pending_popups.clear();
                 inner.persisted.open_notification = None;
@@ -207,12 +204,11 @@ impl DearPingService {
                 (None, true, build_snapshot(&inner), true, false)
             } else {
                 let was_ready = inner.devices_ready;
-                if snapshot.members.iter().any(|m| m.id == inner.persisted.profile.device_id) && snapshot.records.iter().any(|r| matches!(r.value, Some(device_sync::DeviceValue::Profile(_)))) {
+                if !snapshot.membership_only && snapshot.members.iter().any(|m| m.id == inner.persisted.profile.device_id) && snapshot.records.iter().any(|r| matches!(r.value, Some(device_sync::DeviceValue::Profile(_)))) {
                     inner.device_membership_confirmed = true;
                 }
                 inner.device_received.insert(sender.clone());
-                if snapshot.membership_only { inner.device_data_received.remove(&sender); }
-                else { inner.device_data_received.insert(sender.clone()); inner.device_pending_snapshots.insert(sender, snapshot); }
+                if !snapshot.membership_only { inner.device_pending_snapshots.insert(sender, snapshot); }
                 refresh_device_readiness(&mut inner);
                 let paused = was_ready && !inner.devices_ready;
                 if paused { defer_active_popup(&mut inner); }
@@ -238,11 +234,11 @@ impl DearPingService {
                     }
                     return;
                 }
-                (next, dismissed || paused, build_snapshot(&inner), rooms_changed || rooms_before!=contact_rooms(&inner.persisted), dnd_changed)
+                (next, dismissed || paused, build_snapshot(&inner), rooms_changed || rooms_before!=contact_rooms(&inner.persisted), dnd_changed || (!was_ready && inner.devices_ready))
             }
         };
         if rooms_changed { self.reconfigure_sync_transport(); }
-        if rooms_changed || dnd_changed { self.publish_all_room_states(); }
+        if rooms_changed || publish_rooms { self.publish_all_room_states(); }
         if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         if let Some(next) = next { let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next)); }
         self.emit_state_changed(app);
@@ -288,7 +284,10 @@ pub(super) fn own_contact_event(inner: &InnerState, event: &WireLiveEvent) -> bo
 }
 
 fn refresh_device_readiness(inner: &mut InnerState) {
-    inner.devices_ready = membership_ready(inner) && inner.persisted.device_sync.members.keys().all(|id| *id == inner.persisted.profile.device_id || inner.device_data_received.contains(id));
+    // The broker echo follows both retained subscriptions. Apply any available
+    // snapshots before presenting notifications, even when a legacy peer's last
+    // retained packet was only a membership hello.
+    inner.devices_ready = membership_ready(inner);
 }
 
 fn membership_ready(inner: &InnerState) -> bool {
@@ -338,28 +337,64 @@ pub(super) fn remember_snooze_delivery(state: &mut PersistedState, popup: &Popup
     }
 }
 
+fn is_outgoing_popup(state: &PersistedState, popup: &PopupPayload) -> bool {
+    if popup.is_preview { return false; }
+    match popup.source_kind {
+        PopupSourceKind::InstantPing => state.instant_pings.iter().any(|ping| ping.id == popup.id && ping.direction == MessageDirection::Outgoing),
+        PopupSourceKind::ScheduledReminder => state.reminders.iter().any(|reminder| reminder.id == popup.id && reminder.direction == MessageDirection::Outgoing),
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => false,
+    }
+}
+
+pub(super) fn clear_outgoing_snoozes(state: &mut PersistedState) {
+    for ping in state.instant_pings.iter_mut().filter(|ping| ping.direction == MessageDirection::Outgoing) {
+        ping.snoozed_until_ms = None;
+    }
+    for reminder in state.reminders.iter_mut().filter(|reminder| reminder.direction == MessageDirection::Outgoing) {
+        reminder.snoozed_until_ms = None;
+    }
+    let mut pending = std::mem::take(&mut state.pending_popups);
+    pending.retain(|popup| !is_outgoing_popup(state, popup));
+    state.pending_popups = pending;
+}
+
 /// Applies receipts before message replay, scheduler ticks, or queue promotion.
 pub(super) fn reconcile_receipts(inner: &mut InnerState, now_ms: i64) -> bool {
     super::contact_requests::prune_handled_requests(&mut inner.persisted);
-    for receipt in inner.persisted.notification_receipts.clone() {
+    clear_outgoing_snoozes(&mut inner.persisted);
+    let state = &mut inner.persisted;
+    let pings: HashMap<_, _> = state.instant_pings.iter().enumerate().map(|(index, p)| (p.id.clone(), index)).collect();
+    let reminders: HashMap<_, _> = state.reminders.iter().enumerate().map(|(index, r)| (r.id.clone(), index)).collect();
+    for reminder in &mut state.reminders { reminder.snoozed_until_ms = None; }
+    for receipt in &state.notification_receipts {
         let ack = receipt.status == ReceiptStatus::Acknowledged;
         let key = device_sync::receipt_key(&receipt.source_kind, &receipt.ref_id, receipt.occurrence_key.as_deref());
-        let until = receipt.snoozed_until_ms.filter(|until| inner.persisted.delivered_snoozes.get(&key) != Some(until));
+        let until = receipt.snoozed_until_ms.filter(|until| state.delivered_snoozes.get(&key) != Some(until));
         match receipt.source_kind {
             PopupSourceKind::InstantPing => {
-                if let Some(p) = inner.persisted.instant_pings.iter_mut().find(|p| p.id == receipt.ref_id) {
-                    if ack { p.acknowledged_at_ms = Some(receipt.timestamp_ms); p.snoozed_until_ms = None; }
-                    else if p.acknowledged_at_ms.is_none() { p.snoozed_until_ms = until; }
+                if let Some(index) = pings.get(&receipt.ref_id) {
+                    let p = &mut state.instant_pings[*index];
+                    if ack {
+                        p.acknowledged_at_ms = Some(receipt.timestamp_ms);
+                        p.snoozed_until_ms = None;
+                        state.deferred_overflow_pings.remove(&receipt.ref_id);
+                    }
+                    else if p.direction != MessageDirection::Outgoing && p.acknowledged_at_ms.is_none() { p.snoozed_until_ms = until; }
                 }
             }
             PopupSourceKind::ScheduledReminder => {
-                if let Some(r) = inner.persisted.reminders.iter_mut().find(|r| r.id == receipt.ref_id) {
+                if let Some(index) = reminders.get(&receipt.ref_id) {
+                    let r = &mut state.reminders[*index];
+                    if !ack && r.direction == MessageDirection::Outgoing { continue; }
                     if let Some(slot) = &receipt.occurrence_key {
+                        if !schedule_contains_occurrence(&r.schedule, slot) { continue; }
                         if r.last_fired_slot.as_ref().map_or(true, |old| slot >= old) {
                             r.last_fired_slot = Some(slot.clone());
-                            r.snoozed_until_ms = if ack { None } else { until };
-                            if matches!(r.schedule, ScheduleRule::Once { .. }) { r.enabled = false; }
                         }
+                        if let Some(until) = until.filter(|_| !ack) {
+                            r.snoozed_until_ms = Some(r.snoozed_until_ms.map_or(until, |old| old.min(until)));
+                        }
+                        if matches!(r.schedule, ScheduleRule::Once { .. }) { r.enabled = false; }
                     }
                 }
             }
@@ -368,17 +403,56 @@ pub(super) fn reconcile_receipts(inner: &mut InnerState, now_ms: i64) -> bool {
         }
     }
     // A request accepted / ignored on another computer, or withdrawn, closes its notice here.
-    let stale = |state: &PersistedState, p: &PopupPayload| receipt_blocks(state, p, now_ms) ||
-        (p.source_kind == PopupSourceKind::ContactRequest && !state.contact_requests.iter().any(|r| r.id == p.id));
-    let dismissed = inner.active_popup.as_ref().map_or(false, |p| stale(&inner.persisted, p));
+    let blocked: HashSet<_> = state.notification_receipts.iter()
+        .filter(|receipt| receipt.status == ReceiptStatus::Acknowledged || receipt.snoozed_until_ms.is_some_and(|until| until > now_ms))
+        .map(|receipt| device_sync::receipt_key(&receipt.source_kind, &receipt.ref_id, receipt.occurrence_key.as_deref())).collect();
+    let stale = |state: &PersistedState, popup: &PopupPayload| {
+        if popup.is_preview { return false; }
+        if blocked.contains(&device_sync::popup_key(popup)) { return true; }
+        match popup.source_kind {
+            PopupSourceKind::ContactRequest => !state.contact_requests.iter().any(|request| request.id == popup.id),
+            PopupSourceKind::ScheduledReminder => reminders.get(&popup.id).map_or(true, |index| {
+                let reminder = &state.reminders[*index];
+                popup.occurrence_key.as_deref().is_some_and(|slot| !schedule_contains_occurrence(&reminder.schedule, slot))
+            }),
+            _ => false,
+        }
+    };
+    let dismissed = inner.active_popup.as_ref().is_some_and(|p| is_outgoing_popup(&inner.persisted, p) || stale(&inner.persisted, p));
     if dismissed { inner.active_popup = None; }
     let state = &inner.persisted;
-    let keep: Vec<_> = state.pending_popups.iter().filter(|p| !stale(state, p) &&
-        (p.source_kind != PopupSourceKind::ScheduledReminder || state.reminders.iter().any(|r| r.id == p.id)))
-        .cloned().collect();
+    let keep: Vec<_> = state.pending_popups.iter().filter(|popup| !stale(state, popup)).cloned().collect();
     inner.persisted.pending_popups = keep;
-    if let Some(active) = inner.active_popup.as_mut() { active.queued_remaining = inner.persisted.pending_popups.len(); }
+    if let Some(active) = inner.active_popup.as_mut() { active.queued_remaining = pending_popup_count(&inner.persisted); }
     dismissed
+}
+
+pub(super) fn due_reminder_snoozes(inner: &InnerState, now_ms: i64) -> Vec<PopupPayload> {
+    let state = &inner.persisted;
+    let mut ready = state.notification_receipts.iter().filter(|receipt| receipt.source_kind == PopupSourceKind::ScheduledReminder
+        && receipt.status == ReceiptStatus::Snoozed && receipt.snoozed_until_ms.is_some_and(|until| until <= now_ms)).peekable();
+    if ready.peek().is_none() { return Vec::new(); }
+    let reminders: HashMap<_, _> = state.reminders.iter().map(|reminder| (reminder.id.as_str(), reminder)).collect();
+    let presented: HashSet<_> = inner.active_popup.iter().chain(state.pending_popups.iter())
+        .filter(|popup| !popup.is_preview && popup.source_kind == PopupSourceKind::ScheduledReminder)
+        .map(device_sync::popup_key).collect();
+    ready.filter_map(|receipt| {
+        let reminder = reminders.get(receipt.ref_id.as_str())?;
+        let slot = receipt.occurrence_key.as_deref()?;
+        let is_daily = matches!(reminder.schedule, ScheduleRule::Daily { .. });
+        if reminder.direction == MessageDirection::Outgoing || (is_daily && !reminder.enabled)
+            || !schedule_contains_occurrence(&reminder.schedule, slot) { return None; }
+        let key = device_sync::receipt_key(&receipt.source_kind, &receipt.ref_id, Some(slot));
+        if presented.contains(&key) || state.delivered_snoozes.get(&key) == receipt.snoozed_until_ms.as_ref() { return None; }
+        Some(PopupPayload {
+            id: reminder.id.clone(), occurrence_key: Some(slot.into()), source_kind: PopupSourceKind::ScheduledReminder,
+            header_label: "定时提醒 · 稍后提醒".into(), message: reminder.title.clone(), avatar_id: reminder.sender_avatar_id.clone(),
+            custom_avatar_url: reminder.sender_custom_avatar_url.clone(), sender_name: reminder.sender_name.clone(),
+            created_at_ms: now_ms, is_snooze_followup: true, origin_contact_id: Some(reminder.target_contact_id.clone()),
+            auto_expand: state.preferences.auto_expand_popup, is_preview: false, is_default_preview: false,
+            queued_remaining: 0, is_daily_reminder: is_daily, relation: None, reply_to_message: None,
+        })
+    }).collect()
 }
 
 pub(super) fn recover_unread_pings(inner: &mut InnerState) {
@@ -387,19 +461,57 @@ pub(super) fn recover_unread_pings(inner: &mut InnerState) {
     unread.sort_by_key(|p| p.created_at_ms);
     for p in unread {
         inner.persisted.seen_remote_ping_ids.push(p.id.clone());
-        let popup = PopupPayload {
-            id: p.id, occurrence_key: None, source_kind: PopupSourceKind::InstantPing,
-            header_label: format!("来自 {}", p.sender_name), message: p.content, avatar_id: p.sender_avatar_id,
-            custom_avatar_url: p.sender_custom_avatar_url, sender_name: p.sender_name, created_at_ms: p.created_at_ms,
-            is_snooze_followup: false, origin_contact_id: Some(p.target_contact_id), auto_expand: inner.persisted.preferences.auto_expand_popup,
-            is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: None,
-        };
+        let popup = popup_for_unread_ping(&p, inner.persisted.preferences.auto_expand_popup);
         // Recovery is queued first, then promoted only after the subscription/receipt barrier.
         if !receipt_blocks(&inner.persisted, &popup, Utc::now().timestamp_millis()) &&
             !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == device_sync::popup_key(&popup)) &&
             !inner.active_popup.as_ref().map_or(false, |p| device_sync::popup_key(p) == device_sync::popup_key(&popup)) {
-            inner.persisted.pending_popups.push(popup);
+            if inner.persisted.pending_popups.len() < MAX_PENDING_POPUPS {
+                inner.persisted.deferred_overflow_pings.remove(&p.id);
+                inner.persisted.pending_popups.push(popup);
+            } else {
+                inner.persisted.deferred_overflow_pings.insert(p.id);
+            }
         }
+    }
+}
+
+fn popup_for_unread_ping(ping: &InstantPing, auto_expand: bool) -> PopupPayload {
+    PopupPayload {
+        id: ping.id.clone(), occurrence_key: None, source_kind: PopupSourceKind::InstantPing,
+        header_label: popup_header_for_ping(&ping.sender_name, ping.reply_to_message.as_deref(), false),
+        message: ping.content.clone(), avatar_id: ping.sender_avatar_id.clone(), custom_avatar_url: ping.sender_custom_avatar_url.clone(),
+        sender_name: ping.sender_name.clone(), created_at_ms: ping.created_at_ms,
+        is_snooze_followup: false, origin_contact_id: Some(ping.target_contact_id.clone()), auto_expand,
+        is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: None,
+        reply_to_message: ping.reply_to_message.clone(),
+    }
+}
+
+pub(super) fn next_overflow_ping(inner: &InnerState, now_ms: i64) -> Option<PopupPayload> {
+    let state = &inner.persisted;
+    if state.deferred_overflow_pings.is_empty() { return None; }
+    state.instant_pings.iter().rev().filter(|ping| {
+        ping.direction != MessageDirection::Outgoing && ping.acknowledged_at_ms.is_none()
+            && state.deferred_overflow_pings.contains(&ping.id) && state.contacts.iter().any(|contact| contact.id == ping.target_contact_id)
+    }).find_map(|ping| {
+        let mut popup = popup_for_unread_ping(ping, state.preferences.auto_expand_popup);
+        if !can_present_popup(inner, &popup) || receipt_blocks(state, &popup, now_ms) { return None; }
+        if device_sync::find_receipt(state, &popup).and_then(|receipt| receipt.snoozed_until_ms).is_some() {
+            popup.is_snooze_followup = true;
+            popup.header_label = popup_header_for_ping(&popup.sender_name, popup.reply_to_message.as_deref(), true);
+        }
+        Some(popup)
+    })
+}
+
+fn restore_popup_reply_quote(popup: &mut PopupPayload, pings: &[InstantPing]) {
+    if popup.is_preview || popup.source_kind != PopupSourceKind::InstantPing || popup.reply_to_message.is_some() { return; }
+    let reply = pings.iter().find(|ping| ping.id == popup.id && ping.content == popup.message)
+        .and_then(|ping| sanitize_reply_message(ping.reply_to_message.clone()));
+    if let Some(reply) = reply {
+        popup.header_label = popup_header_for_ping(&popup.sender_name, Some(&reply), popup.is_snooze_followup);
+        popup.reply_to_message = Some(reply);
     }
 }
 
@@ -407,17 +519,26 @@ fn apply_ready_device_records(inner: &mut InnerState) -> (Option<PopupPayload>, 
     if inner.persisted.device_sync.removed { return (None, false, false, false); }
     let rooms_before = contact_rooms(&inner.persisted);
     let dnd_before = inner.persisted.preferences.dnd_enabled;
+    let scopes_before = inner.persisted.reminder_scope_tombstones.clone();
     if inner.devices_ready {
         for (_, snapshot) in std::mem::take(&mut inner.device_pending_snapshots) {
             device_sync::merge_snapshot(&mut inner.persisted, snapshot);
         }
+        if let Some(active) = inner.active_popup.as_mut().filter(|popup| !popup.is_preview) {
+            if let Some(id) = notification_target_contact_id(&inner.persisted, active) {
+                active.origin_contact_id = Some(id.into());
+            }
+        }
+        for popup in inner.persisted.pending_popups.iter_mut().chain(inner.active_popup.iter_mut()) {
+            restore_popup_reply_quote(popup, &inner.persisted.instant_pings);
+        }
     }
-    let dnd_changed = dnd_before != inner.persisted.preferences.dnd_enabled;
+    let room_state_changed = dnd_before != inner.persisted.preferences.dnd_enabled || scopes_before != inner.persisted.reminder_scope_tombstones;
     device_sync::purge_revoked_contacts(&mut inner.persisted);
     let dismissed = super::pairing::clear_orphaned_active(inner) | reconcile_receipts(inner, Utc::now().timestamp_millis());
     recover_unread_pings(inner);
     let rooms_changed = rooms_before != contact_rooms(&inner.persisted);
     if rooms_changed { inner.devices_ready = false; defer_active_popup(inner); }
     let next = pop_next_pending_popup(inner, Utc::now().timestamp_millis());
-    (next, dismissed || rooms_changed, rooms_changed, dnd_changed)
+    (next, dismissed || rooms_changed, rooms_changed, room_state_changed)
 }

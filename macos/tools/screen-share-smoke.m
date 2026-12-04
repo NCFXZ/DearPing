@@ -1,7 +1,8 @@
 // Capture only this test process's own window, discard all pixels, and query the
 // actual native adapter. No permission-request APIs are called. From repo root:
-// clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 -framework AppKit -framework WebKit \
-//   -framework ServiceManagement -framework IOKit -framework ScreenCaptureKit -framework CoreMedia \
+// clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 -framework AppKit -framework Carbon \
+//   -framework QuartzCore -framework ServiceManagement -framework IOKit -framework WebKit \
+//   -framework ScreenCaptureKit -framework CoreMedia \
 //   macos/tools/screen-share-smoke.m -o /tmp/dearping-screen-share-smoke
 // /tmp/dearping-screen-share-smoke [cycles=1]
 #import <AppKit/AppKit.h>

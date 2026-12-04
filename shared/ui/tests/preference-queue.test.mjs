@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createPreferenceQueue } from "../src/utils/preferenceQueue.ts";
+import { createCoalescingToggleQueue, createPreferenceQueue } from "../src/utils/preferenceQueue.ts";
 
 const deferred=()=>{let resolve,reject;const promise=new Promise((ok,fail)=>{resolve=ok;reject=fail;});return {promise,resolve,reject};};
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
@@ -42,4 +42,42 @@ test("failed patches reject individually and later changes still use current ser
   await assert.rejects(failed,/disk failure/);
   assert.deepEqual((await continued).preferences,{...initial(),language:"en"});
   assert.equal(calls,2);
+});
+
+test("coalescing toggle queue serializes OS writes, skips stale intermediate flips, and recovers after error",async()=>{
+  const calls=[],gates=[deferred(),deferred(),deferred()];
+  const applied=[],errors=[];
+  const queue=createCoalescingToggleQueue(async enabled=>{
+    const gate=gates[calls.length];calls.push(enabled);await gate.promise;
+    if(calls.length===2)throw new Error("os denied");
+    return {autostart_enabled:enabled};
+  },{
+    onSuccess(snap,val,hasPending){applied.push({snap,val,hasPending});},
+    onError(err,hasPending){errors.push({msg:err.message,hasPending});},
+  });
+
+  // Rapid 3-click burst while first write is in flight -> executes first (false), coalesces (true, false) into single final (false).
+  queue.toggle(false);
+  queue.toggle(true);
+  queue.toggle(false);
+  await flush();
+  assert.deepEqual(calls,[false]);
+  gates[0].resolve();
+  await flush();
+  assert.deepEqual(calls,[false,false]);
+  assert.equal(applied.length,1);
+  assert.equal(applied[0].hasPending,true);
+  gates[1].resolve();
+  await queue.whenIdle();
+  assert.equal(errors.length,1);
+  assert.equal(errors[0].hasPending,false);
+
+  // Subsequent toggle still works cleanly after an error.
+  queue.toggle(true);
+  await flush();
+  gates[2].resolve();
+  await queue.whenIdle();
+  assert.deepEqual(calls,[false,false,true]);
+  assert.equal(applied.at(-1).val,true);
+  assert.equal(applied.at(-1).hasPending,false);
 });

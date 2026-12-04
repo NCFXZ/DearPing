@@ -61,3 +61,37 @@ test("registration and initial-load rejections are handled and successful listen
   assert.deepEqual(errors,["registration","load"]);
   stop();assert.equal(cleaned,1);
 });
+
+test("initial state can retry once without waiting for an unrelated notification", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reads = 0, value;
+  const stop = subscribeWithInitial([], async () => {
+    if (++reads === 1) throw new Error("temporarily unavailable");
+    return "ready";
+  }, next => { value = next; }, undefined, 500);
+  await flush();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(value, "ready");
+  stop();
+});
+
+test("a state event cancels a scheduled initial-state retry", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let emit, reads = 0, value;
+  const stop = subscribeWithInitial([async receive => {
+    emit = receive;
+    return () => {};
+  }], async () => {
+    reads++;
+    throw new Error("temporarily unavailable");
+  }, next => { value = next; }, undefined, 500);
+  await flush();
+  emit("current");
+  t.mock.timers.tick(500);
+  await flush();
+  assert.equal(reads, 1);
+  assert.equal(value, "current");
+  stop();
+});

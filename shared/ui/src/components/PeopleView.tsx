@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { AppStateSnapshot, BannerToast } from "../types";
+import { isContactPaired } from "../utils/contactState";
 import { isComposingKey } from "../utils/keyboard";
 import { useFlip, usePresenceList } from "../utils/motion";
 import { avatarDisplayName, CharacterAvatar } from "./Avatars";
@@ -267,7 +268,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                             <IconClock size={12} />
                             <span>{t.friends.waiting}</span>
                           </>
-                        ) : c.pairing_secret.trim() ? (
+                        ) : isContactPaired(c) ? (
                           t.pairedStatus
                         ) : (
                           t.unpairedSecret

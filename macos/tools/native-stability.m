@@ -1,6 +1,6 @@
 // Reuse the real native smoke fixture, then stress the same retained AppKit /
 // WebKit windows. No core service, MQTT messages, user profile or login item.
-// Build with the same AppKit/ServiceManagement/WebKit flags as native-smoke.m.
+// Build with the framework flags documented in native-smoke.m.
 #define main DearPingNativeSmokeMain
 #import "native-smoke.m"
 #undef main

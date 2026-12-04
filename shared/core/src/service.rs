@@ -10,18 +10,18 @@ mod adversarial_tests;
 #[cfg(test)]
 mod runtime_tests;
 use crate::device_sync::{self, ReceiptStatus};
-use devices::{put_receipt, receipt_blocks, reconcile_receipts, remember_snooze_delivery, recover_unread_pings};
+use devices::{clear_outgoing_snoozes, put_receipt, receipt_blocks, reconcile_receipts, remember_snooze_delivery, recover_unread_pings};
 use crate::crypto::{derive_room_keys, generate_pairing_code};
 use crate::domain::{
     AppPreferences, AppStateSnapshot, Contact, CreateReminderInput, HistoryEntry, HistoryKind,
-    HistoryStatus, InstantPing, MessageDirection, PersistedState, PopupPayload, PopupSourceKind,
+    HistoryStatus, InstantPing, MessageDirection, PatchContactInput, PatchReminderInput, PersistedState, PopupPayload, PopupSourceKind,
     PreferencesPatch, RelationKind, Reminder, ReminderView, ScheduleRule, SendInstantPingInput, SyncSettings,
     SyncStatusInfo, UpdateProfileInput, UpdateReminderInput, UpdateStatusInfo, UpsertContactInput,
     UNKNOWN_PEER_NAME,
 };
 use crate::scheduler::{
-    check_reminder_due, format_trigger_label, local_timezone_label, next_trigger_local,
-    normalize_schedule_rule, DueTrigger, SNOOZE_DURATION_MS,
+    check_reminder_slot_due, format_trigger_label, local_timezone_label, next_trigger_local,
+    normalize_schedule_rule, schedule_contains_occurrence, validate_future_once, DueTrigger, SNOOZE_DURATION_MS,
 };
 use crate::storage::StateStore;
 use crate::sync::{
@@ -29,17 +29,46 @@ use crate::sync::{
     WireStateSnapshot,
 };
 use chrono::{Local, TimeZone, Utc};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 
 const MAX_HISTORY_ITEMS: usize = 300;
 const MAX_SEEN_PING_IDS: usize = 500;
 const MAX_PENDING_POPUPS: usize = 50;
 const MAX_SNAPSHOT_UNACKED_PINGS: usize = 30;
+const MAX_REPLY_MESSAGE_CHARS: usize = 200;
 // A peer with a badly skewed clock must not freeze nickname changes until that future date.
 const MAX_NICKNAME_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 const DAILY_REMINDER_BACKLOG_MAX_AGE_MS: i64 = 2 * 60 * 60 * 1000;
+
+pub(super) fn sanitize_reply_id(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub(super) fn sanitize_reply_message(raw: Option<String>) -> Option<String> {
+    let text = raw?;
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let truncated: String = normalized.chars().take(MAX_REPLY_MESSAGE_CHARS).collect();
+    Some(truncated)
+}
+
+pub(super) fn popup_header_for_ping(
+    sender_name: &str,
+    reply_to_message: Option<&str>,
+    is_snooze_followup: bool,
+) -> String {
+    match reply_to_message.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(original) if is_snooze_followup => format!("回复 {original} · 稍后提醒"),
+        Some(original) => format!("回复 {original}"),
+        None if is_snooze_followup => format!("来自 {sender_name} · 稍后提醒"),
+        None => format!("来自 {sender_name}"),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
@@ -65,7 +94,6 @@ struct InnerState {
     last_device_published: Option<String>,
     last_requests_published: Option<String>,
     device_membership_confirmed: bool,
-    device_data_received: HashSet<String>,
     device_pending_snapshots: std::collections::BTreeMap<String, device_sync::DeviceWireSnapshot>,
     contact_waiting: HashSet<String>,
 }
@@ -108,6 +136,10 @@ impl DearPingService {
             );
         }
         if persisted.device_sync.user_id.is_empty() { persisted.device_sync.user_id = persisted.profile.device_id.clone(); }
+        persisted.preferences.quick_send_shortcut = match crate::shortcut::normalize_shortcut(&persisted.preferences.quick_send_shortcut) {
+            Ok(normalized) => normalized,
+            Err(_) => crate::shortcut::DEFAULT_QUICK_SEND_SHORTCUT.to_string(),
+        };
         contact_requests::initialize_secure_identity(&mut persisted);
         if persisted.device_sync.device_name.is_empty() { persisted.device_sync.device_name = "我的电脑".into(); }
         if let Some(open) = persisted.open_notification.take() {
@@ -134,6 +166,19 @@ impl DearPingService {
                 });
             }
         }
+        let legacy_reminder_snoozes: Vec<_> = persisted.reminders.iter()
+            .filter(|reminder| reminder.direction != MessageDirection::Outgoing)
+            .filter_map(|reminder| {
+                let until = reminder.snoozed_until_ms?;
+                let occurrence = reminder.last_fired_slot.as_ref()?;
+                schedule_contains_occurrence(&reminder.schedule, occurrence).then(|| device_sync::NotificationReceipt {
+                    ref_id: reminder.id.clone(), source_kind: PopupSourceKind::ScheduledReminder, occurrence_key: Some(occurrence.clone()),
+                    status: ReceiptStatus::Snoozed, timestamp_ms: until.saturating_sub(SNOOZE_DURATION_MS), snoozed_until_ms: Some(until),
+                })
+            }).collect();
+        for receipt in legacy_reminder_snoozes { devices::merge_peer_receipt(&mut persisted, receipt); }
+        clear_outgoing_snoozes(&mut persisted);
+        device_sync::coalesce_paired_contacts(&mut persisted);
         device_sync::purge_revoked_contacts(&mut persisted);
         device_sync::capture_changes(&mut persisted);
         // Identity migration must be durable before its inbox is advertised.
@@ -156,7 +201,6 @@ impl DearPingService {
                 last_device_published: None,
                 last_requests_published: None,
                 device_membership_confirmed: false,
-                device_data_received: HashSet::new(),
                 device_pending_snapshots: Default::default(),
                 contact_waiting: HashSet::new(),
             }),
@@ -174,6 +218,7 @@ impl DearPingService {
             }
         }
         service.reconfigure_sync_transport();
+        service.publish_all_room_states();
         service.publish_pending_contact_requests();
         service.publish_device_state(true);
         Ok(service)
@@ -279,7 +324,7 @@ impl DearPingService {
         let (popup, snapshot) = {
             let mut inner = self.inner.lock().unwrap();
             let Some(active) = inner.active_popup.as_ref() else { return Ok(false); };
-            if active.is_preview || active.id != expected.id || active.occurrence_key != expected.occurrence_key || is_suppressed(&inner) {
+            if active.is_preview || active.id != expected.id || active.occurrence_key != expected.occurrence_key {
                 return Ok(false);
             }
             let active_key = device_sync::popup_key(active);
@@ -287,6 +332,7 @@ impl DearPingService {
             let candidate = inner.persisted.pending_popups.iter().position(|p| device_sync::popup_key(p) == key);
             let Some(index) = candidate else { inner.latest_pending_arrival = None; return Ok(false); };
             let pending = &inner.persisted.pending_popups[index];
+            if !can_present_popup(&inner, pending) { return Ok(false); }
             if key == active_key || pending.is_preview || receipt_blocks(&inner.persisted, pending, now_ms) ||
                 (pending.is_daily_reminder && now_ms.saturating_sub(pending.created_at_ms) > DAILY_REMINDER_BACKLOG_MAX_AGE_MS) {
                 inner.latest_pending_arrival = None;
@@ -300,7 +346,7 @@ impl DearPingService {
                 inner.persisted.pending_popups.push(previous);
             }
             next.auto_expand = inner.persisted.preferences.auto_expand_popup;
-            next.queued_remaining = inner.persisted.pending_popups.len();
+            next.queued_remaining = pending_popup_count(&inner.persisted);
             remember_snooze_delivery(&mut inner.persisted, &next);
             inner.active_popup = Some(next.clone());
             inner.latest_pending_arrival = None;
@@ -323,11 +369,16 @@ impl DearPingService {
     }
 
     pub fn create_reminder(&self, input: CreateReminderInput) -> Result<AppStateSnapshot, String> {
+        self.create_reminder_for_recipient(input, None)
+    }
+
+    pub fn create_reminder_for_recipient(&self, input: CreateReminderInput, expected: Option<&str>) -> Result<AppStateSnapshot, String> {
         let title = input.title.trim().to_string();
         if title.is_empty() {
             return Err("请输入提醒内容".to_string());
         }
         let schedule = normalize_schedule_rule(input.schedule)?;
+        validate_future_once(&schedule, Local::now().naive_local())?;
         let now_ms = Utc::now().timestamp_millis();
 
         let (snapshot, maybe_room_sync) = {
@@ -340,6 +391,7 @@ impl DearPingService {
                 .find(|c| c.id == input.target_contact_id)
                 .cloned()
                 .ok_or_else(|| "未找到对应的提醒对象".to_string())?;
+            check_recipient(&contact, expected)?;
 
             let direction = if contact.is_self {
                 MessageDirection::SelfOnly
@@ -442,54 +494,71 @@ impl DearPingService {
 
     /// 编辑自己创建的提醒（来自对方的提醒只读）。对象变更时，新旧两个配对房间都会重新发布状态。
     pub fn update_reminder(&self, input: UpdateReminderInput) -> Result<AppStateSnapshot, String> {
-        let title = input.title.trim().to_string();
-        if title.is_empty() {
+        self.patch_reminder(PatchReminderInput {
+            id: input.id, title: Some(input.title), target_contact_id: Some(input.target_contact_id), schedule: Some(input.schedule),
+            expected_target_contact_id: None,
+        })
+    }
+
+    pub fn patch_reminder(&self, input: PatchReminderInput) -> Result<AppStateSnapshot, String> {
+        self.patch_reminder_for_recipient(input, None)
+    }
+
+    pub fn patch_reminder_for_recipient(&self, input: PatchReminderInput, expected: Option<&str>) -> Result<AppStateSnapshot, String> {
+        let title = input.title.map(|title| title.trim().to_string());
+        if title.as_deref() == Some("") {
             return Err("请输入提醒内容".to_string());
         }
-        let schedule = normalize_schedule_rule(input.schedule)?;
+        let schedule = input.schedule.map(normalize_schedule_rule).transpose()?;
         let now_ms = Utc::now().timestamp_millis();
 
-        let (snapshot, room_syncs) = {
+        let (snapshot, room_syncs, dismissed, next) = {
             let mut guard = self.inner.lock().unwrap();
-            let checkpoint=guard.clone();
+            let index = guard.persisted.reminders.iter().position(|r| r.id == input.id).ok_or("未找到该提醒")?;
+            let previous = &guard.persisted.reminders[index];
+            if previous.direction == MessageDirection::Incoming {
+                return Err("对方设置的提醒不能修改".to_string());
+            }
+            if input.expected_target_contact_id.as_ref().is_some_and(|id| *id != previous.target_contact_id) {
+                return Err("reminder_recipient_changed".into());
+            }
+            let schedule_changed = schedule.as_ref().is_some_and(|schedule| *schedule != previous.schedule);
+            if let Some(schedule) = schedule.as_ref().filter(|_| schedule_changed) {
+                validate_future_once(schedule, Local::now().naive_local())?;
+            }
+            let target_id = input.target_contact_id.as_deref().unwrap_or(&previous.target_contact_id);
             let contact = guard
                 .persisted
                 .contacts
                 .iter()
-                .find(|c| c.id == input.target_contact_id)
+                .find(|c| c.id == target_id)
                 .cloned()
                 .ok_or_else(|| "未找到对应的提醒对象".to_string())?;
-
-            let previous_target = {
-                let rem = guard
-                    .persisted
-                    .reminders
-                    .iter_mut()
-                    .find(|r| r.id == input.id)
-                    .ok_or_else(|| "未找到该提醒".to_string())?;
-                if rem.direction == MessageDirection::Incoming {
-                    return Err("对方设置的提醒不能修改".to_string());
-                }
-                let previous = if rem.direction == MessageDirection::Outgoing {
-                    Some(rem.target_contact_id.clone())
-                } else {
-                    None
-                };
-                rem.title = title;
-                rem.schedule = schedule;
-                rem.target_contact_id = contact.id.clone();
-                rem.target_name = contact.name.clone();
-                rem.direction = if contact.is_self {
-                    MessageDirection::SelfOnly
-                } else {
-                    MessageDirection::Outgoing
-                };
-                rem.updated_at_ms = now_ms;
-                rem.last_fired_slot = None;
-                rem.snoozed_until_ms = None;
-                previous
-            };
-
+            check_recipient(&contact, expected)?;
+            let target_changed = contact.id != previous.target_contact_id;
+            let previous_target = (previous.direction == MessageDirection::Outgoing).then(|| previous.target_contact_id.clone());
+            let checkpoint = guard.clone();
+            let reminder = &mut guard.persisted.reminders[index];
+            if let Some(title) = title { reminder.title = title; }
+            if schedule_changed && reminder.last_fired_slot.is_some() && matches!(reminder.schedule, ScheduleRule::Once { .. }) {
+                reminder.enabled = true;
+            }
+            if let Some(schedule) = schedule { reminder.schedule = schedule; }
+            if target_changed {
+                reminder.target_contact_id = contact.id.clone();
+                reminder.target_name = contact.name.clone();
+                reminder.direction = if contact.is_self { MessageDirection::SelfOnly } else { MessageDirection::Outgoing };
+            }
+            reminder.updated_at_ms = now_ms;
+            let (dismissed, next) = if target_changed || schedule_changed {
+                reminder.last_fired_slot = None;
+                reminder.snoozed_until_ms = None;
+                let obsolete = |popup: &PopupPayload| !popup.is_preview && popup.source_kind == PopupSourceKind::ScheduledReminder && popup.id == input.id;
+                guard.persisted.pending_popups.retain(|popup| !obsolete(popup));
+                let dismissed = guard.active_popup.as_ref().is_some_and(obsolete);
+                if dismissed { guard.active_popup = None; }
+                (dismissed, pop_next_pending_popup(&mut guard, now_ms))
+            } else { (false, None) };
             self.save_transaction(&mut guard,checkpoint)?;
 
             let mut rooms: Vec<String> = Vec::new();
@@ -503,12 +572,14 @@ impl DearPingService {
                 .iter()
                 .filter_map(|cid| build_room_state_for_contact(&guard.persisted, cid))
                 .collect();
-            (build_snapshot(&guard), syncs)
+            (build_snapshot(&guard), syncs, dismissed, next)
         };
 
         for (room, wire_state) in room_syncs {
             self.transport.publish_state(room, wire_state);
         }
+        if let Some(next) = next { let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next)); }
+        else if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         self.emit_state_changed(snapshot.clone());
         Ok(snapshot)
     }
@@ -543,22 +614,48 @@ impl DearPingService {
     }
 
     pub fn send_instant_ping(&self, input: SendInstantPingInput) -> Result<AppStateSnapshot, String> {
+        self.send_instant_ping_for_recipient(input, None)
+    }
+
+    pub fn send_instant_ping_for_recipient(&self, input: SendInstantPingInput, expected: Option<&str>) -> Result<AppStateSnapshot, String> {
+        self.send_ping(input, false, expected)
+    }
+
+    pub fn send_quick_ping(&self, input: SendInstantPingInput) -> Result<AppStateSnapshot, String> {
+        self.send_quick_ping_for_recipient(input, None)
+    }
+
+    pub fn send_quick_ping_for_recipient(&self, input: SendInstantPingInput, expected: Option<&str>) -> Result<AppStateSnapshot, String> {
+        self.send_ping(input, true, expected)
+    }
+
+    fn send_ping(&self, input: SendInstantPingInput, require_pairing: bool, expected: Option<&str>) -> Result<AppStateSnapshot, String> {
         let content = input.content.trim().to_string();
         if content.is_empty() {
             return Err("请输入想说的话".to_string());
         }
+        let reply_to_id = sanitize_reply_id(input.reply_to_id);
+        let reply_to_message = sanitize_reply_message(input.reply_to_message);
         let now_ms = Utc::now().timestamp_millis();
+        let unavailable_recipient = if require_pairing { "quick_send_recipient_unavailable" } else { "未找到对应的提醒对象" };
 
         let (snapshot, local_popup, maybe_live, maybe_state) = {
             let mut guard = self.inner.lock().unwrap();
-            let checkpoint=guard.clone();
             let contact = guard
                 .persisted
                 .contacts
                 .iter()
                 .find(|c| c.id == input.target_contact_id)
                 .cloned()
-                .ok_or_else(|| "未找到对应的提醒对象".to_string())?;
+                .ok_or_else(|| unavailable_recipient.to_string())?;
+            check_recipient(&contact, expected)?;
+            let room = room_subscription_for_contact(&contact);
+            let paired_recipient = contact.pending_request.is_none()
+                && room.as_ref().is_some_and(|room| !guard.persisted.revoked_pairings.contains_key(&room.room_id));
+            if require_pairing && (guard.persisted.device_sync.removed || !(contact.is_self || paired_recipient)) {
+                return Err(unavailable_recipient.into());
+            }
+            let checkpoint=guard.clone();
 
             let direction = if contact.is_self {
                 MessageDirection::SelfOnly
@@ -579,6 +676,8 @@ impl DearPingService {
                 created_at_ms: now_ms,
                 acknowledged_at_ms: None,
                 snoozed_until_ms: None,
+                reply_to_id: reply_to_id.clone(),
+                reply_to_message: reply_to_message.clone(),
             };
 
             push_history(
@@ -596,16 +695,24 @@ impl DearPingService {
                         HistoryStatus::Sent
                     },
                     timestamp_ms: now_ms,
-                    detail: format!("立即发送给 {}", contact.name),
+                    detail: if reply_to_message.is_some() {
+                        format!("回复 {}", contact.name)
+                    } else {
+                        format!("立即发送给 {}", contact.name)
+                    },
                 },
             );
 
-            let local_popup = if contact.is_self {
-                let payload = PopupPayload {
+            let local_payload = if contact.is_self {
+                Some(PopupPayload {
                     id: ping.id.clone(),
                                 occurrence_key: None,
                     source_kind: PopupSourceKind::InstantPing,
-                    header_label: format!("来自 {}", guard.persisted.profile.display_name),
+                    header_label: popup_header_for_ping(
+                        &guard.persisted.profile.display_name,
+                        reply_to_message.as_deref(),
+                        false,
+                    ),
                     message: content.clone(),
                     avatar_id: guard.persisted.profile.avatar_id.clone(),
                     custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(),
@@ -619,36 +726,35 @@ impl DearPingService {
                     queued_remaining: 0,
                     is_daily_reminder: false,
                     relation: None,
-                };
-                enqueue_popup(&mut guard, payload)
-            } else {
-                None
-            };
-
-            let maybe_live = if !contact.is_self {
-                room_subscription_for_contact(&contact).map(|room| {
-                    let (sender_custom_avatar_url, sender_animated_avatar_url) =
-                        crate::validation::split_animated_avatar(&guard.persisted.profile.custom_avatar_url);
-                    let event = WireLiveEvent::InstantPing {
-                        sender_user_id: Some(guard.persisted.device_sync.user_id.clone()),
-                        sender_device_id: guard.persisted.profile.device_id.clone(),
-                        sender_name: guard.persisted.profile.display_name.clone(),
-                        sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
-                        sender_custom_avatar_url,
-                        sender_animated_avatar_url,
-                        ping: WireInstantPing {
-                            id: ping.id.clone(),
-                            content: ping.content.clone(),
-                            created_at_ms: ping.created_at_ms,
-                        },
-                    };
-                    (room, event)
+                    reply_to_message: reply_to_message.clone(),
                 })
             } else {
                 None
             };
 
+            let maybe_live = room.map(|room| {
+                let (sender_custom_avatar_url, sender_animated_avatar_url) =
+                    crate::validation::split_animated_avatar(&guard.persisted.profile.custom_avatar_url);
+                let event = WireLiveEvent::InstantPing {
+                    sender_user_id: Some(guard.persisted.device_sync.user_id.clone()),
+                    sender_device_id: guard.persisted.profile.device_id.clone(),
+                    sender_name: guard.persisted.profile.display_name.clone(),
+                    sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
+                    sender_custom_avatar_url,
+                    sender_animated_avatar_url,
+                    ping: WireInstantPing {
+                        id: ping.id.clone(),
+                        content: ping.content.clone(),
+                        created_at_ms: ping.created_at_ms,
+                        reply_to_id: ping.reply_to_id.clone(),
+                        reply_to_message: ping.reply_to_message.clone(),
+                    },
+                };
+                (room, event)
+            });
+
             guard.persisted.instant_pings.insert(0, ping);
+            let local_popup = local_payload.and_then(|payload| enqueue_popup(&mut guard, payload));
 
             self.save_transaction(&mut guard,checkpoint)?;
 
@@ -728,7 +834,10 @@ impl DearPingService {
         self.patch_preferences(preferences.into())
     }
 
-    pub fn patch_preferences(&self, patch: PreferencesPatch) -> Result<AppStateSnapshot, String> {
+    pub fn patch_preferences(&self, mut patch: PreferencesPatch) -> Result<AppStateSnapshot, String> {
+        if let Some(raw_shortcut) = patch.quick_send_shortcut.take() {
+            patch.quick_send_shortcut = Some(crate::shortcut::normalize_shortcut(&raw_shortcut)?);
+        }
         let now_ms = Utc::now().timestamp_millis();
         let (snapshot, rooms_to_publish, live_broadcast, flushed_popup) = {
             let mut guard = self.inner.lock().unwrap();
@@ -875,6 +984,29 @@ impl DearPingService {
         Ok(snapshot)
     }
 
+    pub fn patch_contact(&self, input: PatchContactInput) -> Result<AppStateSnapshot, String> {
+        let snapshot = {
+            let mut guard = self.inner.lock().unwrap();
+            let checkpoint = guard.clone();
+            let contact = guard.persisted.contacts.iter_mut().find(|c| c.id == input.id && !c.is_self)
+                .ok_or("未找到对应的提醒对象")?;
+            if let Some(name) = input.name {
+                let name = name.trim();
+                if name.is_empty() && contact.pairing_secret.is_empty() && contact.pending_request.is_none() {
+                    return Err("提醒对象名称不能为空".into());
+                }
+                contact.set_remark(name);
+            }
+            if let Some(relation) = input.relation { contact.relation = relation; }
+            let name = contact.name.clone();
+            relabel_incoming(&mut guard.persisted, &input.id, &name);
+            self.save_transaction(&mut guard, checkpoint)?;
+            build_snapshot(&guard)
+        };
+        self.emit_state_changed(snapshot.clone());
+        Ok(snapshot)
+    }
+
     pub fn delete_contact(&self, contact_id: &str) -> Result<AppStateSnapshot, String> {
         let (snapshot,dismissed,removed) = {
             let mut guard = self.inner.lock().unwrap();
@@ -958,8 +1090,10 @@ impl DearPingService {
             let payload = if let Some(rid) = reminder_id {
                 if let Some(rem) = guard.persisted.reminders.iter().find(|r| r.id == rid) {
                     PopupPayload {
-                        id: rem.id.clone(),
-                                occurrence_key: rem.last_fired_slot.clone(),
+                        // Preview actions may arrive after the real reminder has
+                        // resumed. Preview IDs must never name durable work.
+                        id: format!("preview-{}", uuid::Uuid::new_v4()),
+                        occurrence_key: None,
                         source_kind: PopupSourceKind::ScheduledReminder,
                         header_label: "定时提醒".to_string(),
                         message: rem.title.clone(),
@@ -975,6 +1109,7 @@ impl DearPingService {
                         queued_remaining: 0,
                         is_daily_reminder: false,
                         relation: None,
+                        reply_to_message: None,
                     }
                 } else {
                     default_preview_popup(&guard.persisted, now_ms)
@@ -1000,17 +1135,18 @@ impl DearPingService {
 
     pub fn acknowledge_popup_for(&self, expected: Option<crate::domain::NotificationRef>) -> Result<AppStateSnapshot, String> {
         let now_ms = Utc::now().timestamp_millis();
-        let (snapshot, maybe_ack, next_popup) = {
+        let (snapshot, maybe_ack, next_popup, preview) = {
             let mut guard = self.inner.lock().unwrap();
             if expected.as_ref().map_or(false, |e| !guard.active_popup.as_ref().map_or(false, |p| p.id == e.id && p.occurrence_key == e.occurrence_key)) {
                 return Ok(build_snapshot(&guard));
             }
             let checkpoint = (guard.persisted.clone(), guard.active_popup.clone());
             let active = guard.active_popup.take();
+            let preview = active.as_ref().is_some_and(|popup| popup.is_preview);
             let mut ack_event = None;
 
             // Friend-request notices just close: no receipt, history row or peer acknowledgement.
-            if let Some(popup) = active.filter(|p| !p.source_kind.is_contact_notice()) {
+            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_contact_notice()) {
                 put_receipt(&mut guard.persisted, &popup, ReceiptStatus::Acknowledged, None);
                 match popup.source_kind {
                     PopupSourceKind::ScheduledReminder => {
@@ -1045,17 +1181,14 @@ impl DearPingService {
                         title: popup.message.clone(),
                         peer_name: popup.sender_name.clone(),
                         direction: MessageDirection::Incoming,
-                        kind: match popup.source_kind {
-                            PopupSourceKind::ScheduledReminder => HistoryKind::Daily,
-                            _ => HistoryKind::Instant,
-                        },
+                        kind: popup_history_kind(&popup),
                         status: HistoryStatus::Acknowledged,
                         timestamp_ms: now_ms,
                         detail: "已点击「知道啦」".to_string(),
                     },
                 );
 
-                if let Some(cid) = popup.origin_contact_id.as_deref() {
+                if let Some(cid) = notification_target_contact_id(&guard.persisted, &popup) {
                     if let Some(contact) = guard
                         .persisted
                         .contacts
@@ -1080,17 +1213,294 @@ impl DearPingService {
             }
 
             let next_popup = pop_next_pending_popup(&mut guard, now_ms);
-            if let Err(error) = self.save_inner(&mut guard) {
-                guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
-                return Err(error.to_string());
+            if !preview || next_popup.is_some() {
+                if let Err(error) = self.save_inner(&mut guard) {
+                    guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
+                    return Err(error.to_string());
+                }
             }
-            (build_snapshot(&guard), ack_event, next_popup)
+            (build_snapshot(&guard), ack_event, next_popup, preview)
         };
 
+        // Queue the committed receipt for linked devices before notifying the contact.
+        if !preview { self.publish_device_state(false); }
         if let Some((room, evt)) = maybe_ack {
             self.transport.publish_live(room, evt);
         }
-        self.publish_all_room_states();
+        if !preview { self.publish_all_room_states(); }
+        if let Some(next) = next_popup {
+            let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next));
+        } else {
+            let _ = self.events_tx.send(ServiceEvent::PopupDismissed);
+        }
+        self.emit_state_changed(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Atomically acknowledges the active notification and sends an instant reply back to its sender.
+    pub fn reply_popup(&self, content: String) -> Result<AppStateSnapshot, String> {
+        self.reply_popup_for(content, None)
+    }
+
+    pub fn reply_popup_for(
+        &self,
+        content: String,
+        expected: Option<crate::domain::NotificationRef>,
+    ) -> Result<AppStateSnapshot, String> {
+        let content = content.trim().to_string();
+        if content.is_empty() {
+            return Err("请输入想说的话".to_string());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+
+        let (snapshot, maybe_ack, maybe_live, next_popup, should_publish_rooms) = {
+            let mut guard = self.inner.lock().unwrap();
+            let Some(active_ref) = guard.active_popup.as_ref() else {
+                return Err("当前没有可回复的提醒".to_string());
+            };
+            if expected.as_ref().map_or(false, |e| {
+                active_ref.id != e.id || active_ref.occurrence_key != e.occurrence_key
+            }) {
+                return Err("该提醒已关闭或已切换".to_string());
+            }
+            if active_ref.source_kind.is_contact_notice() {
+                return Err("好友请求无法直接回复".to_string());
+            }
+
+            // Preview popups reply ephemerally into a preview reply card without
+            // mutating durable history or receipts or losing deferred real popups.
+            if active_ref.is_preview {
+                let reply_to_message = sanitize_reply_message(Some(active_ref.message.clone()));
+                let preview_reply = PopupPayload {
+                    id: format!("preview-reply-{}", uuid::Uuid::new_v4()),
+                    occurrence_key: None,
+                    source_kind: PopupSourceKind::InstantPing,
+                    header_label: popup_header_for_ping(
+                        &guard.persisted.profile.display_name,
+                        reply_to_message.as_deref(),
+                        false,
+                    ),
+                    message: content,
+                    avatar_id: guard.persisted.profile.avatar_id.clone(),
+                    custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(),
+                    sender_name: guard.persisted.profile.display_name.clone(),
+                    created_at_ms: now_ms,
+                    is_snooze_followup: false,
+                    origin_contact_id: Some("self".to_string()),
+                    auto_expand: guard.persisted.preferences.auto_expand_popup,
+                    is_preview: true,
+                    is_default_preview: false,
+                    queued_remaining: 0,
+                    is_daily_reminder: false,
+                    relation: None,
+                    reply_to_message,
+                };
+                guard.active_popup = Some(preview_reply.clone());
+                (build_snapshot(&guard), None, None, Some(preview_reply), false)
+            } else {
+                let target_id = notification_target_contact_id(&guard.persisted, active_ref)
+                    .ok_or_else(|| "未找到对应的提醒对象".to_string())?
+                    .to_string();
+                let contact = guard
+                    .persisted
+                    .contacts
+                    .iter()
+                    .find(|c| c.id == target_id)
+                    .cloned()
+                    .ok_or_else(|| "未找到对应的提醒对象".to_string())?;
+                if !contact.is_self
+                    && (contact.pending_request.is_some() || contact.pairing_secret.trim().is_empty())
+                {
+                    return Err("该对象当前无法回复".to_string());
+                }
+
+                let checkpoint = guard.clone();
+                let popup = guard.active_popup.take().unwrap();
+                let reply_to_id = Some(popup.id.clone());
+                let reply_to_message = sanitize_reply_message(Some(popup.message.clone()));
+
+                // 1. Acknowledge the original notification.
+                put_receipt(&mut guard.persisted, &popup, ReceiptStatus::Acknowledged, None);
+                match popup.source_kind {
+                    PopupSourceKind::ScheduledReminder => {
+                        if let Some(rem) = guard
+                            .persisted
+                            .reminders
+                            .iter_mut()
+                            .find(|r| r.id == popup.id)
+                        {
+                            rem.snoozed_until_ms = None;
+                        }
+                    }
+                    PopupSourceKind::InstantPing => {
+                        if let Some(ping) = guard
+                            .persisted
+                            .instant_pings
+                            .iter_mut()
+                            .find(|p| p.id == popup.id)
+                        {
+                            ping.acknowledged_at_ms = Some(now_ms);
+                            ping.snoozed_until_ms = None;
+                        }
+                    }
+                    PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => {}
+                }
+
+                push_history(
+                    &mut guard.persisted.history,
+                    HistoryEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        ref_id: popup.id.clone(),
+                        title: popup.message.clone(),
+                        peer_name: popup.sender_name.clone(),
+                        direction: MessageDirection::Incoming,
+                        kind: popup_history_kind(&popup),
+                        status: HistoryStatus::Acknowledged,
+                        timestamp_ms: now_ms,
+                        detail: "已回复".to_string(),
+                    },
+                );
+
+                let ack_event = if !contact.is_self {
+                    room_subscription_for_contact(&contact).map(|room| {
+                        (
+                            room,
+                            WireLiveEvent::Ack {
+                                sender_user_id: Some(guard.persisted.device_sync.user_id.clone()),
+                                ref_id: popup.id.clone(),
+                                source_kind: Some(popup.source_kind.clone()),
+                                occurrence_key: popup.occurrence_key.clone(),
+                                responder_name: guard.persisted.profile.display_name.clone(),
+                                timestamp_ms: now_ms,
+                            },
+                        )
+                    })
+                } else {
+                    None
+                };
+
+                // 2. Create and send the reply instant ping.
+                let direction = if contact.is_self {
+                    MessageDirection::SelfOnly
+                } else {
+                    MessageDirection::Outgoing
+                };
+                let reply_ping = InstantPing {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    content: content.clone(),
+                    sender_device_id: guard.persisted.profile.device_id.clone(),
+                    sender_name: guard.persisted.profile.display_name.clone(),
+                    sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
+                    sender_custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(),
+                    target_contact_id: contact.id.clone(),
+                    target_name: contact.name.clone(),
+                    direction: direction.clone(),
+                    created_at_ms: now_ms,
+                    acknowledged_at_ms: None,
+                    snoozed_until_ms: None,
+                    reply_to_id: reply_to_id.clone(),
+                    reply_to_message: reply_to_message.clone(),
+                };
+
+                push_history(
+                    &mut guard.persisted.history,
+                    HistoryEntry {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        ref_id: reply_ping.id.clone(),
+                        title: content.clone(),
+                        peer_name: contact.name.clone(),
+                        direction,
+                        kind: HistoryKind::Instant,
+                        status: if contact.is_self {
+                            HistoryStatus::Delivered
+                        } else {
+                            HistoryStatus::Sent
+                        },
+                        timestamp_ms: now_ms,
+                        detail: format!("回复 {}", contact.name),
+                    },
+                );
+
+                let live_event = if !contact.is_self {
+                    room_subscription_for_contact(&contact).map(|room| {
+                        let (sender_custom_avatar_url, sender_animated_avatar_url) =
+                            crate::validation::split_animated_avatar(&guard.persisted.profile.custom_avatar_url);
+                        let event = WireLiveEvent::InstantPing {
+                            sender_user_id: Some(guard.persisted.device_sync.user_id.clone()),
+                            sender_device_id: guard.persisted.profile.device_id.clone(),
+                            sender_name: guard.persisted.profile.display_name.clone(),
+                            sender_avatar_id: guard.persisted.profile.avatar_id.clone(),
+                            sender_custom_avatar_url,
+                            sender_animated_avatar_url,
+                            ping: WireInstantPing {
+                                id: reply_ping.id.clone(),
+                                content: reply_ping.content.clone(),
+                                created_at_ms: reply_ping.created_at_ms,
+                                reply_to_id: reply_ping.reply_to_id.clone(),
+                                reply_to_message: reply_ping.reply_to_message.clone(),
+                            },
+                        };
+                        (room, event)
+                    })
+                } else {
+                    None
+                };
+
+                let self_reply_payload = if contact.is_self {
+                    Some(PopupPayload {
+                        id: reply_ping.id.clone(),
+                        occurrence_key: None,
+                        source_kind: PopupSourceKind::InstantPing,
+                        header_label: popup_header_for_ping(
+                            &guard.persisted.profile.display_name,
+                            reply_to_message.as_deref(),
+                            false,
+                        ),
+                        message: content,
+                        avatar_id: guard.persisted.profile.avatar_id.clone(),
+                        custom_avatar_url: guard.persisted.profile.custom_avatar_url.clone(),
+                        sender_name: guard.persisted.profile.display_name.clone(),
+                        created_at_ms: now_ms,
+                        is_snooze_followup: false,
+                        origin_contact_id: Some(contact.id.clone()),
+                        auto_expand: guard.persisted.preferences.auto_expand_popup,
+                        is_preview: false,
+                        is_default_preview: false,
+                        queued_remaining: 0,
+                        is_daily_reminder: false,
+                        relation: None,
+                        reply_to_message,
+                    })
+                } else {
+                    None
+                };
+
+                guard.persisted.instant_pings.insert(0, reply_ping);
+
+                let next_popup = if let Some(payload) = self_reply_payload {
+                    enqueue_popup(&mut guard, payload)
+                        .or_else(|| pop_next_pending_popup(&mut guard, now_ms))
+                } else {
+                    pop_next_pending_popup(&mut guard, now_ms)
+                };
+
+                self.save_transaction(&mut guard, checkpoint)?;
+                (build_snapshot(&guard), ack_event, live_event, next_popup, true)
+            }
+        };
+
+        if should_publish_rooms {
+            self.publish_device_state(false);
+        }
+        if let Some((room, evt)) = maybe_ack {
+            self.transport.publish_live(room, evt);
+        }
+        if let Some((room, evt)) = maybe_live {
+            self.transport.publish_live(room, evt);
+        }
+        if should_publish_rooms {
+            self.publish_all_room_states();
+        }
         if let Some(next) = next_popup {
             let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next));
         } else {
@@ -1110,17 +1520,18 @@ impl DearPingService {
             .unwrap_or(SNOOZE_DURATION_MS);
         let snoozed_until_ms = now_ms + delay_ms;
 
-        let (snapshot, maybe_snooze_evt, next_popup) = {
+        let (snapshot, maybe_snooze_evt, next_popup, preview) = {
             let mut guard = self.inner.lock().unwrap();
             if expected.as_ref().map_or(false, |e| !guard.active_popup.as_ref().map_or(false, |p| p.id == e.id && p.occurrence_key == e.occurrence_key)) {
                 return Ok(build_snapshot(&guard));
             }
             let checkpoint = (guard.persisted.clone(), guard.active_popup.clone());
             let active = guard.active_popup.take();
+            let preview = active.as_ref().is_some_and(|popup| popup.is_preview);
             let mut snooze_evt = None;
 
             // A friend-request notice is not snoozed: it closes and the request stays in the list.
-            if let Some(popup) = active.filter(|p| !p.source_kind.is_contact_notice()) {
+            if let Some(popup) = active.filter(|p| !p.is_preview && !p.source_kind.is_contact_notice()) {
                 put_receipt(&mut guard.persisted, &popup, ReceiptStatus::Snoozed, Some(snoozed_until_ms));
                 match popup.source_kind {
                     PopupSourceKind::ScheduledReminder => {
@@ -1154,17 +1565,14 @@ impl DearPingService {
                         title: popup.message.clone(),
                         peer_name: popup.sender_name.clone(),
                         direction: MessageDirection::Incoming,
-                        kind: match popup.source_kind {
-                            PopupSourceKind::ScheduledReminder => HistoryKind::Daily,
-                            _ => HistoryKind::Instant,
-                        },
+                        kind: popup_history_kind(&popup),
                         status: HistoryStatus::Snoozed,
                         timestamp_ms: now_ms,
                         detail: format!("稍后 {} 分钟再提醒", delay_ms / 60_000),
                     },
                 );
 
-                if let Some(cid) = popup.origin_contact_id.as_deref() {
+                if let Some(cid) = notification_target_contact_id(&guard.persisted, &popup) {
                     if let Some(contact) = guard
                         .persisted
                         .contacts
@@ -1190,17 +1598,20 @@ impl DearPingService {
             }
 
             let next_popup = pop_next_pending_popup(&mut guard, now_ms);
-            if let Err(error) = self.save_inner(&mut guard) {
-                guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
-                return Err(error.to_string());
+            if !preview || next_popup.is_some() {
+                if let Err(error) = self.save_inner(&mut guard) {
+                    guard.persisted = checkpoint.0; guard.active_popup = checkpoint.1;
+                    return Err(error.to_string());
+                }
             }
-            (build_snapshot(&guard), snooze_evt, next_popup)
+            (build_snapshot(&guard), snooze_evt, next_popup, preview)
         };
 
+        if !preview { self.publish_device_state(false); }
         if let Some((room, evt)) = maybe_snooze_evt {
             self.transport.publish_live(room, evt);
         }
-        self.publish_all_room_states();
+        if !preview { self.publish_all_room_states(); }
         if let Some(next) = next_popup {
             let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next));
         } else {
@@ -1219,77 +1630,37 @@ impl DearPingService {
         let (triggered_popup, maybe_snapshot) = {
             let mut guard = self.inner.lock().unwrap();
             if guard.persisted.device_sync.removed { return; }
-            let checkpoint = guard.clone();
-            let mut fired_list: Vec<PopupPayload> = Vec::new();
-            let mut dirty = false;
-
             let auto_expand = guard.persisted.preferences.auto_expand_popup;
-            let suppressed = is_suppressed(&guard);
+            let mut fired_list = devices::due_reminder_snoozes(&guard, now_ms);
+            let schedule_due = guard.persisted.reminders.iter().any(|reminder| check_reminder_slot_due(reminder, now_local, now_ms).is_some());
+            let ping_due = guard.persisted.instant_pings.iter().any(|ping| ping.direction != MessageDirection::Outgoing
+                && ping.snoozed_until_ms.is_some_and(|until| until <= now_ms));
+            let pending_ready = guard.active_popup.is_none() && (guard.persisted.pending_popups.iter().any(|popup| can_present_popup(&guard, popup))
+                || devices::next_overflow_ping(&guard, now_ms).is_some());
+            if fired_list.is_empty() && !schedule_due && !ping_due && !pending_ready { return; }
+            let checkpoint = guard.clone();
+            let mut dirty = !fired_list.is_empty();
 
             reconcile_receipts(&mut guard, now_ms);
             // 1. Check all due reminders (including any missed Once reminders after shutdown)
             for rem in &mut guard.persisted.reminders {
-                if let Some(trigger) = check_reminder_due(rem, now_local, now_ms) {
-                    match trigger {
-                        DueTrigger::ScheduledSlot {
-                            slot_key,
-                            scheduled_at_ms,
-                            is_daily,
-                        } => {
-                            rem.last_fired_slot = Some(slot_key.clone());
-                            rem.snoozed_until_ms = None;
-                            if matches!(rem.schedule, ScheduleRule::Once { .. }) {
-                                rem.enabled = false;
-                            }
-                            fired_list.push(PopupPayload {
-                                id: rem.id.clone(),
-                                occurrence_key: rem.last_fired_slot.clone(),
-                                source_kind: PopupSourceKind::ScheduledReminder,
-                                header_label: "定时提醒".to_string(),
-                                message: rem.title.clone(),
-                                avatar_id: rem.sender_avatar_id.clone(),
-                                custom_avatar_url: rem.sender_custom_avatar_url.clone(),
-                                sender_name: rem.sender_name.clone(),
-                                created_at_ms: scheduled_at_ms,
-                                is_snooze_followup: false,
-                                origin_contact_id: Some(rem.target_contact_id.clone()),
-                                auto_expand,
-                                is_preview: false,
-                                is_default_preview: false,
-                                queued_remaining: 0,
-                                is_daily_reminder: is_daily,
-                                relation: None,
-                            });
-                        }
-                        DueTrigger::SnoozeFollowup => {
-                            rem.snoozed_until_ms = None;
-                            fired_list.push(PopupPayload {
-                                id: rem.id.clone(),
-                                occurrence_key: rem.last_fired_slot.clone(),
-                                source_kind: PopupSourceKind::ScheduledReminder,
-                                header_label: "定时提醒 · 稍后提醒".to_string(),
-                                message: rem.title.clone(),
-                                avatar_id: rem.sender_avatar_id.clone(),
-                                custom_avatar_url: rem.sender_custom_avatar_url.clone(),
-                                sender_name: rem.sender_name.clone(),
-                                created_at_ms: now_ms,
-                                is_snooze_followup: true,
-                                origin_contact_id: Some(rem.target_contact_id.clone()),
-                                auto_expand,
-                                is_preview: false,
-                                is_default_preview: false,
-                                queued_remaining: 0,
-                                is_daily_reminder: matches!(rem.schedule, ScheduleRule::Daily { .. }),
-                                relation: None,
-                            });
-                        }
-                    }
+                if let Some(DueTrigger::ScheduledSlot { slot_key, scheduled_at_ms, is_daily }) = check_reminder_slot_due(rem, now_local, now_ms) {
+                    rem.last_fired_slot = Some(slot_key.clone());
+                    if matches!(rem.schedule, ScheduleRule::Once { .. }) { rem.enabled = false; }
+                    fired_list.push(PopupPayload {
+                        id: rem.id.clone(), occurrence_key: Some(slot_key), source_kind: PopupSourceKind::ScheduledReminder,
+                        header_label: "定时提醒".into(), message: rem.title.clone(), avatar_id: rem.sender_avatar_id.clone(),
+                        custom_avatar_url: rem.sender_custom_avatar_url.clone(), sender_name: rem.sender_name.clone(),
+                        created_at_ms: scheduled_at_ms, is_snooze_followup: false, origin_contact_id: Some(rem.target_contact_id.clone()),
+                        auto_expand, is_preview: false, is_default_preview: false, queued_remaining: 0,
+                        is_daily_reminder: is_daily, relation: None, reply_to_message: None,
+                    });
                     dirty = true;
                 }
             }
 
             // 2. Check snoozed instant pings
-            for ping in &mut guard.persisted.instant_pings {
+            for ping in guard.persisted.instant_pings.iter_mut().filter(|ping| ping.direction != MessageDirection::Outgoing) {
                 if let Some(snooze_ms) = ping.snoozed_until_ms {
                     if now_ms >= snooze_ms {
                         ping.snoozed_until_ms = None;
@@ -1297,7 +1668,11 @@ impl DearPingService {
                             id: ping.id.clone(),
                                 occurrence_key: None,
                             source_kind: PopupSourceKind::InstantPing,
-                            header_label: format!("来自 {} · 稍后提醒", ping.sender_name),
+                            header_label: popup_header_for_ping(
+                                &ping.sender_name,
+                                ping.reply_to_message.as_deref(),
+                                true,
+                            ),
                             message: ping.content.clone(),
                             avatar_id: ping.sender_avatar_id.clone(),
                             custom_avatar_url: ping.sender_custom_avatar_url.clone(),
@@ -1311,6 +1686,7 @@ impl DearPingService {
                             queued_remaining: 0,
                             is_daily_reminder: false,
                             relation: None,
+                            reply_to_message: ping.reply_to_message.clone(),
                         });
                         dirty = true;
                     }
@@ -1323,6 +1699,10 @@ impl DearPingService {
             let mut emitted_popup: Option<PopupPayload> = None;
             for popup in fired_list {
                 if receipt_blocks(&guard.persisted, &popup, now_ms) { continue; }
+                let key = device_sync::popup_key(&popup);
+                if guard.active_popup.iter().chain(guard.persisted.pending_popups.iter())
+                    .any(|queued| !queued.is_preview && device_sync::popup_key(queued) == key) { continue; }
+                let suppressed = !can_present_popup(&guard, &popup);
                 push_history(
                     &mut guard.persisted.history,
                     HistoryEntry {
@@ -1331,16 +1711,7 @@ impl DearPingService {
                         title: popup.message.clone(),
                         peer_name: popup.sender_name.clone(),
                         direction: MessageDirection::Incoming,
-                        kind: match popup.source_kind {
-                            PopupSourceKind::ScheduledReminder => {
-                                if popup.is_daily_reminder {
-                                    HistoryKind::Daily
-                                } else {
-                                    HistoryKind::Once
-                                }
-                            }
-                            _ => HistoryKind::Instant,
-                        },
+                        kind: popup_history_kind(&popup),
                         status: HistoryStatus::Delivered,
                         timestamp_ms: now_ms,
                         detail: if suppressed {
@@ -1426,68 +1797,72 @@ impl DearPingService {
                     let auto_expand = guard.persisted.preferences.auto_expand_popup;
                     let unacked_before = guard.persisted.instant_pings.iter().filter(|p| p.direction == MessageDirection::Outgoing && p.acknowledged_at_ms.is_none()).count();
 
-                    remember_contact_nickname(&mut guard.persisted, &contact_id, &wire.sender_name, wire.updated_at_ms, now_ms);
-                    // Sync the peer's own avatar & DND status live onto the local contact card.
-                    if let Some(c) = guard
-                        .persisted
-                        .contacts
-                        .iter_mut()
-                        .find(|c| c.id == contact_id && !c.is_self)
-                    {
-                        if !wire.sender_avatar_id.trim().is_empty() {
-                            c.avatar_id = wire.sender_avatar_id.clone();
+                    let accepted = if wire.backlog_only { None } else {
+                        remember_contact_nickname(&mut guard.persisted, &contact_id, &wire.sender_name, wire.updated_at_ms, now_ms);
+                        // Sync the peer's own avatar & DND status live onto the local contact card.
+                        if let Some(c) = guard
+                            .persisted
+                            .contacts
+                            .iter_mut()
+                            .find(|c| c.id == contact_id && !c.is_self)
+                        {
+                            if !wire.sender_avatar_id.trim().is_empty() {
+                                c.avatar_id = wire.sender_avatar_id.clone();
+                            }
+                            c.custom_avatar_url = wire.sender_custom_avatar_url.clone();
+                            c.remote_dnd_enabled = wire.sender_dnd_enabled;
+                            c.avatar_synced = true;
                         }
-                        c.custom_avatar_url = wire.sender_custom_avatar_url.clone();
-                        c.remote_dnd_enabled = wire.sender_dnd_enabled;
-                        c.avatar_synced = true;
-                    }
-                    // A pending contact is released only by its authenticated, request-bound approval.
-                    let accepted = contact_requests::mark_request_accepted(&mut guard, &contact_id, &wire.sender_name,
-                        &wire.sender_avatar_id, &wire.sender_custom_avatar_url, wire.contact_approval.as_ref(), now_ms);
+                        // A pending contact is released only by its authenticated, request-bound approval.
+                        contact_requests::mark_request_accepted(&mut guard, &contact_id, &wire.sender_name,
+                            &wire.sender_avatar_id, &wire.sender_custom_avatar_url, wire.contact_approval.as_ref(), now_ms)
+                    };
 
                     let contact_name = contact_label(&guard.persisted, &contact_id, &wire.sender_name);
 
                     // Record-level versions prevent one computer's older snapshot from erasing
                     // reminders written on another computer. Legacy snapshots are scoped to their sender.
-                    let versioned = !wire.reminder_versions.is_empty() || !wire.deleted_reminders.is_empty();
-                    if !versioned {
-                        let ids: HashSet<_> = wire.reminders.iter().map(|r| r.id.clone()).collect();
-                        let protected = guard.persisted.peer_reminder_versions.clone();
-                        guard.persisted.reminders.retain(|r| !(r.direction == MessageDirection::Incoming &&
-                            r.target_contact_id == contact_id && r.sender_device_id == wire.sender_device_id &&
-                            !ids.contains(&r.id) && !protected.contains_key(&format!("{}:{}", contact_id, r.id))));
-                    }
-                    for (id, version) in &wire.deleted_reminders {
-                        let key = format!("{contact_id}:{id}");
-                        if guard.persisted.peer_reminder_versions.get(&key).map_or(true, |old| version > old) {
-                            guard.persisted.reminders.retain(|r| !(r.id == *id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
-                            guard.persisted.peer_reminder_versions.insert(key, version.clone());
+                    if !wire.backlog_only {
+                        let versioned = !wire.reminder_versions.is_empty() || !wire.deleted_reminders.is_empty();
+                        if !versioned {
+                            let ids: HashSet<_> = wire.reminders.iter().map(|r| r.id.clone()).collect();
+                            let protected = guard.persisted.peer_reminder_versions.clone();
+                            guard.persisted.reminders.retain(|r| !(r.direction == MessageDirection::Incoming &&
+                                r.target_contact_id == contact_id && r.sender_device_id == wire.sender_device_id &&
+                                !ids.contains(&r.id) && !protected.contains_key(&format!("{}:{}", contact_id, r.id))));
                         }
-                    }
-                    for wrem in wire.reminders {
-                        if guard.persisted.reminders.iter().any(|r| r.id == wrem.id && (r.target_contact_id != contact_id || r.direction != MessageDirection::Incoming)) { continue; }
-                        let version = wire.reminder_versions.get(&wrem.id).cloned().unwrap_or(device_sync::RecordVersion {
-                            counter: wrem.updated_at_ms.max(0) as u64, device_id: wire.sender_device_id.clone(),
-                        });
-                        let key = format!("{}:{}", contact_id, wrem.id);
-                        if guard.persisted.peer_reminder_versions.get(&key).map_or(false, |old| *old >= version) { continue; }
-                        let old = guard.persisted.reminders.iter().find(|r| r.id == wrem.id && r.target_contact_id == contact_id);
-                        let last_fired_slot = old.and_then(|r| r.last_fired_slot.clone());
-                        let snoozed_until_ms = old.and_then(|r| r.snoozed_until_ms);
-                        guard.persisted.reminders.retain(|r| !(r.id == wrem.id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
-                        guard.persisted.reminders.push(Reminder {
-                            id: wrem.id, title: wrem.title, sender_device_id: wire.sender_device_id.clone(),
-                            sender_name: contact_name.clone(), sender_avatar_id: wire.sender_avatar_id.clone(),
-                            sender_custom_avatar_url: wire.sender_custom_avatar_url.clone(), target_contact_id: contact_id.clone(),
-                            target_name: contact_name.clone(), direction: MessageDirection::Incoming, schedule: wrem.schedule,
-                            enabled: wrem.enabled, created_at_ms: wrem.created_at_ms, updated_at_ms: wrem.updated_at_ms,
-                            last_fired_slot, snoozed_until_ms,
-                        });
-                        guard.persisted.peer_reminder_versions.insert(key, version);
-                    }
-                    for receipt in wire.notification_receipts {
-                        if peer_receipt_allowed(&guard.persisted, &contact_id, &receipt.ref_id, &receipt.source_kind) {
-                            devices::merge_peer_receipt(&mut guard.persisted, receipt);
+                        for (id, version) in &wire.deleted_reminders {
+                            let key = format!("{contact_id}:{id}");
+                            if guard.persisted.peer_reminder_versions.get(&key).map_or(true, |old| version > old) {
+                                guard.persisted.reminders.retain(|r| !(r.id == *id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
+                                guard.persisted.peer_reminder_versions.insert(key, version.clone());
+                            }
+                        }
+                        for wrem in wire.reminders {
+                            if guard.persisted.reminders.iter().any(|r| r.id == wrem.id && (r.target_contact_id != contact_id || r.direction != MessageDirection::Incoming)) { continue; }
+                            let version = wire.reminder_versions.get(&wrem.id).cloned().unwrap_or(device_sync::RecordVersion {
+                                counter: wrem.updated_at_ms.max(0) as u64, device_id: wire.sender_device_id.clone(),
+                            });
+                            let key = format!("{}:{}", contact_id, wrem.id);
+                            if guard.persisted.peer_reminder_versions.get(&key).map_or(false, |old| *old >= version) { continue; }
+                            let old = guard.persisted.reminders.iter().find(|r| r.id == wrem.id && r.target_contact_id == contact_id && r.schedule == wrem.schedule);
+                            let last_fired_slot = old.and_then(|r| r.last_fired_slot.clone());
+                            let snoozed_until_ms = old.and_then(|r| r.snoozed_until_ms);
+                            guard.persisted.reminders.retain(|r| !(r.id == wrem.id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
+                            guard.persisted.reminders.push(Reminder {
+                                id: wrem.id, title: wrem.title, sender_device_id: wire.sender_device_id.clone(),
+                                sender_name: contact_name.clone(), sender_avatar_id: wire.sender_avatar_id.clone(),
+                                sender_custom_avatar_url: wire.sender_custom_avatar_url.clone(), target_contact_id: contact_id.clone(),
+                                target_name: contact_name.clone(), direction: MessageDirection::Incoming, schedule: wrem.schedule,
+                                enabled: wrem.enabled, created_at_ms: wrem.created_at_ms, updated_at_ms: wrem.updated_at_ms,
+                                last_fired_slot, snoozed_until_ms,
+                            });
+                            guard.persisted.peer_reminder_versions.insert(key, version);
+                        }
+                        for receipt in wire.notification_receipts {
+                            if peer_receipt_history_kind(&guard.persisted, &contact_id, &receipt.ref_id, &receipt.source_kind).is_some() {
+                                devices::merge_peer_receipt(&mut guard.persisted, receipt);
+                            }
                         }
                     }
                     let orphaned = pairing::clear_orphaned_active(&mut guard);
@@ -1501,7 +1876,11 @@ impl DearPingService {
                     let mut unseen_pings: Vec<WireInstantPing> = wire
                         .recent_pings
                         .into_iter()
-                        .filter(|p| seen.insert(p.id.clone()))
+                        .filter(|ping| {
+                            if seen.insert(ping.id.clone()) { return true; }
+                            enrich_contact_reply(&mut guard, &contact_id, ping);
+                            false
+                        })
                         .collect();
                     unseen_pings.sort_by_key(|p| p.created_at_ms);
 
@@ -1515,6 +1894,8 @@ impl DearPingService {
                     for wping in unseen_pings {
                         seen.insert(wping.id.clone());
                         guard.persisted.seen_remote_ping_ids.push(wping.id.clone());
+                        let reply_to_id = sanitize_reply_id(wping.reply_to_id);
+                        let reply_to_message = sanitize_reply_message(wping.reply_to_message);
 
                         let incoming_ping = InstantPing {
                             id: wping.id.clone(),
@@ -1529,6 +1910,8 @@ impl DearPingService {
                             created_at_ms: wping.created_at_ms,
                             acknowledged_at_ms: None,
                             snoozed_until_ms: None,
+                            reply_to_id,
+                            reply_to_message: reply_to_message.clone(),
                         };
                         guard.persisted.instant_pings.insert(0, incoming_ping);
 
@@ -1543,10 +1926,11 @@ impl DearPingService {
                                 kind: HistoryKind::Instant,
                                 status: HistoryStatus::Delivered,
                                 timestamp_ms: now_ms,
-                                detail: if suppressed {
-                                    format!("已暂存待补发 · 来自 {contact_name}")
-                                } else {
-                                    format!("收到来自 {contact_name} 的即时消息")
+                                detail: match (suppressed, reply_to_message.as_deref()) {
+                                    (true, Some(orig)) => format!("已暂存待补发 · 来自 {contact_name} · 回复 {orig}"),
+                                    (true, None) => format!("已暂存待补发 · 来自 {contact_name}"),
+                                    (false, Some(orig)) => format!("来自 {contact_name} · 回复 {orig}"),
+                                    (false, None) => format!("收到来自 {contact_name} 的即时消息"),
                                 },
                             },
                         );
@@ -1555,7 +1939,11 @@ impl DearPingService {
                             id: wping.id,
                                 occurrence_key: None,
                             source_kind: PopupSourceKind::InstantPing,
-                            header_label: format!("来自 {contact_name}"),
+                            header_label: popup_header_for_ping(
+                                &contact_name,
+                                reply_to_message.as_deref(),
+                                false,
+                            ),
                             message: wping.content,
                             avatar_id: wire.sender_avatar_id.clone(),
                             custom_avatar_url: wire.sender_custom_avatar_url.clone(),
@@ -1569,6 +1957,7 @@ impl DearPingService {
                             queued_remaining: 0,
                             is_daily_reminder: false,
                             relation: None,
+                            reply_to_message,
                         };
                         if let Some(emitted) = enqueue_popup(&mut guard, payload) {
                             if first_emitted_popup.is_none() {
@@ -1581,7 +1970,7 @@ impl DearPingService {
                         first_emitted_popup = pop_next_pending_popup(&mut guard, now_ms);
                     }
                     // Ensure the first emitted popup reflects the final backlog count after all unseen pings are enqueued
-                    let remaining_len = guard.persisted.pending_popups.len();
+                    let remaining_len = pending_popup_count(&guard.persisted);
                     if let Some(ref mut first) = first_emitted_popup {
                         first.queued_remaining = remaining_len;
                         if let Some(ref mut active) = guard.active_popup {
@@ -1657,6 +2046,8 @@ impl DearPingService {
                                 trim_seen_ids(&mut guard.persisted.seen_remote_ping_ids);
 
                                 let my_display_name = guard.persisted.profile.display_name.clone();
+                                let reply_to_id = sanitize_reply_id(ping.reply_to_id);
+                                let reply_to_message = sanitize_reply_message(ping.reply_to_message);
                                 guard.persisted.instant_pings.insert(
                                     0,
                                     InstantPing {
@@ -1672,6 +2063,8 @@ impl DearPingService {
                                         created_at_ms: ping.created_at_ms,
                                         acknowledged_at_ms: None,
                                         snoozed_until_ms: None,
+                                        reply_to_id,
+                                        reply_to_message: reply_to_message.clone(),
                                     },
                                 );
 
@@ -1686,10 +2079,11 @@ impl DearPingService {
                                         kind: HistoryKind::Instant,
                                         status: HistoryStatus::Delivered,
                                         timestamp_ms: now_ms,
-                                        detail: if suppressed {
-                                            format!("已暂存待补发 · 来自 {sender_name}")
-                                        } else {
-                                            format!("来自 {sender_name}")
+                                        detail: match (suppressed, reply_to_message.as_deref()) {
+                                            (true, Some(orig)) => format!("已暂存待补发 · 来自 {sender_name} · 回复 {orig}"),
+                                            (true, None) => format!("已暂存待补发 · 来自 {sender_name}"),
+                                            (false, Some(orig)) => format!("来自 {sender_name} · 回复 {orig}"),
+                                            (false, None) => format!("来自 {sender_name}"),
                                         },
                                     },
                                 );
@@ -1698,7 +2092,11 @@ impl DearPingService {
                                     id: ping.id,
                                 occurrence_key: None,
                                     source_kind: PopupSourceKind::InstantPing,
-                                    header_label: format!("来自 {sender_name}"),
+                                    header_label: popup_header_for_ping(
+                                        &sender_name,
+                                        reply_to_message.as_deref(),
+                                        false,
+                                    ),
                                     message: ping.content,
                                     avatar_id: sender_avatar_id,
                                     custom_avatar_url: sender_custom_avatar_url,
@@ -1712,8 +2110,11 @@ impl DearPingService {
                                     queued_remaining: 0,
                                     is_daily_reminder: false,
                                     relation: None,
+                                    reply_to_message,
                                 };
                                 popup = enqueue_popup(&mut guard, payload);
+                            } else {
+                                enrich_contact_reply(&mut guard, &contact_id, &ping);
                             }
                         }
                         WireLiveEvent::ProfileUpdated {
@@ -1758,24 +2159,16 @@ impl DearPingService {
                             responder_name,
                             timestamp_ms,
                         } => {
-                            if !peer_receipt_allowed(&guard.persisted, &contact_id, &ref_id, &source_kind.clone().unwrap_or(PopupSourceKind::InstantPing)) { return; }
+                            let source_kind = source_kind.unwrap_or(PopupSourceKind::InstantPing);
+                            let Some(history_kind) = peer_receipt_history_kind(&guard.persisted, &contact_id, &ref_id, &source_kind) else { return; };
                             let responder_name = contact_label(&guard.persisted, &contact_id, &responder_name);
                             let changed = devices::merge_peer_receipt(&mut guard.persisted, device_sync::NotificationReceipt {
-                                ref_id: ref_id.clone(), source_kind: source_kind.unwrap_or(PopupSourceKind::InstantPing), occurrence_key,
+                                ref_id: ref_id.clone(), source_kind, occurrence_key,
                                 status: ReceiptStatus::Acknowledged, timestamp_ms, snoozed_until_ms: None,
                             });
                             if !changed { return; }
                             reconcile_receipts(&mut guard, now_ms);
-                            let mut acked_outgoing = false;
-                            if let Some(p) = guard
-                                .persisted
-                                .instant_pings
-                                .iter_mut()
-                                .find(|p| p.id == ref_id)
-                            {
-                                p.acknowledged_at_ms = Some(timestamp_ms);
-                                acked_outgoing = p.direction == MessageDirection::Outgoing;
-                            }
+                            let acked_outgoing = history_kind == HistoryKind::Instant;
                             push_history(
                                 &mut guard.persisted.history,
                                 HistoryEntry {
@@ -1784,7 +2177,7 @@ impl DearPingService {
                                     title: format!("{responder_name} 已点击「知道啦」"),
                                     peer_name: responder_name,
                                     direction: MessageDirection::Outgoing,
-                                    kind: HistoryKind::Instant,
+                                    kind: history_kind,
                                     status: HistoryStatus::Acknowledged,
                                     timestamp_ms,
                                     detail: "对方已确认收到".to_string(),
@@ -1804,10 +2197,11 @@ impl DearPingService {
                             snoozed_until_ms,
                             snooze_minutes,
                         } => {
-                            if !peer_receipt_allowed(&guard.persisted, &contact_id, &ref_id, &source_kind.clone().unwrap_or(PopupSourceKind::InstantPing)) { return; }
+                            let source_kind = source_kind.unwrap_or(PopupSourceKind::InstantPing);
+                            let Some(history_kind) = peer_receipt_history_kind(&guard.persisted, &contact_id, &ref_id, &source_kind) else { return; };
                             let responder_name = contact_label(&guard.persisted, &contact_id, &responder_name);
                             let changed = devices::merge_peer_receipt(&mut guard.persisted, device_sync::NotificationReceipt {
-                                ref_id: ref_id.clone(), source_kind: source_kind.unwrap_or(PopupSourceKind::InstantPing), occurrence_key,
+                                ref_id: ref_id.clone(), source_kind, occurrence_key,
                                 status: ReceiptStatus::Snoozed, timestamp_ms: now_ms, snoozed_until_ms: Some(snoozed_until_ms),
                             });
                             if !changed { return; }
@@ -1822,7 +2216,7 @@ impl DearPingService {
                                     title: format!("{responder_name} 选择了稍后 {minutes} 分钟"),
                                     peer_name: responder_name,
                                     direction: MessageDirection::Outgoing,
-                                    kind: HistoryKind::Instant,
+                                    kind: history_kind,
                                     status: HistoryStatus::Snoozed,
                                     timestamp_ms: now_ms,
                                     detail: format!(
@@ -1921,6 +2315,35 @@ fn room_subscription_for_contact(contact: &Contact) -> Option<RoomSubscription> 
     })
 }
 
+fn notification_target_contact_id<'a>(state: &'a PersistedState, popup: &PopupPayload) -> Option<&'a str> {
+    match popup.source_kind {
+        PopupSourceKind::InstantPing => state.instant_pings.iter()
+            .find(|ping| ping.id == popup.id && ping.content == popup.message && ping.direction != MessageDirection::Outgoing)
+            .map(|ping| ping.target_contact_id.as_str()),
+        PopupSourceKind::ScheduledReminder => state.reminders.iter()
+            .find(|reminder| reminder.id == popup.id && reminder.direction != MessageDirection::Outgoing)
+            .map(|reminder| reminder.target_contact_id.as_str()),
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => None,
+    }
+}
+
+fn enrich_contact_reply(inner: &mut InnerState, contact_id: &str, wire: &WireInstantPing) {
+    if wire.reply_to_id.is_none() && wire.reply_to_message.is_none() { return; }
+    let Some(ping) = inner.persisted.instant_pings.iter_mut().find(|ping| {
+        ping.id == wire.id && ping.created_at_ms == wire.created_at_ms && ping.content == wire.content
+            && ping.direction == MessageDirection::Incoming && ping.target_contact_id == contact_id
+    }) else { return; };
+    if ping.reply_to_id.is_none() { ping.reply_to_id = sanitize_reply_id(wire.reply_to_id.clone()); }
+    if ping.reply_to_message.is_some() { return; }
+    let Some(quote) = sanitize_reply_message(wire.reply_to_message.clone()) else { return; };
+    ping.reply_to_message = Some(quote.clone());
+    for popup in inner.persisted.pending_popups.iter_mut().chain(inner.active_popup.iter_mut())
+        .filter(|popup| !popup.is_preview && popup.source_kind == PopupSourceKind::InstantPing && popup.id == wire.id) {
+        popup.header_label = popup_header_for_ping(&popup.sender_name, Some(&quote), popup.is_snooze_followup);
+        popup.reply_to_message = Some(quote.clone());
+    }
+}
+
 fn build_room_state_for_contact(
     persisted: &PersistedState,
     contact_id: &str,
@@ -1944,32 +2367,45 @@ fn build_room_state_for_contact(
         })
         .collect();
 
-    // Keep up to 30 unacknowledged outgoing pings (no 24h cutoff) so peers who were offline for days
-    // receive all missed messages upon booting back up; acknowledged pings leave the retained snapshot.
-    let recent_pings: Vec<WireInstantPing> = persisted
+    let outgoing: Vec<_> = persisted
         .instant_pings
         .iter()
-        .filter(|p| {
-            p.direction == MessageDirection::Outgoing
-                && p.target_contact_id == contact_id
-                && p.acknowledged_at_ms.is_none()
-        })
-        .take(MAX_SNAPSHOT_UNACKED_PINGS)
-        .map(|p| WireInstantPing {
+        .filter(|p| p.direction == MessageDirection::Outgoing && p.target_contact_id == contact_id)
+        .collect();
+    let to_wire = |p: &InstantPing| WireInstantPing {
             id: p.id.clone(),
             content: p.content.clone(),
             created_at_ms: p.created_at_ms,
-        })
+            reply_to_id: p.reply_to_id.clone(),
+            reply_to_message: p.reply_to_message.clone(),
+    };
+    let recent_pings: Vec<_> = outgoing.iter().copied().filter(|p| p.acknowledged_at_ms.is_none())
+        .take(MAX_SNAPSHOT_UNACKED_PINGS).map(to_wire).collect();
+    let primary_ids: HashSet<_> = recent_pings.iter().map(|p| p.id.as_str()).collect();
+    // Stable oldest-first positions include acknowledged messages. Empty pages
+    // let the transport clear obsolete retained publications even after restart.
+    let ordered: Vec<_> = outgoing.into_iter().rev().collect();
+    let backlog_pages = ordered.chunks(MAX_SNAPSHOT_UNACKED_PINGS)
+        .map(|chunk| chunk.iter().copied().filter(|p| p.acknowledged_at_ms.is_none() && !primary_ids.contains(p.id.as_str()))
+            .map(to_wire).collect())
         .collect();
 
     let (sender_custom_avatar_url, sender_animated_avatar_url) =
         crate::validation::split_animated_avatar(&persisted.profile.custom_avatar_url);
+    let mut deleted_reminders = persisted.reminder_scope_tombstones.get(contact_id).cloned().unwrap_or_default();
+    for (key, revision) in &persisted.device_sync.revisions {
+        let Some(id) = key.strip_prefix("reminder:") else { continue; };
+        if revision.digest.is_none() && revision.contact_scope.as_deref() == Some(contact_id) {
+            let current = deleted_reminders.entry(id.to_owned()).or_default();
+            if revision.version > *current { *current = revision.version.clone(); }
+        }
+    }
     let snapshot = WireStateSnapshot {
         contact_approval: contact.request_approval.clone(),
         sender_user_id: Some(persisted.device_sync.user_id.clone()),
         notification_receipts: persisted.notification_receipts.iter().filter(|receipt| persisted.instant_pings.iter().any(|p| p.id == receipt.ref_id && p.target_contact_id == contact_id) || persisted.reminders.iter().any(|r| r.id == receipt.ref_id && r.target_contact_id == contact_id)).cloned().collect(),
         reminder_versions: persisted.device_sync.revisions.iter().filter_map(|(key, rev)| key.strip_prefix("reminder:").filter(|_| rev.digest.is_some() && rev.contact_scope.as_deref() == Some(contact_id)).map(|id| (id.to_string(), rev.version.clone()))).collect(),
-        deleted_reminders: persisted.device_sync.revisions.iter().filter_map(|(key, rev)| key.strip_prefix("reminder:").filter(|_| rev.digest.is_none() && rev.contact_scope.as_deref() == Some(contact_id)).map(|id| (id.to_string(), rev.version.clone()))).collect(),
+        deleted_reminders,
         sender_device_id: persisted.profile.device_id.clone(),
         sender_name: persisted.profile.display_name.clone(),
         sender_avatar_id: persisted.profile.avatar_id.clone(),
@@ -1979,18 +2415,35 @@ fn build_room_state_for_contact(
         reminders,
         recent_pings,
         updated_at_ms: now_ms,
+        backlog_pages,
+        backlog_only: false,
     };
 
     Some((room, snapshot))
 }
 
-/// A contact may only process items sent to that contact, never local reminders
-/// or another contact's items. Unknown receipts are not stored speculatively.
-fn peer_receipt_allowed(state: &PersistedState, contact_id: &str, ref_id: &str, kind: &PopupSourceKind) -> bool {
+fn popup_history_kind(popup: &PopupPayload) -> HistoryKind {
+    match popup.source_kind {
+        PopupSourceKind::ScheduledReminder if popup.is_daily_reminder => HistoryKind::Daily,
+        PopupSourceKind::ScheduledReminder => HistoryKind::Once,
+        _ => HistoryKind::Instant,
+    }
+}
+
+/// Accept receipts only for records sent to this contact. Use the stored
+/// reminder schedule to derive the history category rather than the wire kind.
+fn peer_receipt_history_kind(state: &PersistedState, contact_id: &str, ref_id: &str, kind: &PopupSourceKind) -> Option<HistoryKind> {
     match kind {
-        PopupSourceKind::InstantPing => state.instant_pings.iter().any(|p| p.id == ref_id && p.target_contact_id == contact_id && p.direction == MessageDirection::Outgoing),
-        PopupSourceKind::ScheduledReminder => state.reminders.iter().any(|r| r.id == ref_id && r.target_contact_id == contact_id && r.direction == MessageDirection::Outgoing),
-        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => false,
+        PopupSourceKind::InstantPing => state.instant_pings.iter()
+            .any(|ping| ping.id == ref_id && ping.target_contact_id == contact_id && ping.direction == MessageDirection::Outgoing)
+            .then_some(HistoryKind::Instant),
+        PopupSourceKind::ScheduledReminder => state.reminders.iter()
+            .find(|reminder| reminder.id == ref_id && reminder.target_contact_id == contact_id && reminder.direction == MessageDirection::Outgoing)
+            .map(|reminder| match reminder.schedule {
+                ScheduleRule::Daily { .. } => HistoryKind::Daily,
+                ScheduleRule::Once { .. } => HistoryKind::Once,
+            }),
+        PopupSourceKind::ContactRequest | PopupSourceKind::ContactAccepted => None,
     }
 }
 
@@ -2027,11 +2480,11 @@ fn relabel_incoming(state: &mut PersistedState, contact_id: &str, name: &str) {
         match popup.source_kind {
             PopupSourceKind::InstantPing => {
                 popup.sender_name = name.to_string();
-                popup.header_label = if popup.is_snooze_followup {
-                    format!("来自 {name} · 稍后提醒")
-                } else {
-                    format!("来自 {name}")
-                };
+                popup.header_label = popup_header_for_ping(
+                    name,
+                    popup.reply_to_message.as_deref(),
+                    popup.is_snooze_followup,
+                );
             }
             PopupSourceKind::ScheduledReminder => popup.sender_name = name.to_string(),
             _ => {}
@@ -2063,6 +2516,25 @@ fn default_avatar_for_relation(relation: &RelationKind) -> &'static str {
     }
 }
 
+/// Contact IDs can be reused during device enrollment. A draft can detect a
+/// different peer under the same ID without receiving a room credential.
+fn recipient_token(contact: &Contact) -> String {
+    static SALT: OnceLock<[u8; 32]> = OnceLock::new();
+    let mut hash = Sha256::new();
+    hash.update(SALT.get_or_init(rand::random));
+    hash.update((contact.id.len() as u64).to_le_bytes());
+    hash.update(contact.id.as_bytes());
+    hash.update(contact.pairing_secret.trim().as_bytes());
+    hex::encode(hash.finalize())
+}
+
+fn check_recipient(contact: &Contact, expected: Option<&str>) -> Result<(), String> {
+    if expected.is_some_and(|expected| expected != recipient_token(contact)) {
+        return Err("recipient_changed".into());
+    }
+    Ok(())
+}
+
 fn build_snapshot(inner: &InnerState) -> AppStateSnapshot {
     let now_local = Local::now().naive_local();
     let reminders = inner
@@ -2091,6 +2563,7 @@ fn build_snapshot(inner: &InnerState) -> AppStateSnapshot {
             c.request_approval = None;
             c
         }).collect(),
+        recipient_tokens: inner.persisted.contacts.iter().map(|contact| (contact.id.clone(), recipient_token(contact))).collect(),
         reminders,
         instant_pings: inner.persisted.instant_pings.clone(),
         history: inner.persisted.history.clone(),
@@ -2116,6 +2589,18 @@ fn is_suppressed(inner: &InnerState) -> bool {
             (inner.persisted.device_sync.joining || (inner.persisted.device_sync.members.len() > 1 && !inner.devices_ready)))
 }
 
+fn can_present_popup(inner: &InnerState, popup: &PopupPayload) -> bool {
+    if !is_suppressed(inner) { return true; }
+    !inner.persisted.sync_settings.enabled && !inner.persisted.device_sync.removed && !inner.persisted.preferences.dnd_enabled
+        && !inner.runtime_suppressed && notification_target_contact_id(&inner.persisted, popup).is_some_and(|id| {
+            inner.persisted.contacts.iter().any(|contact| contact.id == id && contact.is_self)
+        })
+}
+
+fn pending_popup_count(state: &PersistedState) -> usize {
+    state.pending_popups.len() + state.deferred_overflow_pings.len()
+}
+
 /// Enqueues a non-preview popup or promotes it directly to `active_popup` if unsuppressed & idle.
 fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<PopupPayload> {
     popup.auto_expand = inner.persisted.preferences.auto_expand_popup;
@@ -2139,8 +2624,8 @@ fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<Popu
         return None;
     }
 
-    if !is_suppressed(inner) && inner.active_popup.is_none() {
-        popup.queued_remaining = inner.persisted.pending_popups.len();
+    if can_present_popup(inner, &popup) && inner.active_popup.is_none() {
+        popup.queued_remaining = pending_popup_count(&inner.persisted);
         remember_snooze_delivery(&mut inner.persisted, &popup);
         inner.active_popup = Some(popup.clone());
         return Some(popup);
@@ -2159,11 +2644,14 @@ fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<Popu
         {
             inner.persisted.pending_popups.remove(daily_idx);
         } else {
-            inner.persisted.pending_popups.remove(0);
+            let deferred = inner.persisted.pending_popups.remove(0);
+            if deferred.source_kind == PopupSourceKind::InstantPing {
+                inner.persisted.deferred_overflow_pings.insert(deferred.id);
+            }
         }
     }
     if let Some(ref mut active) = inner.active_popup {
-        active.queued_remaining = inner.persisted.pending_popups.len();
+        active.queued_remaining = pending_popup_count(&inner.persisted);
     }
     None
 }
@@ -2180,16 +2668,15 @@ fn pop_next_pending_popup(inner: &mut InnerState, now_ms: i64) -> Option<PopupPa
         }
     });
 
-    if is_suppressed(inner) || inner.active_popup.is_some() {
+    if inner.active_popup.is_some() {
         return None;
     }
-    if inner.persisted.pending_popups.is_empty() {
-        return None;
-    }
-
-    let mut next = inner.persisted.pending_popups.remove(0);
+    let index = inner.persisted.pending_popups.iter().position(|popup| can_present_popup(inner, popup));
+    let mut next = index.map(|index| inner.persisted.pending_popups.remove(index))
+        .or_else(|| devices::next_overflow_ping(inner, now_ms))?;
+    if next.source_kind == PopupSourceKind::InstantPing { inner.persisted.deferred_overflow_pings.remove(&next.id); }
     next.auto_expand = inner.persisted.preferences.auto_expand_popup;
-    next.queued_remaining = inner.persisted.pending_popups.len();
+    next.queued_remaining = pending_popup_count(&inner.persisted);
     remember_snooze_delivery(&mut inner.persisted, &next);
     inner.active_popup = Some(next.clone());
     Some(next)
@@ -2197,7 +2684,7 @@ fn pop_next_pending_popup(inner: &mut InnerState, now_ms: i64) -> Option<PopupPa
 
 fn default_preview_popup(persisted: &PersistedState, now_ms: i64) -> PopupPayload {
     PopupPayload {
-        id: format!("preview-{now_ms}"),
+        id: format!("preview-{}", uuid::Uuid::new_v4()),
                                 occurrence_key: None,
         source_kind: PopupSourceKind::ScheduledReminder,
         header_label: "定时提醒".to_string(),
@@ -2214,6 +2701,7 @@ fn default_preview_popup(persisted: &PersistedState, now_ms: i64) -> PopupPayloa
         queued_remaining: 0,
         is_daily_reminder: false,
         relation: None,
+        reply_to_message: None,
     }
 }
 
@@ -2265,6 +2753,7 @@ mod tests {
             .send_instant_ping(SendInstantPingInput {
                 content: "我想你啦!!".to_string(),
                 target_contact_id: "self".to_string(),
+                ..Default::default()
             })
             .unwrap();
         assert!(snap2.active_popup.is_some());
@@ -2373,6 +2862,8 @@ mod tests {
                     id: "ping-dnd-1".to_string(),
                     content: "晚安".to_string(),
                     created_at_ms: Utc::now().timestamp_millis(),
+                    reply_to_id: None,
+                    reply_to_message: None,
                 },
             },
         });
@@ -2495,14 +2986,20 @@ mod tests {
                         id: "offline-2".to_string(),
                         content: "第二条离线消息".to_string(),
                         created_at_ms: three_days_ago + 60_000,
+                        reply_to_id: None,
+                        reply_to_message: None,
                     },
                     WireInstantPing {
                         id: "offline-1".to_string(),
                         content: "第一条离线消息".to_string(),
                         created_at_ms: three_days_ago,
+                        reply_to_id: None,
+                        reply_to_message: None,
                     },
                 ],
                 updated_at_ms: now,
+                backlog_pages: vec![],
+                backlog_only: false,
             },
         });
         assert!(svc.get_active_popup().is_none());
@@ -2528,5 +3025,207 @@ mod tests {
         assert!(svc.get_active_popup().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_popup_acknowledges_original_and_delivers_reply_header_for_self_and_peer() {
+        let dir = std::env::temp_dir().join(format!("dearping-reply-{}", uuid::Uuid::new_v4()));
+        let store_a = Arc::new(JsonFileStore::new(dir.join("a.json")));
+        let store_b = Arc::new(JsonFileStore::new(dir.join("b.json")));
+        let svc_a = DearPingService::new(store_a, Arc::new(NoopSyncTransport)).unwrap();
+        let svc_b = DearPingService::new(store_b, Arc::new(NoopSyncTransport)).unwrap();
+        svc_a
+            .upsert_contact(UpsertContactInput {
+                id: Some("partner-default".into()),
+                name: "宝宝".into(),
+                relation: RelationKind::Partner,
+                avatar_id: "boy_beanie".into(),
+                custom_avatar_url: None,
+                pairing_secret: "reply-test-room".into(),
+            })
+            .unwrap();
+        svc_b
+            .upsert_contact(UpsertContactInput {
+                id: Some("partner-default".into()),
+                name: "老公".into(),
+                relation: RelationKind::Partner,
+                avatar_id: "girl_warm".into(),
+                custom_avatar_url: None,
+                pairing_secret: "reply-test-room".into(),
+            })
+            .unwrap();
+
+        // 1. Self reply: acknowledges old message, records history, and immediately shows new popup with "回复 <orig>".
+        svc_a
+            .send_instant_ping(SendInstantPingInput {
+                content: "记得喝水！".into(),
+                target_contact_id: "self".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let orig = svc_a.get_active_popup().unwrap();
+        let after_self_reply = svc_a
+            .reply_popup_for(
+                "好哒马上喝~".into(),
+                Some(crate::domain::NotificationRef {
+                    id: orig.id.clone(),
+                    occurrence_key: orig.occurrence_key.clone(),
+                }),
+            )
+            .unwrap();
+        let self_reply_popup = after_self_reply.active_popup.expect("self reply popup should show");
+        assert_eq!(self_reply_popup.message, "好哒马上喝~");
+        assert_eq!(self_reply_popup.reply_to_message.as_deref(), Some("记得喝水！"));
+        assert_eq!(self_reply_popup.header_label, "回复 记得喝水！");
+        assert!(after_self_reply
+            .instant_pings
+            .iter()
+            .find(|p| p.id == orig.id)
+            .unwrap()
+            .acknowledged_at_ms
+            .is_some());
+        assert!(after_self_reply.history.iter().any(|h| h.detail == "已回复" && h.ref_id == orig.id));
+        assert!(after_self_reply
+            .history
+            .iter()
+            .any(|h| h.detail == format!("回复 {}", after_self_reply.profile.display_name) && h.title == "好哒马上喝~"));
+        svc_a.acknowledge_popup().unwrap();
+
+        // 2. Remote peer receives message -> replies -> sender receives "回复 <orig>" popup & retained snapshot keeps reply metadata.
+        let room_id = derive_room_keys("reply-test-room").unwrap().room_id;
+        svc_b.handle_sync_inbound(SyncInbound::LiveEvent {
+            room_id: room_id.clone(),
+            contact_id: "partner-default".into(),
+            event: WireLiveEvent::InstantPing {
+                sender_user_id: None,
+                sender_device_id: "dev-a".into(),
+                sender_name: "A".into(),
+                sender_avatar_id: "girl_warm".into(),
+                sender_custom_avatar_url: None,
+                sender_animated_avatar_url: None,
+                ping: WireInstantPing {
+                    id: "peer-msg-1".into(),
+                    content: "晚上想吃什么？\n火锅还是烤肉".into(),
+                    created_at_ms: Utc::now().timestamp_millis(),
+                    reply_to_id: None,
+                    reply_to_message: None,
+                },
+            },
+        });
+        assert_eq!(svc_b.get_active_popup().unwrap().id, "peer-msg-1");
+        let after_b_reply = svc_b.reply_popup("吃火锅！".into()).unwrap();
+        assert!(after_b_reply.active_popup.is_none());
+        let sent_reply = after_b_reply
+            .instant_pings
+            .iter()
+            .find(|p| p.content == "吃火锅！")
+            .unwrap();
+        assert_eq!(sent_reply.reply_to_id.as_deref(), Some("peer-msg-1"));
+        assert_eq!(sent_reply.reply_to_message.as_deref(), Some("晚上想吃什么？ 火锅还是烤肉"));
+
+        let (_, snapshot) = build_room_state_for_contact(&svc_b.inner.lock().unwrap().persisted, "partner-default").unwrap();
+        assert_eq!(snapshot.recent_pings[0].reply_to_id.as_deref(), Some("peer-msg-1"));
+        assert_eq!(snapshot.recent_pings[0].reply_to_message.as_deref(), Some("晚上想吃什么？ 火锅还是烤肉"));
+
+        // Deliver snapshot to A (tests offline snapshot path + relabel preservation + snooze preservation).
+        svc_a.handle_sync_inbound(SyncInbound::StateSnapshot {
+            room_id,
+            contact_id: "partner-default".into(),
+            snapshot,
+        });
+        let a_popup = svc_a.get_active_popup().expect("A should receive reply popup");
+        assert_eq!(a_popup.message, "吃火锅！");
+        assert_eq!(a_popup.reply_to_message.as_deref(), Some("晚上想吃什么？ 火锅还是烤肉"));
+        assert_eq!(a_popup.header_label, "回复 晚上想吃什么？ 火锅还是烤肉");
+
+        // Renaming contact must not overwrite "回复 <orig>" header on queued popups.
+        svc_a.snooze_popup(Some(5)).unwrap();
+        {
+            let mut inner = svc_a.inner.lock().unwrap();
+            let now = Utc::now().timestamp_millis();
+            inner.persisted.instant_pings[0].snoozed_until_ms = Some(now - 1);
+            if let Some(r) = inner.persisted.notification_receipts.iter_mut().find(|r| r.ref_id == a_popup.id) {
+                r.snoozed_until_ms = Some(now - 1);
+            }
+        }
+        svc_a.tick_scheduler();
+        let snoozed_popup = svc_a.get_active_popup().expect("snoozed reply popup should re-fire");
+        assert_eq!(snoozed_popup.header_label, "回复 晚上想吃什么？ 火锅还是烤肉 · 稍后提醒");
+        assert_eq!(snoozed_popup.reply_to_message.as_deref(), Some("晚上想吃什么？ 火锅还是烤肉"));
+
+        // 3. Preview popup reply stays ephemeral without mutating durable history or pings.
+        let before_pings = svc_a.get_snapshot().instant_pings.len();
+        let before_history = svc_a.get_snapshot().history.len();
+        svc_a.trigger_preview_popup(None);
+        let preview_after = svc_a.reply_popup("预览回复测试".into()).unwrap();
+        let preview_reply = preview_after.active_popup.unwrap();
+        assert!(preview_reply.is_preview);
+        assert_eq!(preview_reply.header_label, "回复 记得喝水！");
+        assert_eq!(preview_reply.reply_to_message.as_deref(), Some("记得喝水！"));
+        assert_eq!(preview_after.instant_pings.len(), before_pings);
+        assert_eq!(preview_after.history.len(), before_history);
+
+        // 4. Backward compatibility: legacy JSON without reply_to_* fields deserializes cleanly.
+        let legacy_wire: WireInstantPing = serde_json::from_str(
+            r#"{"id":"legacy-1","content":"旧版本消息","created_at_ms":1000}"#,
+        )
+        .unwrap();
+        assert!(legacy_wire.reply_to_id.is_none());
+        assert!(legacy_wire.reply_to_message.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_popup_validates_inputs_and_rolls_back_on_storage_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct FailingStore {
+            saved: Mutex<PersistedState>,
+            fail: AtomicBool,
+        }
+        impl StateStore for FailingStore {
+            fn load(&self) -> Result<PersistedState, crate::storage::StorageError> {
+                Ok(self.saved.lock().unwrap().clone())
+            }
+            fn save(&self, state: &PersistedState) -> Result<(), crate::storage::StorageError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(crate::storage::StorageError::Io(std::io::Error::other("disk full")));
+                }
+                *self.saved.lock().unwrap() = state.clone();
+                Ok(())
+            }
+        }
+        let store = Arc::new(FailingStore {
+            saved: Mutex::new(PersistedState::new_default()),
+            fail: AtomicBool::new(false),
+        });
+        let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        assert_eq!(svc.reply_popup("   ".into()).unwrap_err(), "请输入想说的话");
+        assert_eq!(svc.reply_popup("hi".into()).unwrap_err(), "当前没有可回复的提醒");
+
+        svc.send_instant_ping(SendInstantPingInput {
+            content: "原始消息".into(),
+            target_contact_id: "self".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let active = svc.get_active_popup().unwrap();
+        assert_eq!(
+            svc.reply_popup_for(
+                "hi".into(),
+                Some(crate::domain::NotificationRef {
+                    id: "wrong-id".into(),
+                    occurrence_key: None,
+                }),
+            )
+            .unwrap_err(),
+            "该提醒已关闭或已切换"
+        );
+
+        let before = serde_json::to_value(svc.get_snapshot()).unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(svc.reply_popup("不会写入".into()).is_err());
+        assert_eq!(serde_json::to_value(svc.get_snapshot()).unwrap(), before);
+        assert_eq!(svc.get_active_popup().unwrap().id, active.id);
     }
 }

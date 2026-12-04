@@ -2,7 +2,7 @@ import type { Contact, RelationKind } from "../types";
 
 /** A pending request already has a channel secret, but has not been accepted. */
 export function isContactPaired(contact?: Contact | null): boolean {
-  return Boolean(contact?.pairing_secret.trim() && !contact.pending_request);
+  return Boolean(contact && (contact.is_paired ?? contact.pairing_secret.trim()) && !contact.pending_request);
 }
 
 export function contactRemark(contact: Contact | null): string {

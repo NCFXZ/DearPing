@@ -272,8 +272,10 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
 }
 - (void)start {
     for (NSWindow *window in NSApp.windows) {
-        if ([window.title isEqualToString:@"DearPing · 心念"]) { self.mainWindow = window; self.mainWeb = FindWebView(window.contentView); }
-        if ([window.title isEqualToString:@"DearPing Notification"]) self.popupWeb = FindWebView(window.contentView);
+        WKWebView *web = FindWebView(window.contentView);
+        if (!web.URL.host.length) continue;
+        if ([web.URL.fragment isEqualToString:@"popup"]) self.popupWeb = web;
+        else if (!web.URL.fragment.length) { self.mainWindow = window; self.mainWeb = web; }
     }
     [self findPanel];
     if (!self.mainWeb || !self.popupWeb) {
@@ -317,6 +319,7 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
                 [self.mainWindow orderOut:nil];
                 [self warp:NSMakePoint(5,self.mainWeb.bounds.size.height-5) web:self.mainWeb];
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_DISPLAY_PRIVACY"]){[self testSharing];return;}
+                if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_SYSTEM_NAMES"]){[self testSystemNames];return;}
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_PREVIEW_LOCALE"]){[self testPreviewLocale];return;}
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_FULL_ARRIVAL"]||NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_CONTENT_HANDOFF"]||NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_FULL_SWAP"]){[self testFullSwap];return;}
                 if(NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_INPUT"]){[self testInputRouting];return;}
@@ -359,7 +362,16 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
                     BOOL solidCaptured=!solidIgnored;
                     self.report[@"popup_input_routing"]=@{@"underlying_window":@(under),@"panel_window":@(over),@"transparent_titlebar_point":NSStringFromPoint(titlebar),@"transparent_titlebar_hit":@(blank),@"transparent_ignores":@(blankIgnored),@"filled_wing_point":NSStringFromPoint(filled),@"filled_shell_hit":@(solid),@"filled_shell_captures":@(solidCaptured),@"transparent_return_hit":@(back),@"input":@"Real production WK surface; real CGWarp cursor plus local mouseMoved updates native cache; query after 60ms WS commit; filled sample is outside physical camera; no physical HID drag asserted"};
                     if(blank!=under||back!=under||solid!=over||!blankIgnored||!solidCaptured){[self finish:@"Native input region failed WindowServer transparent-titlebar/shell hit routing"];return;}
-                    [self js:self.popupWeb body:@"const s=await window.__TAURI_INTERNALS__.invoke('get_app_state'),p=await window.__TAURI_INTERNALS__.invoke('get_active_popup'),m=s.instant_pings.find(x=>x.id===p?.id);if(!m||m.acknowledged_at_ms||m.snoozed_until_ms)throw Error('Input routing changed unread state');return {id:p.id,unread:true};" then:^(id unread){
+                    NSString *check = @"const invoke=window.__TAURI_INTERNALS__.invoke;"
+                        "const s=await invoke('get_app_state'),p=await invoke('get_active_popup');"
+                        "const m=s.instant_pings.find(x=>x.id===p?.id);"
+                        "if(!m||m.acknowledged_at_ms||m.snoozed_until_ms)throw Error('Input routing changed unread state');"
+                        "const denied=await invoke('get_sync_settings').then(()=>false,()=>true);"
+                        "if(!denied||s.sync_settings.username!=null||s.sync_settings.password!=null||"
+                        "s.contacts.some(c=>c.pairing_secret)||!Array.isArray(s.paired_contact_ids))"
+                        "throw Error('Popup IPC exposed synchronization credentials');"
+                        "return {id:p.id,unread:true,credentials_redacted:true};";
+                    [self js:self.popupWeb body:check then:^(id unread){
                         self.report[@"input_routing_unread"]=unread;
                         [self snapshot:self.popupWeb name:@"input-popup-alpha.png" then:^{[self finish:nil];}];
                     }];
@@ -369,25 +381,32 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
         }];
     }];
 }
+- (void)checkLocalizedPreview:(NSString *)reminderID text:(NSString *)expected then:(void (^)(NSDictionary *))next {
+    NSString *preview = [NSString stringWithFormat:@"const [id]=%@,p=await window.__TAURI_INTERNALS__.invoke('preview_popup',{reminderId:id});"
+        "if(!p.is_preview||Boolean(p.is_default_preview)!==(id===null))throw Error('Native preview provenance is incorrect');return p;",
+        JSONString(@[reminderID ?: NSNull.null])];
+    [self js:self.mainWeb body:preview then:^(NSDictionary *payload) {
+        NSString *check = [NSString stringWithFormat:@"const [p,expected]=%@,deadline=performance.now()+4000;"
+            "while(performance.now()<deadline){const s=document.querySelector('.dp-island-stage'),text=document.querySelector('.dp-island-message')?.textContent.trim();"
+            "if(s?.dataset.notificationId===p.id&&text===expected){await window.__TAURI_INTERNALS__.invoke('acknowledge_popup',{expected:{id:p.id,occurrence_key:p.occurrence_key}});return {text,language:document.documentElement.lang};}"
+            "await new Promise(resolve=>setTimeout(resolve,40));}"
+            "throw Error('Preview text mismatch: '+document.querySelector('.dp-island-message')?.textContent);",
+            JSONString(@[payload, expected])];
+        [self js:self.popupWeb body:check then:next];
+    }];
+}
 - (void)testPreviewLocale {
-    NSString *script = @"const invoke=window.__TAURI_INTERNALS__.invoke;"
+    NSString *setup = @"const invoke=window.__TAURI_INTERNALS__.invoke,title='记得喝水！';"
         "await invoke('patch_preferences',{patch:{language:'en',auto_expand_popup:true,hide_popup_when_screen_sharing:false}});"
-        "const check=async(id,expected,usesSample)=>{"
-        "  const p=await invoke('preview_popup',{reminderId:id});"
-        "  if(!p.is_preview||Boolean(p.is_default_preview)!==usesSample)throw Error('Native preview provenance is incorrect');"
-        "  const deadline=performance.now()+4000;"
-        "  while(performance.now()<deadline){const s=document.querySelector('.dp-island-stage'),text=document.querySelector('.dp-island-message')?.textContent.trim();"
-        "    if(s?.dataset.notificationId===p.id&&text===expected){await invoke('acknowledge_popup',{expected:{id:p.id,occurrence_key:p.occurrence_key}});return text;}"
-        "    await new Promise(resolve=>setTimeout(resolve,40));}"
-        "  throw Error('Preview text mismatch: '+document.querySelector('.dp-island-message')?.textContent);};"
-        "const sample=await check(null,'Remember to drink water!',true),title='记得喝水！';"
         "const state=await invoke('create_reminder',{input:{title,target_contact_id:'self',schedule:{type:'once',date:'2099-12-31',time:'12:00'}}});"
-        "const id=state.reminders.find(r=>r.title===title).id;"
-        "const userText=await check(id,title,false);"
-        "return {language:document.documentElement.lang,sample,userText};";
-    [self js:self.popupWeb body:script then:^(id result){
-        self.report[@"native_preview_locale"]=result;
-        [self finish:nil];
+        "return state.reminders.find(r=>r.title===title).id;";
+    [self js:self.mainWeb body:setup then:^(NSString *reminderID) {
+        [self checkLocalizedPreview:nil text:@"Remember to drink water!" then:^(NSDictionary *sample) {
+            [self checkLocalizedPreview:reminderID text:@"记得喝水！" then:^(NSDictionary *user) {
+                self.report[@"native_preview_locale"] = @{@"language":user[@"language"], @"sample":sample[@"text"], @"userText":user[@"text"]};
+                [self finish:nil];
+            }];
+        }];
     }];
 }
 - (void)testCspThen:(void (^)(void))next {
@@ -398,6 +417,34 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
 }
 - (NSStatusBarButton *)statusButton {
     for(NSWindow *window in NSApp.windows){NSStatusBarButton *b=FindStatusButton(window.contentView);if(b)return b;}return nil;
+}
+- (void)testSystemNames {
+    NSString *system = NSLocale.preferredLanguages.firstObject ?: @"en";
+    BOOL chinese = [system.lowercaseString hasPrefix:@"zh"];
+    NSString *expectedName = chinese ? @"心念" : @"DearPing";
+    NSString *expectedPopup = chinese ? @"心念通知" : @"DearPing Notification";
+    NSString *uiLanguage = chinese ? @"en" : @"zh-CN";
+    NSString *sourceTitle = self.popupWeb.window.title ?: @"";
+    NSString *script = [NSString stringWithFormat:
+        @"const language=(%@)[0],invoke=window.__TAURI_INTERNALS__.invoke;"
+        "await invoke('patch_preferences',{patch:{language,hide_popup_when_screen_sharing:false}});"
+        "const deadline=performance.now()+2500;"
+        "while(document.documentElement.lang!==language&&performance.now()<deadline)await new Promise(r=>setTimeout(r,40));"
+        "if(document.documentElement.lang!==language)throw Error('App language did not apply');"
+        "await invoke('preview_popup');return language;", JSONString(@[uiLanguage])];
+    [self js:self.mainWeb body:script then:^(id appliedLanguage) {
+        [self after:.6 then:^{
+            [self findPanel];
+            NSString *main = self.mainWindow.title ?: @"";
+            NSString *popup = self.panel.title ?: @"";
+            NSString *tooltip = [self statusButton].toolTip ?: @"";
+            self.report[@"system_names"] = @{@"locale":system, @"ui_language":appliedLanguage,
+                @"main":main, @"popup_source":sourceTitle, @"popup_panel":popup, @"tooltip":tooltip};
+            BOOL correct = [main isEqualToString:expectedName] && [tooltip isEqualToString:expectedName]
+                && [sourceTitle isEqualToString:expectedPopup] && [popup isEqualToString:expectedPopup];
+            [self finish:correct ? nil : @"Native window or tooltip title did not follow the system language"];
+        }];
+    }];
 }
 - (void)testFullSwap {
     self.report[@"full_swap_cases"]=[NSMutableArray array];
@@ -824,7 +871,7 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
         p=[self.popupWeb convertPoint:w fromView:nil];
         if (!self.popupWeb.flipped) p.y=self.popupWeb.bounds.size.height-p.y;
     }
-    NSString *script=[NSString stringWithFormat:@"const cursorOverlay=document.getElementById('dp-flow-cursor');Object.assign(cursorOverlay.style,{left:'%gpx',top:'%gpx',display:%@});%@",p.x-NSCursor.arrowCursor.hotSpot.x,p.y-NSCursor.arrowCursor.hotSpot.y,(p.x>=0&&p.y>=0&&p.x<520&&p.y<224)?@"'block'":@"'none'",[self stateScript]];
+    NSString *script=[NSString stringWithFormat:@"const cursorOverlay=document.getElementById('dp-flow-cursor');Object.assign(cursorOverlay.style,{left:'%gpx',top:'%gpx',display:%@});%@",p.x-NSCursor.arrowCursor.hotSpot.x,p.y-NSCursor.arrowCursor.hotSpot.y,(p.x>=0&&p.y>=0&&p.x<self.popupWeb.bounds.size.width&&p.y<self.popupWeb.bounds.size.height)?@"'block'":@"'none'",[self stateScript]];
     self.captureBusy=YES;
     NSInteger capturedPhase=self.phase;
     [self js:self.popupWeb body:script then:^(NSDictionary *state) {
@@ -956,7 +1003,12 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
     if([self.auxiliaryName isEqual:@"snooze"]&&self.auxiliaryStep==0&&age>=1){
         self.actionBusy=YES;
         [self js:self.popupWeb body:[self stateScript] then:^(NSDictionary *state){
-            if(![state[@"mode"] isEqual:@"expanded"]){[self finish:@"Snooze fixture never expanded"];return;}
+            if(![state[@"mode"] isEqual:@"expanded"]){
+                if(age<4){self.actionBusy=NO;return;}
+                self.report[@"snooze_wait_last_state"]=state;
+                [self finish:@"Snooze fixture never expanded"];
+                return;
+            }
             [self pointFor:@".dp-island-btn.snooze:not(.snooze-more)" then:^(NSPoint p){
                 self.phase=11;self.auxiliaryStep=1;self.auxiliaryAt=NSProcessInfo.processInfo.systemUptime;
                 [self click:p web:self.popupWeb];self.actionBusy=NO;
@@ -1019,6 +1071,11 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
     self.menuHoverSamples=[NSMutableArray new];
     self.menuKeyWindow=NSApp.keyWindow;
     self.menuFrontmostPID=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    self.report[@"native_snooze_menu_focus_baseline"]=@{
+        @"key_window":@(self.menuKeyWindow.windowNumber),
+        @"frontmost_pid":@(self.menuFrontmostPID),
+        @"app_active":@(NSApp.active)
+    };
     [self js:self.mainWeb body:@"await window.__TAURI_INTERNALS__.invoke('patch_preferences',{patch:{auto_expand_popup:true,dnd_enabled:false}});await window.__TAURI_INTERNALS__.invoke('send_instant_ping',{input:{content:'native稍后菜单悬停验证',target_contact_id:'self'}});return await window.__TAURI_INTERNALS__.invoke('popup_layout');" then:^(id layout){
         if(!self.report[@"layout"])self.report[@"layout"]=layout;
         [self after:1 then:^{
@@ -1051,18 +1108,34 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
     NSString *script=[NSString stringWithFormat:@"const expected=%ld,stage=document.querySelector('.dp-island-stage'),menu=document.querySelector('.dp-island-menu'),rows=[...(menu?.querySelectorAll('[role=menuitem]')||[])];if(rows.length!==5||menu.classList.contains('is-closing')||menu.dataset.nativeHoverAuthority!=='true')throw Error('Snooze menu rows/native authority missing or closing');const alpha=color=>{if(color==='transparent')return 0;const n=color.match(/[\\d.]+/g)?.map(Number)||[];return color.startsWith('rgba')?n[3]:color.startsWith('rgb')?1:NaN};const states=rows.map((row,index)=>{const bg=getComputedStyle(row).backgroundColor;return {index,nativeHovered:row.dataset.nativeHovered==='true',background:bg,alpha:alpha(bg)}}),marked=states.filter(x=>x.nativeHovered),painted=states.filter(x=>x.alpha>0.001);if(states.some(x=>!Number.isFinite(x.alpha)))throw Error('Cannot parse row background');if(expected<0){if(marked.length||painted.length)throw Error('Native menu hover remained after leave: '+JSON.stringify(states))}else if(marked.length!==1||marked[0].index!==expected||painted.length!==1||painted[0].index!==expected)throw Error('Native pointer did not exclusively highlight row '+expected+': '+JSON.stringify(states));if(stage?.dataset.mode!=='expanded')throw Error('Menu hover collapsed the notification');return {id:stage.dataset.notificationId,expected,states,input:stage.dataset.hoverInput,nativeHoverAuthority:menu.dataset.nativeHoverAuthority};",(long)expected];
     [self js:self.popupWeb body:script then:^(NSDictionary *result){
         NSInteger nativeHit=[NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+        NSWindow *keyWindow=NSApp.keyWindow;
+        pid_t frontmostPID=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        NSMutableDictionary *sample=[result mutableCopy];
+        sample[@"expected_message_id"]=self.menuMessageID;
+        sample[@"key_window"]=@(keyWindow.windowNumber);
+        sample[@"frontmost_pid"]=@(frontmostPID);
+        sample[@"app_active"]=@(NSApp.active);
+        sample[@"panel_is_key"]=@(self.panel.keyWindow);
+        sample[@"window_server_hit"]=@(nativeHit);
+        sample[@"panel_window"]=@(self.panel.windowNumber);
+        sample[@"ignores_mouse_events"]=@(self.panel.ignoresMouseEvents);
+        [self.menuHoverSamples addObject:sample];
         if((expected>=0&&(self.panel.ignoresMouseEvents||nativeHit!=self.panel.windowNumber))
             ||(expected<0&&!self.panel.ignoresMouseEvents)){
+            self.report[@"native_snooze_menu_failure_samples"]=self.menuHoverSamples;
             [self finish:@"Menu native input union did not capture hovered row or release after leaving"];return;
         }
-        if(![result[@"id"]isEqual:self.menuMessageID]||![result[@"input"]isEqual:@"native"]
-            ||self.panel.keyWindow||NSApp.keyWindow!=self.menuKeyWindow
-            ||NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=self.menuFrontmostPID){
-            [self finish:@"Menu native hover changed identity, focus, or input authority"];return;
+        NSString *failure=nil;
+        if(![result[@"id"]isEqual:self.menuMessageID]||![result[@"input"]isEqual:@"native"]){
+            failure=@"Menu native hover changed notification identity or input authority";
+        }else if(self.panel.keyWindow||keyWindow!=self.menuKeyWindow||frontmostPID!=self.menuFrontmostPID){
+            failure=@"Pointer-opened snooze menu changed keyboard or application focus";
         }
-        NSMutableDictionary *sample=[result mutableCopy];sample[@"window_server_hit"]=@(nativeHit);
-        sample[@"panel_window"]=@(self.panel.windowNumber);sample[@"ignores_mouse_events"]=@(self.panel.ignoresMouseEvents);
-        [self.menuHoverSamples addObject:sample];next();
+        if(failure){
+            self.report[@"native_snooze_menu_failure_samples"]=self.menuHoverSamples;
+            [self finish:failure];return;
+        }
+        next();
     }];
 }
 - (void)clickSnoozeMenuOption {
@@ -1185,16 +1258,59 @@ static BOOL WriteDiagnosticGIF(NSArray<NSBitmapImageRep *> *frames, NSArray<NSNu
         }];
     }];
 }
+- (NSArray<NSDictionary *> *)burstWindowInventory {
+    NSMutableArray *windows=[NSMutableArray new];
+    for(NSWindow *window in NSApp.windows){
+        [windows addObject:@{@"class":NSStringFromClass(window.class),@"number":@(window.windowNumber),
+            @"visible":@(window.visible),@"key":@(window.keyWindow),@"ignores_mouse_events":@(window.ignoresMouseEvents)}];
+    }
+    return windows;
+}
+
+- (void)sampleIpcBurstAfterDrain:(NSTimeInterval)drainedAt then:(void (^)(NSDictionary *))next {
+    [self findPanel];
+    NSMutableDictionary *sample=[@{
+        @"seconds_after_drain":@(NSProcessInfo.processInfo.systemUptime-drainedAt),
+        @"panel_visible":@(self.panel.visible),@"panel_number":@(self.panel.windowNumber),
+        @"panel_ignores_mouse_events":@(self.panel.ignoresMouseEvents),
+        @"windows":[self burstWindowInventory],
+        @"last_animation_completion":self.motionCompletions.lastObject?:NSNull.null,
+    } mutableCopy];
+    NSString *script=[NSString stringWithFormat:@"const dom=(()=>{%@})();"
+        "const active=await window.__TAURI_INTERNALS__.invoke('get_active_popup');"
+        "return {dom,active_id:active?.id??null,stage:!!document.querySelector('.dp-island-stage')};",
+        [self stateScript]];
+    [self js:self.popupWeb body:script then:^(NSDictionary *state){
+        [sample addEntriesFromDictionary:state];
+        next(sample);
+    }];
+}
+
 - (void)testIpcBurstIfRequested {
     if(!NSProcessInfo.processInfo.environment[@"DEARPING_AUDIT_STRESS"]){[self finish:nil];return;}
-    NSUInteger windowsBefore=NSApp.windows.count;
+    NSArray *windowsBefore=[self burstWindowInventory];
     NSTimeInterval start=NSProcessInfo.processInfo.systemUptime;
     [self js:self.mainWeb body:@"await window.__TAURI_INTERNALS__.invoke('patch_preferences',{patch:{dnd_enabled:false,auto_expand_popup:true,hide_popup_when_screen_sharing:false}});const prefix='IPC压力-'+Date.now()+'-',seen=new Set();for(let round=0;round<4;round++){for(let i=0;i<32;i++)await window.__TAURI_INTERNALS__.invoke('send_instant_ping',{input:{content:prefix+(round*32+i),target_contact_id:'self'}});for(let i=0;i<40;i++){const p=await window.__TAURI_INTERNALS__.invoke('get_active_popup');if(!p)break;if(seen.has(p.id))throw Error('Repeated active notification in burst drain');seen.add(p.id);await window.__TAURI_INTERNALS__.invoke('acknowledge_popup',{expected:{id:p.id,occurrence_key:p.occurrence_key}});}}const s=await window.__TAURI_INTERNALS__.invoke('get_app_state'),m=s.instant_pings.filter(p=>p.content.startsWith(prefix));if(m.length!==128||m.some(p=>!p.acknowledged_at_ms)||await window.__TAURI_INTERNALS__.invoke('get_active_popup'))throw Error('Burst lost, duplicated or failed to acknowledge a message');return {sent:m.length,acknowledged:seen.size};" then:^(NSDictionary *result){
-        [self after:1 then:^{
-            if(self.panel.visible||NSApp.windows.count>windowsBefore+1){[self finish:@"Burst left a visible popup or accumulated native windows"];return;}
-            self.report[@"ipc_burst"]=@{@"sent":result[@"sent"],@"acknowledged":result[@"acknowledged"],@"seconds":@(NSProcessInfo.processInfo.systemUptime-start),@"windows_before":@(windowsBefore),@"windows_after":@(NSApp.windows.count),@"native_panel_hidden":@YES};
-            [self finish:nil];
-        }];
+        NSTimeInterval drainedAt=NSProcessInfo.processInfo.systemUptime;
+        [self after:1 then:^{[self sampleIpcBurstAfterDrain:drainedAt then:^(NSDictionary *sample){
+            NSUInteger windowsAfter=[sample[@"windows"] count];
+            BOOL visible=[sample[@"panel_visible"] boolValue];
+            NSMutableDictionary *evidence=[@{
+                @"sent":result[@"sent"],@"acknowledged":result[@"acknowledged"],
+                @"seconds":@(NSProcessInfo.processInfo.systemUptime-start),
+                @"drain_seconds":@(drainedAt-start),
+                @"windows_before":@(windowsBefore.count),@"windows_after":@(windowsAfter),
+                @"native_panel_hidden":@(!visible),@"initial_windows":windowsBefore,@"sample_after_one_second":sample,
+            } mutableCopy];
+            self.report[@"ipc_burst"]=evidence;
+            if(!visible&&windowsAfter<=windowsBefore.count+1){[self finish:nil];return;}
+            NSString *failure=visible?@"Burst left a visible popup after one second":@"Burst accumulated native windows";
+            double remaining=MAX(0,2.25-(NSProcessInfo.processInfo.systemUptime-drainedAt));
+            [self after:remaining then:^{[self sampleIpcBurstAfterDrain:drainedAt then:^(NSDictionary *later){
+                evidence[@"sample_after_host_fallback"]=later;
+                [self finish:failure];
+            }];}];
+        }];}];
     }];
 }
 

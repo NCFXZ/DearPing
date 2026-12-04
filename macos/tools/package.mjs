@@ -1,7 +1,7 @@
 // Prepare the token-derived installer artwork, then build a local arm64 candidate.
 // No installation, publishing, login-item changes, or Developer ID credentials.
 import { createRequire } from "node:module";
-import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync, cpSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, cpSync, renameSync } from "node:fs";
 import { resolve, dirname, join, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,7 @@ function px(name) {
 const geometry = { width: px("installer-width"), height: px("installer-height"), appX: px("installer-icon-x"),
   targetX: px("installer-target-x"), iconY: px("installer-icon-y"), iconSize: px("installer-icon-size") };
 const base = JSON.parse(readFileSync(join(tauri, "tauri.conf.json"), "utf8"));
+const releaseConfig = join(tauri, "tauri.release.conf.json");
 const temporary = mkdtempSync(join(tmpdir(), "dearping-packaging-"));
 try {
   const compiled = buildSync({ entryPoints: [join(artwork, "installer-artwork.tsx")], bundle: true, platform: "node", format: "cjs",
@@ -57,37 +58,45 @@ try {
     run(process.execPath, [cli, "icon", join(root, "shared/assets/icon/app-icon.svg"), "--output", generated]);
     cpSync(join(generated, "icon.icns"), join(tauri, "icons/icon.icns"));
   }
-  const release = { bundle: { active: true, targets: ["app", "dmg"], icon: ["icons/icon.icns", "icons/32x32.png", "icons/128x128.png"],
-    resources: { "../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md", "../packaging/THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt" },
-    macOS: { minimumSystemVersion: "13.0", signingIdentity: "-", hardenedRuntime: true, infoPlist: "Info.plist",
-      dmg: { background: "../packaging/installer-background.png", windowSize: { width: geometry.width, height: geometry.height },
-        appPosition: { x: geometry.appX, y: geometry.iconY }, applicationFolderPosition: { x: geometry.targetX, y: geometry.iconY } } } } };
-  writeFileSync(join(tauri, "tauri.release.conf.json"), JSON.stringify(release, null, 2) + "\n");
+  const release = JSON.parse(readFileSync(releaseConfig, "utf8"));
+  const dmg = release.bundle.macOS.dmg;
+  dmg.windowSize = { width: geometry.width, height: geometry.height };
+  dmg.appPosition = { x: geometry.appX, y: geometry.iconY };
+  dmg.applicationFolderPosition = { x: geometry.targetX, y: geometry.iconY };
+  writeFileSync(releaseConfig, JSON.stringify(release, null, 2) + "\n");
   writeFileSync(join(artwork, "installer-manifest.json"), JSON.stringify({ version: base.version, geometry, layout,
     originalAppIcon: "shared/assets/icon/app-icon.svg", arrow: "shared/ui/src/components/Icons.tsx:IconChevronRight",
     backgroundHasFinderIcons: false, sha256: createHash("sha256").update(readFileSync(join(artwork, "installer-background.png"))).digest("hex") }, null, 2) + "\n");
   console.log(`Prepared installer artwork and release overlay for ${base.version}.`);
   if (args.has("--build") || args.has("--dmg-only")) {
-    if (!existsSync(join(root, "THIRD_PARTY_NOTICES.md"))) throw new Error("Generate THIRD_PARTY_NOTICES.md before bundling.");
     if (process.env.CARGO_TARGET_DIR && !isAbsolute(process.env.CARGO_TARGET_DIR)) throw new Error("CARGO_TARGET_DIR must be absolute for repeatable package paths.");
-    if (args.has("--build")) run(process.execPath, [cli, "build", "--config", join(tauri, "tauri.release.conf.json"), "--", "--locked"], platform);
+    if (args.has("--build")) run(process.execPath, [cli, "build", "--config", releaseConfig, "--", "--locked"], platform);
     const target = process.env.CARGO_TARGET_DIR || join(tauri, "target");
     const bundle = join(target, "release/bundle");
+    const appName = `${base.productName}.app`;
+    const app = join(bundle, "macos", appName);
     const dmgDirectory = join(bundle, "dmg");
     const script = join(dmgDirectory, "bundle_dmg.sh");
     const image = join(dmgDirectory, `${base.productName}_${base.version}_aarch64.dmg`);
     if (!existsSync(script) || !existsSync(image)) throw new Error("Tauri did not produce its expected arm64 DMG and create-dmg helper.");
     // Tauri exposes no icon-size setting. Reuse its generated helper rather than
     // vendor a second DMG implementation; the real Finder icons must be 80pt.
+    // File Provider can add Finder metadata after signing. Stage only the bundle
+    // without those attributes, keeping the code and resource seals intact.
+    const stagedBundle = join(temporary, "dmg-source");
+    mkdirSync(stagedBundle);
+    const stagedApp = join(stagedBundle, appName);
+    run("ditto", ["--norsrc", "--noextattr", app, stagedApp]);
+    run("codesign", ["--verify", "--deep", "--strict", stagedApp]);
     const styledImage = join(dmgDirectory, `.${base.productName}_${base.version}_styled.dmg`);
     if (existsSync(styledImage)) rmSync(styledImage);
     try {
       run("bash", [script, "--volname", base.productName, "--volicon", join(tauri, "icons/icon.icns"),
         "--background", join(artwork, "installer-background.png"), "--window-size", String(geometry.width), String(geometry.height),
         "--icon-size", String(geometry.iconSize), "--text-size", String(px("fs-body")),
-        "--icon", `${base.productName}.app`, String(geometry.appX), String(geometry.iconY),
-        "--app-drop-link", String(geometry.targetX), String(geometry.iconY), "--hide-extension", `${base.productName}.app`,
-        styledImage, join(bundle, "macos")], dmgDirectory);
+        "--icon", appName, String(geometry.appX), String(geometry.iconY),
+        "--app-drop-link", String(geometry.targetX), String(geometry.iconY), "--hide-extension", appName,
+        styledImage, stagedBundle], dmgDirectory);
     } catch (error) {
       // Keep Tauri's original candidate intact if the styled rebuild fails.
       if (existsSync(styledImage)) rmSync(styledImage);
@@ -96,6 +105,6 @@ try {
     run("codesign", ["--force", "--sign", "-", styledImage]);
     run("hdiutil", ["verify", styledImage]);
     renameSync(styledImage, image);
-    console.log(`Candidate app: ${join(bundle, "macos", `${base.productName}.app`)}\nCandidate DMG: ${image}\nAd-hoc signed; not notarized. No publication performed.`);
+    console.log(`Candidate app: ${app}\nCandidate DMG: ${image}\nAd-hoc signed; not notarized. No publication performed.`);
   }
 } finally { rmSync(temporary, { recursive: true, force: true }); }

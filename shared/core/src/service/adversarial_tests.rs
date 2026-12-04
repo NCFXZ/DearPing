@@ -26,6 +26,39 @@ impl SyncTransport for RecordingTransport {
 }
 
 #[test]
+fn stale_drafts_cannot_use_a_contact_id_reassigned_to_a_different_peer() {
+    let id = "partner-default";
+    let mut state = PersistedState::new_default();
+    state.contacts.iter_mut().find(|contact| contact.id == id).unwrap().pairing_secret = "first-paired-room".into();
+    let store = Arc::new(MemoryStore(Mutex::new(state)));
+    let service = DearPingService::new(store, Arc::new(NoopSyncTransport)).unwrap();
+    let token = service.get_snapshot().recipient_tokens[id].clone();
+    service.patch_contact(PatchContactInput { id: id.into(), name: Some("New remark".into()), relation: None }).unwrap();
+    assert_eq!(service.get_snapshot().recipient_tokens[id], token);
+    let reminder = || CreateReminderInput {
+        title: "Reminder draft".into(), target_contact_id: id.into(),
+        schedule: ScheduleRule::Daily { times: vec!["11:00".into()] },
+    };
+    let existing = service.create_reminder_for_recipient(reminder(), Some(&token)).unwrap().reminders[0].reminder.id.clone();
+
+    // Enrollment can preserve a different computer's contact under this ID.
+    service.inner.lock().unwrap().persisted.contacts.iter_mut()
+        .find(|contact| contact.id == id).unwrap().pairing_secret = "other-paired-room".into();
+    let ping = || SendInstantPingInput { content: "Unsaved draft".into(), target_contact_id: id.into(), ..Default::default() };
+    let patch = PatchReminderInput { id: existing, title: Some("Edited draft".into()), target_contact_id: None,
+        schedule: None, expected_target_contact_id: Some(id.into()) };
+    assert_eq!(service.send_instant_ping_for_recipient(ping(), Some(&token)).unwrap_err(), "recipient_changed");
+    assert_eq!(service.send_quick_ping_for_recipient(ping(), Some(&token)).unwrap_err(), "recipient_changed");
+    assert_eq!(service.create_reminder_for_recipient(reminder(), Some(&token)).unwrap_err(), "recipient_changed");
+    assert_eq!(service.patch_reminder_for_recipient(patch, Some(&token)).unwrap_err(), "recipient_changed");
+    let current = service.get_snapshot();
+    assert!(current.instant_pings.is_empty());
+    assert_eq!(current.reminders.len(), 1);
+    assert_eq!(current.reminders[0].reminder.title, "Reminder draft");
+    assert!(service.send_instant_ping_for_recipient(ping(), Some(&current.recipient_tokens[id])).is_ok());
+}
+
+#[test]
 fn failed_startup_migration_or_unread_recovery_never_starts_the_transport() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct StartupStore { value: MemoryStore, writes: AtomicUsize, fail_on: AtomicUsize }
@@ -75,7 +108,7 @@ fn failed_contact_catchup_keeps_unread_work_paused_until_a_durable_retry() {
     let store=failing_store();
     store.value.0.lock().unwrap().contacts.iter_mut().find(|c|c.id=="partner-default").unwrap().pairing_secret="test-default-room".into();
     let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
-    svc.send_instant_ping(SendInstantPingInput{content:"Wait for durable catchup".into(),target_contact_id:"self".into()}).unwrap();
+    svc.send_instant_ping(SendInstantPingInput{content:"Wait for durable catchup".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
     let id=svc.get_active_popup().unwrap().id;
     svc.handle_sync_inbound(SyncInbound::ContactSyncStarted);
     let before=serde_json::to_value(svc.get_snapshot()).unwrap();
@@ -95,7 +128,7 @@ fn failed_device_snapshot_or_catchup_does_not_publish_uncommitted_membership_or_
     for snapshot_phase in [false,true] {
         let store=failing_store();let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
         svc.create_my_device_code("A".into()).unwrap();
-        svc.send_instant_ping(SendInstantPingInput{content:"Retry durable device catchup".into(),target_contact_id:"self".into()}).unwrap();
+        svc.send_instant_ping(SendInstantPingInput{content:"Retry durable device catchup".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
         let id=svc.get_active_popup().unwrap().id;
         svc.handle_sync_inbound(SyncInbound::DeviceSyncStarted);
         let event=if snapshot_phase {
@@ -153,7 +186,7 @@ fn failed_user_writes_do_not_leak_messages_reminders_or_contacts_into_a_later_sa
     svc.upsert_contact(contact(Some("partner-default".into()),"Original peer")).unwrap();
     tx.states.lock().unwrap().clear();tx.live.lock().unwrap().clear();
     store.fail.store(true,Ordering::SeqCst);
-    assert!(svc.send_instant_ping(SendInstantPingInput{content:"Failed outgoing".into(),target_contact_id:"partner-default".into()}).is_err());
+    assert!(svc.send_instant_ping(SendInstantPingInput{content:"Failed outgoing".into(),target_contact_id:"partner-default".into(),..Default::default()}).is_err());
     assert!(svc.create_reminder(CreateReminderInput{title:"Failed reminder".into(),target_contact_id:"partner-default".into(),schedule:ScheduleRule::Daily{times:vec!["12:00".into()]}}).is_err());
     assert!(svc.upsert_contact(contact(Some("partner-default".into()),"Must not rename")).is_err());
     assert!(svc.upsert_contact(contact(None,"Must not add")).is_err());
@@ -161,7 +194,7 @@ fn failed_user_writes_do_not_leak_messages_reminders_or_contacts_into_a_later_sa
     assert_eq!(failed.contacts.len(),2);assert_eq!(failed.contacts.iter().find(|c|c.id=="partner-default").unwrap().name,"Original peer");
     assert!(tx.states.lock().unwrap().is_empty());assert!(tx.live.lock().unwrap().is_empty());
     store.fail.store(false,Ordering::SeqCst);
-    let saved=svc.send_instant_ping(SendInstantPingInput{content:"Only successful outgoing".into(),target_contact_id:"partner-default".into()}).unwrap();
+    let saved=svc.send_instant_ping(SendInstantPingInput{content:"Only successful outgoing".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap();
     assert_eq!(saved.instant_pings.len(),1);assert_eq!(saved.instant_pings[0].content,"Only successful outgoing");
     for state in tx.states.lock().unwrap().iter(){assert!(state.reminders.is_empty());assert!(state.recent_pings.iter().all(|p|p.content=="Only successful outgoing"));}
     assert_eq!(store.load().unwrap().instant_pings.len(),1);
@@ -178,7 +211,7 @@ fn failed_device_enrollment_and_rename_restore_identity_and_notification_state()
     store.fail.store(true,Ordering::SeqCst);assert!(svc.rename_my_device("Failed rename".into()).is_err());
     assert_eq!(svc.get_snapshot().device_sync.device_name,"Original device");
     let joining_store=failing_store();let joining=DearPingService::new(joining_store.clone(),Arc::new(NoopSyncTransport)).unwrap();
-    joining.send_instant_ping(SendInstantPingInput{content:"Keep active on failed enrollment".into(),target_contact_id:"self".into()}).unwrap();
+    joining.send_instant_ping(SendInstantPingInput{content:"Keep active on failed enrollment".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
     let before=joining.get_snapshot();joining_store.fail.store(true,Ordering::SeqCst);
     assert!(joining.join_my_devices(code.clone(),"Joiner".into()).is_err());
     let failed=joining.get_snapshot();assert!(!failed.device_sync.enabled);assert_eq!(failed.device_sync.user_id,before.device_sync.user_id);
@@ -193,7 +226,50 @@ fn service() -> DearPingService {
 }
 fn room(secret: &str) -> String { derive_room_keys(secret).unwrap().room_id }
 fn wire() -> WireStateSnapshot {
-    WireStateSnapshot { sender_user_id: None, contact_approval: None, notification_receipts: vec![], reminder_versions: Default::default(), deleted_reminders: Default::default(), sender_device_id:"peer".into(), sender_name:"Peer".into(), sender_avatar_id:"boy_beanie".into(), sender_custom_avatar_url:None,sender_animated_avatar_url:None, sender_dnd_enabled:false, reminders:vec![],recent_pings:vec![],updated_at_ms:Utc::now().timestamp_millis() }
+    WireStateSnapshot { sender_user_id: None, contact_approval: None, notification_receipts: vec![], reminder_versions: Default::default(), deleted_reminders: Default::default(), sender_device_id:"peer".into(), sender_name:"Peer".into(), sender_avatar_id:"boy_beanie".into(), sender_custom_avatar_url:None,sender_animated_avatar_url:None, sender_dnd_enabled:false, reminders:vec![],recent_pings:vec![],updated_at_ms:Utc::now().timestamp_millis(),backlog_pages:vec![],backlog_only:false }
+}
+
+#[test]
+fn disabled_network_sync_keeps_self_notifications_available() {
+    struct ContactGate;
+    impl SyncTransport for ContactGate {
+        fn contact_preflight_enabled(&self) -> bool { true }
+        fn reconfigure(&self, _: SyncSettings, _: String, _: Vec<RoomSubscription>) {}
+        fn publish_state(&self, _: RoomSubscription, _: WireStateSnapshot) {}
+        fn publish_live(&self, _: RoomSubscription, _: WireLiveEvent) {}
+    }
+    let mut state = PersistedState::new_default();
+    state.contacts.iter_mut().find(|c| c.id == "partner-default").unwrap().pairing_secret = "paired-test-room".into();
+    let service = DearPingService::new(Arc::new(MemoryStore(Mutex::new(state))), Arc::new(ContactGate)).unwrap();
+    let mut settings = service.get_snapshot().sync_settings;
+    settings.enabled = false;
+    service.update_sync_settings(settings).unwrap();
+    let sent = service.send_quick_ping(SendInstantPingInput { content: "Local message".into(), target_contact_id: "self".into(), ..Default::default() }).unwrap();
+    assert_eq!(sent.active_popup.unwrap().message, "Local message");
+}
+
+#[test]
+fn later_contact_projection_fills_a_missing_quote_without_replaying_the_popup() {
+    let service = service();
+    let mut original = wire();
+    original.recent_pings.push(WireInstantPing {
+        id: "retained-reply".into(), content: "Same reply".into(), created_at_ms: Utc::now().timestamp_millis(),
+        reply_to_id: Some("original-id".into()), reply_to_message: Some("The original text".into()),
+    });
+    let mut legacy = original.clone();
+    legacy.recent_pings[0].reply_to_id = None;
+    legacy.recent_pings[0].reply_to_message = None;
+    let deliver = |snapshot| service.handle_sync_inbound(SyncInbound::StateSnapshot {
+        room_id: room("test-default-room"), contact_id: "partner-default".into(), snapshot,
+    });
+    deliver(legacy);
+    assert!(service.get_active_popup().unwrap().reply_to_message.is_none());
+    let mut events = service.subscribe();
+    deliver(original);
+    let state = service.get_snapshot();
+    assert_eq!(state.instant_pings[0].reply_to_id.as_deref(), Some("original-id"));
+    assert_eq!(state.active_popup.unwrap().reply_to_message.as_deref(), Some("The original text"));
+    while let Ok(event) = events.try_recv() { assert!(!matches!(event, ServiceEvent::PopupTriggered(_))); }
 }
 fn ack(id: &str) -> WireLiveEvent {
     WireLiveEvent::Ack { sender_user_id:None,ref_id:id.into(),source_kind:Some(PopupSourceKind::InstantPing),occurrence_key:None,responder_name:"Peer".into(),timestamp_ms:Utc::now().timestamp_millis() }
@@ -203,8 +279,8 @@ fn ack(id: &str) -> WireLiveEvent {
 fn peer_receipts_are_scoped_to_the_contact_and_replay_is_idempotent() {
     let svc=service();
     let a=svc.upsert_contact(UpsertContactInput {id:None,name:"A".into(),relation:RelationKind::Friend,avatar_id:"boy_beanie".into(),custom_avatar_url:None,pairing_secret:"secret-a".into()}).unwrap().contacts.into_iter().find(|c|c.name=="A").unwrap().id;
-    let own=svc.send_instant_ping(SendInstantPingInput{content:"Self".into(),target_contact_id:"self".into()}).unwrap().active_popup.unwrap().id;
-    let out=svc.send_instant_ping(SendInstantPingInput{content:"A".into(),target_contact_id:a.clone()}).unwrap().instant_pings.into_iter().find(|p|p.target_contact_id==a).unwrap().id;
+    let own=svc.send_instant_ping(SendInstantPingInput{content:"Self".into(),target_contact_id:"self".into(),..Default::default()}).unwrap().active_popup.unwrap().id;
+    let out=svc.send_instant_ping(SendInstantPingInput{content:"A".into(),target_contact_id:a.clone(),..Default::default()}).unwrap().instant_pings.into_iter().find(|p|p.target_contact_id==a).unwrap().id;
     for id in [&own,&out] {
         svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:ack(id)});
         svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::Snooze{sender_user_id:None,ref_id:id.clone(),source_kind:Some(PopupSourceKind::InstantPing),occurrence_key:None,responder_name:"Peer".into(),snoozed_until_ms:i64::MAX,snooze_minutes:None}});
@@ -226,13 +302,13 @@ fn peer_receipts_are_scoped_to_the_contact_and_replay_is_idempotent() {
 #[test]
 fn duplicate_and_old_replayed_pings_do_not_grow_records_or_queues() {
     let svc=service(); let mut snapshot=wire();
-    snapshot.recent_pings=(0..1000).map(|i|WireInstantPing{id:format!("ping-{i}"),content:format!("Message {i}"),created_at_ms:i}).collect();
+    snapshot.recent_pings=(0..1000).map(|i|WireInstantPing{id:format!("ping-{i}"),content:format!("Message {i}"),created_at_ms:i,reply_to_id:None,reply_to_message:None}).collect();
     snapshot.recent_pings.extend(snapshot.recent_pings[..10].to_vec());
     svc.handle_sync_inbound(SyncInbound::StateSnapshot{room_id:room("test-default-room"),contact_id:"partner-default".into(),snapshot:snapshot.clone()});
     assert_eq!(svc.get_snapshot().instant_pings.len(),1000);
     let queued=svc.inner.lock().unwrap().persisted.pending_popups.len(); assert!(queued<=MAX_PENDING_POPUPS);
     svc.handle_sync_inbound(SyncInbound::StateSnapshot{room_id:room("test-default-room"),contact_id:"partner-default".into(),snapshot});
-    svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,ping:WireInstantPing{id:"ping-0".into(),content:"replayed".into(),created_at_ms:0}}});
+    svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,ping:WireInstantPing{id:"ping-0".into(),content:"replayed".into(),created_at_ms:0,reply_to_id:None,reply_to_message:None}}});
     assert_eq!(svc.get_snapshot().instant_pings.len(),1000);
     assert_eq!(svc.inner.lock().unwrap().persisted.pending_popups.len(),queued);
     assert!(svc.get_snapshot().history.len()<=MAX_HISTORY_ITEMS);
@@ -253,9 +329,9 @@ fn invalid_avatars_and_unknown_contact_packets_do_not_mutate_state() {
     let svc=service(); let before=svc.get_snapshot();
     assert_eq!(svc.update_profile(UpdateProfileInput{display_name:"Changed".into(),avatar_id:"custom".into(),custom_avatar_url:Some("https://example.com/a.svg".into())}).unwrap_err(),"invalid_custom_avatar");
     let mut snapshot=wire();snapshot.sender_custom_avatar_url=Some(format!("data:image/png;base64,{}","A".repeat(512*1024)));
-    snapshot.recent_pings.push(WireInstantPing{id:"invalid-avatar".into(),content:"Ignored".into(),created_at_ms:0});
+    snapshot.recent_pings.push(WireInstantPing{id:"invalid-avatar".into(),content:"Ignored".into(),created_at_ms:0,reply_to_id:None,reply_to_message:None});
     svc.handle_sync_inbound(SyncInbound::StateSnapshot{room_id:room("test-default-room"),contact_id:"partner-default".into(),snapshot});
-    let mut snapshot=wire();snapshot.recent_pings.push(WireInstantPing{id:"unknown".into(),content:"Ignored".into(),created_at_ms:0});
+    let mut snapshot=wire();snapshot.recent_pings.push(WireInstantPing{id:"unknown".into(),content:"Ignored".into(),created_at_ms:0,reply_to_id:None,reply_to_message:None});
     svc.handle_sync_inbound(SyncInbound::StateSnapshot{room_id:room("unknown-room"),contact_id:"unknown-contact".into(),snapshot});
     assert_eq!(svc.get_snapshot().profile.display_name,before.profile.display_name);
     assert!(svc.get_snapshot().instant_pings.is_empty());
@@ -269,7 +345,7 @@ fn extreme_remote_dates_and_legacy_snooze_timestamps_do_not_panic() {
     assert_eq!(svc.get_snapshot().reminders.len(),1);svc.tick_scheduler();
     let store=Arc::new(MemoryStore(Mutex::new(PersistedState::new_default())));
     let initial=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
-    initial.send_instant_ping(SendInstantPingInput{content:"Legacy snooze".into(),target_contact_id:"self".into()}).unwrap();
+    initial.send_instant_ping(SendInstantPingInput{content:"Legacy snooze".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
     store.0.lock().unwrap().instant_pings[0].snoozed_until_ms=Some(i64::MIN);
     let restarted=DearPingService::new(store,Arc::new(NoopSyncTransport)).unwrap();
     assert_eq!(restarted.get_snapshot().instant_pings.len(),1);
@@ -281,9 +357,9 @@ fn failed_live_event_save_keeps_notifications_and_receipts_retryable() {
     let store=failing_store();let tx=Arc::new(RecordingTransport::default());
     store.value.0.lock().unwrap().contacts.iter_mut().find(|c|c.id=="partner-default").unwrap().pairing_secret="test-default-room".into();
     let svc=DearPingService::new(store.clone(),tx.clone()).unwrap();
-    let out=svc.send_instant_ping(SendInstantPingInput{content:"Outgoing".into(),target_contact_id:"partner-default".into()}).unwrap().instant_pings[0].id.clone();
+    let out=svc.send_instant_ping(SendInstantPingInput{content:"Outgoing".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap().instant_pings[0].id.clone();
     let incoming=WireLiveEvent::InstantPing{sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,
-        ping:WireInstantPing{id:"retryable-incoming".into(),content:"Retry after storage recovers".into(),created_at_ms:Utc::now().timestamp_millis()}};
+        ping:WireInstantPing{id:"retryable-incoming".into(),content:"Retry after storage recovers".into(),created_at_ms:Utc::now().timestamp_millis(),reply_to_id:None,reply_to_message:None}};
     let before=serde_json::to_value(svc.get_snapshot()).unwrap();
     tx.states.lock().unwrap().clear();let mut events=svc.subscribe();store.fail.store(true,Ordering::SeqCst);
     for event in [incoming.clone(),ack(&out)] {
@@ -304,7 +380,13 @@ fn failed_live_event_save_keeps_notifications_and_receipts_retryable() {
 fn failed_scheduler_save_does_not_consume_a_due_reminder_or_emit_its_notice() {
     use std::sync::atomic::Ordering;
     let store=failing_store();let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
-    svc.create_reminder(CreateReminderInput{title:"Retryable once reminder".into(),target_contact_id:"self".into(),schedule:ScheduleRule::Once{date:"2000-01-01".into(),time:"00:00".into()}}).unwrap();
+    let target = Local::now() + chrono::Duration::days(1);
+    svc.create_reminder(CreateReminderInput{title:"Retryable once reminder".into(),target_contact_id:"self".into(),schedule:ScheduleRule::Once{date:target.format("%Y-%m-%d").to_string(),time:"00:00".into()}}).unwrap();
+    let mut saved = store.load().unwrap();
+    saved.reminders[0].schedule = ScheduleRule::Once { date: "2000-01-01".into(), time: "00:00".into() };
+    store.save(&saved).unwrap();
+    drop(svc);
+    let svc=DearPingService::new(store.clone(),Arc::new(NoopSyncTransport)).unwrap();
     let before=serde_json::to_value(svc.get_snapshot()).unwrap();let mut events=svc.subscribe();store.fail.store(true,Ordering::SeqCst);
     svc.tick_scheduler();assert_eq!(serde_json::to_value(svc.get_snapshot()).unwrap(),before);assert!(events.try_recv().is_err());
     assert!(store.load().unwrap().reminders[0].last_fired_slot.is_none());
@@ -320,7 +402,7 @@ fn failed_screen_share_resume_keeps_the_popup_queued_and_retryable_without_emitt
     use std::sync::atomic::Ordering;
     let store = failing_store();
     let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
-    svc.send_instant_ping(SendInstantPingInput { content: "Resume only after durable save".into(), target_contact_id: "self".into() }).unwrap();
+    svc.send_instant_ping(SendInstantPingInput { content: "Resume only after durable save".into(), target_contact_id: "self".into(), ..Default::default() }).unwrap();
     let id = svc.get_active_popup().unwrap().id;
     svc.set_runtime_suppressed(true);
     svc.requeue_active_popup();
@@ -347,7 +429,7 @@ fn failed_privacy_deferral_keeps_the_unread_popup_hidden_and_recoverable() {
     use std::sync::atomic::Ordering;
     let store = failing_store();
     let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
-    svc.send_instant_ping(SendInstantPingInput { content: "Private".into(), target_contact_id: "self".into() }).unwrap();
+    svc.send_instant_ping(SendInstantPingInput { content: "Private".into(), target_contact_id: "self".into(), ..Default::default() }).unwrap();
     let id = svc.get_active_popup().unwrap().id;
     store.fail.store(true, Ordering::SeqCst);
     let mut events = svc.subscribe();
@@ -384,12 +466,14 @@ fn deleting_a_visible_reminder_advances_the_queue_only_after_a_durable_write() {
             svc.handle_sync_inbound(inbound(snapshot));
             "peer-reminder".to_string()
         } else {
+            let target = Local::now();
+            let schedule = ScheduleRule::Once { date: target.format("%Y-%m-%d").to_string(), time: target.format("%H:%M").to_string() };
             svc.create_reminder(CreateReminderInput { title: "Due".into(), target_contact_id: "self".into(), schedule }).unwrap()
                 .reminders[0].reminder.id.clone()
         };
         svc.tick_scheduler();
         assert_eq!(svc.get_active_popup().unwrap().id, id);
-        svc.send_instant_ping(SendInstantPingInput { content: "Next unread message".into(), target_contact_id: "self".into() }).unwrap();
+        svc.send_instant_ping(SendInstantPingInput { content: "Next unread message".into(), target_contact_id: "self".into(), ..Default::default() }).unwrap();
         let remove = || {
             if from_peer {
                 let mut snapshot = wire();
@@ -420,7 +504,7 @@ fn deleting_a_visible_reminder_advances_the_queue_only_after_a_durable_write() {
 fn failed_compact_handoff_rolls_back_the_arrival_marker_queue_and_visible_message() {
     use std::sync::atomic::Ordering;
     let store = failing_store(); let svc = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
-    for content in ["A", "B"] { svc.send_instant_ping(SendInstantPingInput { content: content.into(), target_contact_id: "self".into() }).unwrap(); }
+    for content in ["A", "B"] { svc.send_instant_ping(SendInstantPingInput { content: content.into(), target_contact_id: "self".into(), ..Default::default() }).unwrap(); }
     let a = svc.get_active_popup().unwrap();
     let expected = || crate::domain::NotificationRef { id: a.id.clone(), occurrence_key: a.occurrence_key.clone() };
     let before = serde_json::to_value(svc.get_snapshot()).unwrap(); let mut events = svc.subscribe();
@@ -440,11 +524,11 @@ fn snooze_wire_preserves_the_actual_choice_and_receipt_titles_support_old_peers(
     let tx=Arc::new(RecordingTransport::default());let svc=DearPingService::new(Arc::new(MemoryStore(Mutex::new(state))),tx.clone()).unwrap();
     svc.handle_sync_inbound(SyncInbound::LiveEvent{room_id:room("test-default-room"),contact_id:"partner-default".into(),event:WireLiveEvent::InstantPing{
         sender_user_id:None,sender_device_id:"peer".into(),sender_name:"Peer".into(),sender_avatar_id:"boy_beanie".into(),sender_custom_avatar_url:None,sender_animated_avatar_url:None,
-        ping:WireInstantPing{id:"snoozed-incoming".into(),content:"Incoming".into(),created_at_ms:Utc::now().timestamp_millis()}}});
+        ping:WireInstantPing{id:"snoozed-incoming".into(),content:"Incoming".into(),created_at_ms:Utc::now().timestamp_millis(),reply_to_id:None,reply_to_message:None}}});
     svc.snooze_popup(Some(5)).unwrap();
     assert!(matches!(tx.live.lock().unwrap().last(),Some(WireLiveEvent::Snooze{snooze_minutes:Some(5),..})));
     for (minutes,until,expected) in [(Some(5),Utc::now().timestamp_millis()-60_000,5),(None,Utc::now().timestamp_millis()+7*60_000,7),(Some(999),i64::MAX,120)] {
-        let id=svc.send_instant_ping(SendInstantPingInput{content:"Outgoing".into(),target_contact_id:"partner-default".into()}).unwrap().instant_pings[0].id.clone();
+        let id=svc.send_instant_ping(SendInstantPingInput{content:"Outgoing".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap().instant_pings[0].id.clone();
         let event=WireLiveEvent::Snooze{sender_user_id:None,ref_id:id.clone(),source_kind:Some(PopupSourceKind::InstantPing),occurrence_key:None,responder_name:"Peer".into(),snoozed_until_ms:until,snooze_minutes:minutes};
         let json=serde_json::to_value(&event).unwrap();
         if minutes.is_none(){assert!(json.get("snooze_minutes").is_none());}

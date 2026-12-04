@@ -193,10 +193,23 @@ test("native peer acknowledgement titles are localized with the unchanged peer n
   assert.equal(i18n("en").localizeHistoryTitle(systemAck()),'测试乙 tapped "Got It"');
 });
 
+test("outgoing acknowledged and snoozed reminders keep their localized receipt titles", () => {
+  const en = i18n("en");
+  for (const kind of ["daily", "once", "instant"]) {
+    assert.equal(en.localizeHistoryTitle(systemAck({ kind })), '测试乙 tapped "Got It"');
+    assert.equal(en.localizeHistoryTitle(systemAck({
+      kind,
+      status: "snoozed",
+      title: "测试乙 选择了稍后 15 分钟",
+      detail: "将于 12:30 再次提醒",
+    })), "测试乙 snoozed for 15 min");
+  }
+});
+
 test("user message titles that resemble system receipts remain verbatim",()=>{
   for(const lang of ["zh-CN","zh-TW","en"]){
     const ctx=i18n(lang);
-    for(const patch of [{direction:"incoming"},{status:"sent",detail:"立即发送给 测试乙"},{kind:"daily"},{detail:"已点击「知道啦」"},{peer_name:"Another person"},{title:"我说：测试乙 已点击「知道啦」"}]){
+    for(const patch of [{direction:"incoming"},{status:"sent",detail:"立即发送给 测试乙"},{kind:"daily",status:"scheduled",detail:"发给 测试乙 · 下次 今天 11:00"},{detail:"已点击「知道啦」"},{peer_name:"Another person"},{title:"我说：测试乙 已点击「知道啦」"}]){
       const record=systemAck(patch);
       assert.equal(ctx.localizeHistoryTitle(record),record.title);
     }
@@ -225,7 +238,7 @@ test("native snooze receipts preserve every actual duration and translate the ma
 test("snooze-like user text, malformed durations, invalid times and mismatched fallbacks remain unchanged",()=>{
   const record=systemAck({title:"测试乙 选择了稍后 15 分钟",status:"snoozed",detail:"将于 12:30 再次提醒"});
   const patches=[
-    {kind:"daily"},{direction:"incoming"},{status:"sent"},{peer_name:"Another person"},
+    {kind:"daily",status:"scheduled",detail:"发给 测试乙 · 下次 今天 11:00"},{direction:"incoming"},{status:"sent"},{peer_name:"Another person"},
     {detail:"将于 10 分钟后 再次提醒"},{detail:"将于 24:00 再次提醒"},{detail:"将于 12:60 再次提醒"},
     ...["0","121","015","15.5","١٥"].map(minutes=>({title:`测试乙 选择了稍后 ${minutes} 分钟`})),
     {title:"我说：测试乙 选择了稍后 15 分钟"},
@@ -259,4 +272,20 @@ test("expanded queue remaining badge is localized across all three languages",()
   assert.equal(i18n("zh-CN").t.popupQueueRemaining(5),"还有 5 条");
   assert.equal(i18n("zh-TW").t.popupQueueRemaining(5),"還有 5 則");
   assert.equal(i18n("en").t.popupQueueRemaining(5),"5 more");
+});
+
+test("popup reply header replaces From X with Reply to original message across all three languages",()=>{
+  assert.equal(i18n("zh-CN").localizePopupHeader("回复 记得喝水！","老公",false,false,"记得喝水！"),"回复 记得喝水！");
+  assert.equal(i18n("zh-TW").localizePopupHeader("回复 记得喝水！","老公",false,false,"记得喝水！"),"回覆 记得喝水！");
+  assert.equal(i18n("en").localizePopupHeader("回复 记得喝水！","老公",false,false,"记得喝水！"),"Reply to 记得喝水！");
+  assert.equal(i18n("zh-CN").localizePopupHeader("回复 记得喝水！ · 稍后提醒","老公",true,false,"记得喝水！"),"回复 记得喝水！ · 稍后提醒");
+  assert.equal(i18n("zh-TW").localizePopupHeader("回复 记得喝水！ · 稍后提醒","老公",true,false,"记得喝水！"),"回覆 记得喝水！ · 稍後提醒");
+  assert.equal(i18n("en").localizePopupHeader("回复 记得喝水！ · 稍后提醒","老公",true,false,"记得喝水！"),"Reply to 记得喝水！ · Snoozed");
+  assert.equal(i18n("en").localizeHistoryDetail("已回复"),"Replied");
+  assert.equal(i18n("zh-TW").localizeHistoryDetail("已回复"),"已回覆");
+  assert.equal(i18n("en").localizeHistoryDetail("回复 老公"),"Replied to 老公");
+  assert.equal(i18n("zh-TW").localizeHistoryDetail("回复 老公"),"回覆 老公");
+  assert.equal(i18n("en").localizeHistoryDetail("来自 老公 · 回复 记得喝水！"),"From 老公 · Reply to 记得喝水！");
+  assert.equal(i18n("zh-TW").localizeHistoryDetail("来自 老公 · 回复 记得喝水！"),"來自 老公 · 回覆 记得喝水！");
+  assert.equal(i18n("en").localizeHistoryDetail("已暂存待补发 · 来自 老公 · 回复 记得喝水！"),"Held for later · From 老公 · Reply to 记得喝水！");
 });

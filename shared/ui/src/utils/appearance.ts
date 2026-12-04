@@ -47,6 +47,7 @@ export function applySystemAppearance(a: SystemAppearance): void {
   root.dataset.captureProtection = a.popup_capture_supported === false ? "unsupported" : "supported";
   root.dataset.screenShareSuppression = a.screen_share_suppression_supported === false ? "unsupported" : "supported";
   root.dataset.autostartSupported = a.autostart_supported === false ? "unsupported" : "supported";
+  root.dataset.globalShortcutSupported = a.global_shortcut_supported === false ? "unsupported" : "supported";
   root.dataset.backdrop =
     a.window_backdrop !== "none" && !a.reduce_transparency ? "glass" : "solid";
 }

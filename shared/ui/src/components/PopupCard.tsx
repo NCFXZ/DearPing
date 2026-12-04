@@ -1,8 +1,11 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, isTauriRuntime } from "../api";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, isTauriRuntime, type QuickSendState } from "../api";
 import { I18nProvider, resolveLanguage, useI18n } from "../i18n";
-import type { PopupInputRect, PopupLayout, PopupPointer, PopupPayload, ResolvedLanguage } from "../types";
+import type { Contact, InstantPing, PopupInputRect, PopupLayout, PopupPointer, PopupPayload, ResolvedLanguage } from "../types";
+import { isContactPaired } from "../utils/contactState";
+import { isComposingKey } from "../utils/keyboard";
 import { prefersReducedMotion, usePresence } from "../utils/motion";
+import { canQuickSendTo, LAST_SEND_TARGET_STORAGE_KEY, pickLastSentRecipient, quickSendSelectableContacts } from "../utils/quickSend";
 import { buildCameraCompactPath, buildPopupShellPath, cameraWingLayout, compactFallbackTop,
   normalizePopupLayout, readCameraWingMetrics, type CameraWingMetrics } from "../utils/popupLayout";
 import { cameraContentTop, capsuleCompactSize, capsuleIslandGeometry, plainCompactSize, type CompactContentWidths } from "../utils/popupLayout";
@@ -20,19 +23,25 @@ import { buildReferenceNotchPath } from "../utils/notchShape";
 import { buildG3RoundedRectPath } from "../utils/g3Squircle";
 import { subscribeWithInitial } from "../utils/subscribeWithInitial";
 import { useScrollFades } from "../utils/useScrollFades";
-import { popupHoverState, popupPointerIsOver, popupClickAction, samePopupNotification, readPopupInteractionMetrics, readPopupSpringMetrics, transitionPopupInteraction,
+import { popupHoverState, popupPointerIsOver, popupClickAction, popupActionStillApplies, samePopupNotification, readPopupInteractionMetrics, readPopupSpringMetrics, transitionPopupInteraction,
   type PopupInteraction, type PopupInteractionEvent, type PopupInteractionMetrics } from "../utils/popupInteraction";
 import { AvatarFigure } from "./AvatarFigure";
 import { CharacterAvatar } from "./Avatars";
-import { IconCheck, IconChevronDown, IconClock } from "./Icons";
+import { IconCheck, IconChevronDown, IconClock, IconClose, IconMoon, IconReply, IconSend } from "./Icons";
 
 const STAGE_W = 520;
-const STAGE_H = 224;
+const STAGE_H_DEFAULT = 308;
 const CENTER_X = STAGE_W / 2;
 
-const EXPANDED_SHORT = { w: 398, h: 124, r: 30, ear: 14 };
-const EXPANDED_TWO_LINE = { w: 398, h: 142, r: 30, ear: 14 };
-const EXPANDED_OVERFLOW = { w: 398, h: 158, r: 30, ear: 14 };
+const EXPANDED_SHORT = { w: 448, h: 124, r: 30, ear: 14 };
+const EXPANDED_TWO_LINE = { w: 448, h: 142, r: 30, ear: 14 };
+const EXPANDED_OVERFLOW = { w: 448, h: 158, r: 30, ear: 14 };
+const REPLY_DRAWER_EXIT_MS = 180;
+const REPLY_DRAWER_FALLBACK_H = 50;
+const QUICK_SEND_FALLBACK_H = 104;
+const QUICK_SEND_MENU_MAX_H = 156;
+const QUICK_SEND_SENT_FLASH_MS = 340;
+const IME_OUTSIDE_GRACE_MS = 80;
 const COMPACT = { w: 276, h: 46, r: 22, ear: 10 };
 const SEED = { w: 120, h: 20, r: 12, ear: 7 };
 const COLLAPSED = { w: 102, h: 0, r: 6, ear: 2 };
@@ -46,9 +55,36 @@ const SNOOZE_MENU_EDGE = 10;
 // One command stream per webview document, including React remounts. Otherwise
 // an old component's late clear could race a new component's geometry command.
 const popupInputSender = createPopupInputRegionSender(region => api.setPopupInputRegion(region));
+let popupFocusQueue = Promise.resolve();
+
+function popupMenuItems(menu: HTMLDivElement | null): HTMLButtonElement[] {
+  return Array.from(menu?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? []);
+}
+
+function focusPopupMenuItem(item: HTMLButtonElement | undefined) {
+  item?.focus({ preventScroll: true });
+  item?.scrollIntoView({ block: "nearest" });
+}
+
+function movePopupMenuFocus(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const items = popupMenuItems(event.currentTarget);
+  if (!items.length) return;
+  const index = items.findIndex(item => item === document.activeElement);
+  const last = items.length - 1;
+  let next = 0;
+  switch (event.key) {
+    case "ArrowDown": next = (index + 1) % items.length; break;
+    case "ArrowUp": next = index <= 0 ? last : index - 1; break;
+    case "End": next = last; break;
+  }
+  event.preventDefault();
+  focusPopupMenuItem(items[next]);
+}
 
 type IslandMode = "compact" | "expanded" | "closing";
 type ScrollFadeState = "none" | "bottom" | "both" | "top";
+type QuickSendCloseOptions = { notifyHost?: boolean; handoffToPayload?: PopupPayload };
 
 function isMacPopup(layout: PopupLayout): boolean {
   return layout.shape === "plain" || layout.camera_width > 0 || document.documentElement.dataset.platform === "macos";
@@ -56,6 +92,22 @@ function isMacPopup(layout: PopupLayout): boolean {
 
 function popupIdentityKey(p: { id: string; occurrence_key?: string | null } | null): string | null {
   return p ? `${p.id}:${p.occurrence_key ?? ""}` : null;
+}
+
+function readStoredLastTarget(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_SEND_TARGET_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredLastTarget(targetId: string): void {
+  try {
+    window.localStorage.setItem(LAST_SEND_TARGET_STORAGE_KEY, targetId);
+  } catch {
+    /* ignore storage errors */
+  }
 }
 
 interface MacInPlaceSwap {
@@ -124,12 +176,92 @@ export const PopupCard: React.FC = () => {
 };
 
 const PopupCardInner: React.FC = () => {
-  const { t, localizePopupHeader, localizePopupMessage, formatPopupRelativeTime } = useI18n();
+  const { t, localizeError, localizePopupHeader, localizePopupMessage, formatPopupRelativeTime } = useI18n();
   const [payload, setPayload] = useState<PopupPayload | null>(null);
   const [animKey, setAnimKey] = useState(0);
   const [swapKey, setSwapKey] = useState(0);
   const [islandMode, setIslandMode] = useState<IslandMode>("compact");
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [stageHeight, setStageHeight] = useState<number>(() =>
+    typeof window !== "undefined" && window.innerHeight >= 200
+      ? Math.min(STAGE_H_DEFAULT, Math.round(window.innerHeight))
+      : STAGE_H_DEFAULT
+  );
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [instantPings, setInstantPings] = useState<InstantPing[]>([]);
+  const [selfDndEnabled, setSelfDndEnabled] = useState(false);
+  const [contactsLoaded, setContactsLoaded] = useState(false);
+  const contactsRef = useRef<Contact[]>([]);
+  contactsRef.current = contacts;
+  const recipientTokensRef = useRef<Record<string, string>>({});
+  const instantPingsRef = useRef<InstantPing[]>([]);
+  instantPingsRef.current = instantPings;
+  const [quickSendOpen, setQuickSendOpen] = useState(false);
+  const quickSendOpenRef = useRef(false);
+  const quickSendSessionRef = useRef<number | null>(null);
+  const quickSendEventRevisionRef = useRef(-1);
+  const [quickSendMounted, setQuickSendMounted] = useState(false);
+  const quickSendMountedRef = useRef(false);
+  quickSendMountedRef.current = quickSendMounted;
+  const [quickSendTarget, setQuickSendTarget] = useState<{ id: string; token?: string }>({ id: "" });
+  const { id: quickSendTargetId, token: quickSendTargetToken } = quickSendTarget;
+  const setQuickSendTargetId = useCallback((id: string) => {
+    setQuickSendTarget({ id, token: recipientTokensRef.current[id] });
+  }, []);
+  const [quickSendText, setQuickSendText] = useState("");
+  const [quickSendSending, setQuickSendSending] = useState(false);
+  const quickSendSendingRef = useRef(false);
+  const [quickSendSent, setQuickSendSent] = useState(false);
+  const [quickSendError, setQuickSendError] = useState<string | null>(null);
+  const [quickSendMenu, setQuickSendMenu] = useState<{
+    top: number;
+    left: number;
+    flipUp: boolean;
+  } | null>(null);
+  const quickSendMenuPresence = usePresence(quickSendMenu);
+  const quickSendMenuOpenRef = useRef(false);
+  quickSendMenuOpenRef.current = Boolean(quickSendMenu);
+  const quickSendMenuEntry = useRef<"first" | "last" | "selected">("selected");
+  const quickSendMeasuredRef = useRef(false);
+  const [quickSendMeasuredEpoch, setQuickSendMeasuredEpoch] = useState(0);
+  const quickSendRef = useRef<HTMLDivElement>(null);
+  const quickSendInputRef = useRef<HTMLInputElement>(null);
+  const quickSendTargetBtnRef = useRef<HTMLButtonElement>(null);
+  const quickSendMenuRef = useRef<HTMLDivElement>(null);
+  const quickSendCloseTimerRef = useRef<number | undefined>(undefined);
+  const openQuickSendRef = useRef<(revision: number) => void>(() => {});
+  const closeQuickSendRef = useRef<(opts?: QuickSendCloseOptions) => void>(() => {});
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [replyText, setReplyText] = useState("");
+  const [replySending, setReplySending] = useState(false);
+  const replyOpenRef = useRef(false);
+  replyOpenRef.current = replyOpen;
+  const replyDrawerRef = useRef<HTMLDivElement>(null);
+  const replyInputRef = useRef<HTMLInputElement>(null);
+  const composingInput = useRef<{ element: HTMLInputElement; endedAt?: number } | null>(null);
+  const onCompositionStart = (event: React.CompositionEvent<HTMLInputElement>) => {
+    composingInput.current = { element: event.currentTarget };
+  };
+  const finishComposition = (element: HTMLInputElement) => {
+    if (composingInput.current?.element === element) {
+      composingInput.current.endedAt = performance.now();
+    }
+  };
+  const activeComposition = () => {
+    const composition = composingInput.current;
+    if (!composition) return null;
+    return (quickSendOpenRef.current && composition.element === quickSendInputRef.current) ||
+      (replyOpenRef.current && composition.element === replyInputRef.current) ? composition : null;
+  };
+  const ignoreComposingOutsideClick = () => {
+    const composition = activeComposition();
+    return Boolean(composition && (composition.endedAt === undefined ||
+      performance.now() - composition.endedAt < IME_OUTSIDE_GRACE_MS));
+  };
+  const isComposerImeKey = (event: KeyboardEvent) => {
+    const composition = activeComposition();
+    return isComposingKey(event) || (composition !== null && composition.endedAt === undefined);
+  };
   const [actionPending, setActionPending] = useState(false);
   const [actionFailed, setActionFailed] = useState(false);
   const [layout, setLayout] = useState<PopupLayout>(() => normalizePopupLayout(null));
@@ -194,11 +326,13 @@ const PopupCardInner: React.FC = () => {
     top: number;
     right: number;
     flipUp: boolean;
+    initialFocus?: "first" | "last";
   } | null>(null);
   const snoozeMenuPresence = usePresence(snoozeMenu);
   const menuBlockedRef = useRef(false);
-  menuBlockedRef.current = Boolean(snoozeMenuPresence.item);
+  menuBlockedRef.current = Boolean(snoozeMenuPresence.item || quickSendMenuPresence.item);
   const snoozeSplitRef = useRef<HTMLDivElement>(null);
+  const snoozeMoreRef = useRef<HTMLButtonElement>(null);
   const snoozeMenuRef = useRef<HTMLDivElement>(null);
   const inputFrameRef = useRef<MacPopupFrame | null>(null);
   const inputRoundedRef = useRef(false);
@@ -249,11 +383,12 @@ const PopupCardInner: React.FC = () => {
 
   const refreshMenuHover = () => {
     const authority = nativeHoverAuthorityRef.current && isMacPopup(layoutRef.current);
-    if (authority && snoozeMenuRef.current) snoozeMenuRef.current.dataset.nativeHoverAuthority = "true";
+    const activeMenuEl = quickSendMenuRef.current ?? snoozeMenuRef.current;
+    if (authority && activeMenuEl) activeMenuEl.dataset.nativeHoverAuthority = "true";
     const rows = menuRowsRef.current;
     const hovered = popupMenuHoveredIndex(nativePointerRef.current, rows.map(row => row.rect),
       authority && inputMenuRef.current !== null && modeRef.current === "expanded" && !document.hidden
-        && !actionPendingRef.current && quitTokenRef.current === null);
+        && !actionPendingRef.current && !quickSendSendingRef.current && quitTokenRef.current === null);
     rows.forEach((row, index) => {
       const value = index === hovered && !row.element.disabled ? "true" : "false";
       if (row.element.dataset.nativeHovered !== value) row.element.dataset.nativeHovered = value;
@@ -274,7 +409,8 @@ const PopupCardInner: React.FC = () => {
   };
   const publishPopupInput = () => {
     if (!isMacPopup(layoutRef.current)) return;
-    const enabled = macMotionRef.current.initialized && activeIdRef.current !== null
+    const enabled = macMotionRef.current.initialized
+      && (activeIdRef.current !== null || quickSendOpenRef.current)
       && modeRef.current !== "closing" && !document.hidden && quitTokenRef.current === null;
     popupInputSender.publish(popupInputRegionFor(inputFrameRef.current, inputRoundedRef.current, inputMenuRef.current, enabled));
   };
@@ -294,7 +430,17 @@ const PopupCardInner: React.FC = () => {
   useLayoutEffect(() => {
     clearMenuHover();
     inputMenuRef.current = null;
-    if (mac && snoozeMenu && !snoozeMenuPresence.closing && modeRef.current === "expanded") {
+    if (mac && quickSendMenu && !quickSendMenuPresence.closing && modeRef.current === "expanded" && quickSendOpenRef.current) {
+      const menu = quickSendMenuRef.current;
+      if (menu) {
+        const width = menu.offsetWidth, height = menu.offsetHeight;
+        inputMenuRef.current = { left: quickSendMenu.left, top: quickSendMenu.top, width, height };
+        const origin = inputMenuRef.current;
+        menuRowsRef.current = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')].map(element => ({ element,
+          rect: { left: origin.left + element.offsetLeft, top: origin.top + element.offsetTop - menu.scrollTop,
+            width: element.offsetWidth, height: element.offsetHeight } }));
+      }
+    } else if (mac && snoozeMenu && !snoozeMenuPresence.closing && modeRef.current === "expanded") {
       const menu = snoozeMenuRef.current;
       if (menu) {
         // CSS entry scaling must not shrink the cached final clickable menu.
@@ -308,12 +454,12 @@ const PopupCardInner: React.FC = () => {
     }
     refreshMenuHover();
     publishPopupInput();
-  }, [mac, snoozeMenu, snoozeMenuPresence.item, snoozeMenuPresence.closing, islandMode, t]);
+  }, [mac, snoozeMenu, snoozeMenuPresence.item, snoozeMenuPresence.closing, quickSendMenu, quickSendMenuPresence.item, quickSendMenuPresence.closing, quickSendOpen, islandMode, t, contacts]);
 
-  useLayoutEffect(() => { refreshMenuHover(); }, [actionPending]);
+  useLayoutEffect(() => { refreshMenuHover(); }, [actionPending, quickSendSending]);
 
   const applyInteraction = (event: PopupInteractionEvent) => {
-    if (event.type !== "show" && (!activeIdRef.current || modeRef.current === "closing")) return;
+    if (event.type !== "show" && ((!activeIdRef.current && !quickSendOpenRef.current) || modeRef.current === "closing")) return;
     const previous = interactionRef.current;
     const reference = isMacPopup(layoutRef.current);
     const next = transitionPopupInteraction(previous, event, actionPendingRef.current || menuBlockedRef.current, reference);
@@ -356,9 +502,23 @@ const PopupCardInner: React.FC = () => {
   });
   const handlePopupClick = (pointer: PopupPointer) => {
     if (!isMacPopup(layoutRef.current) || !Number.isFinite(pointer.x) || !Number.isFinite(pointer.y)) return;
-    const event = popupClickAction(modeRef.current, pointInsidePopup(pointer));
+    const inside = pointInsidePopup(pointer);
+    if (!inside && ignoreComposingOutsideClick()) return;
+    if (quickSendOpenRef.current) {
+      if (!inside) {
+        if (quickSendMenuOpenRef.current) setQuickSendMenu(null);
+        else closeQuickSendRef.current();
+      }
+      return;
+    }
+    const event = popupClickAction(modeRef.current, inside);
     if (event?.type === "collapse" && menuBlockedRef.current) setSnoozeMenu(null);
-    else if (event) applyInteraction(event);
+    else if (event) {
+      if (event.type === "collapse" && replyOpenRef.current) {
+        setReplyOpen(false);
+      }
+      applyInteraction(event);
+    }
   };
   const reconcileNativePointer = () => {
     const pointer = nativePointerRef.current;
@@ -403,7 +563,7 @@ const PopupCardInner: React.FC = () => {
     const metrics = macContentMetricsRef.current;
     if (compactRef.current) {
       const compactOut = Boolean(motion.swap && motion.swap.kind === "compact" && motion.swap.phase === "out");
-      const current = (samePopupNotification(activePayloadRef.current, payload) || compactOut) && lastAnimKeyRef.current === animKey;
+      const current = !quickSendMountedRef.current && (samePopupNotification(activePayloadRef.current, payload) || compactOut) && lastAnimKeyRef.current === animKey;
       const compactAlpha = current
         ? macPopupCompactOpacity(modeRef.current, motion.content, opacity.content, motion.compactReveal) : 0;
       compactRef.current.style.opacity = String(compactAlpha);
@@ -483,6 +643,10 @@ const PopupCardInner: React.FC = () => {
   };
   const completeMacDeparture = () => {
     clearPopupInput();
+    if (!quickSendOpenRef.current && quickSendMountedRef.current) {
+      quickSendMountedRef.current = false;
+      setQuickSendMounted(false);
+    }
     const token = quitTokenRef.current;
     const receipt = `${lastAnimKeyRef.current}:${token ?? "notification"}`;
     if (completionReceiptRef.current !== receipt) {
@@ -510,6 +674,12 @@ const PopupCardInner: React.FC = () => {
     activeIdRef.current = null;
     activePayloadRef.current = null;
     setSnoozeMenu(null);
+    setQuickSendMenu(null);
+    quickSendSessionRef.current = null;
+    quickSendOpenRef.current = false;
+    setQuickSendOpen(false);
+    setReplyOpen(false);
+    setReplyText("");
     modeRef.current = "closing";
     hideCompactDuringDeparture();
     setIslandMode("closing");
@@ -518,6 +688,11 @@ const PopupCardInner: React.FC = () => {
   }), []);
 
   useEffect(() => subscribeWithInitial([api.onStateChanged], api.getAppState, state => {
+    recipientTokensRef.current = state.recipient_tokens ?? {};
+    setContacts(state.contacts ?? []);
+    setInstantPings(state.instant_pings ?? []);
+    setSelfDndEnabled(Boolean(state.preferences?.dnd_enabled));
+    setContactsLoaded(true);
     const prev = queuedStateRef.current;
     const nextActive = state.active_popup ?? null;
     queuedStateRef.current = nextActive;
@@ -529,6 +704,17 @@ const PopupCardInner: React.FC = () => {
       const prevCount = prev && samePopupNotification(prev, nextActive)
         ? (prev.queued_remaining ?? 0) : (activePayloadRef.current?.queued_remaining ?? 0);
       const nextCount = nextActive.queued_remaining ?? 0;
+      if (activePayloadRef.current?.reply_to_message !== nextActive.reply_to_message
+        || activePayloadRef.current?.origin_contact_id !== nextActive.origin_contact_id) {
+        setPayload(shown => shown && samePopupNotification(shown, nextActive)
+          ? {
+              ...shown,
+              header_label: nextActive.header_label,
+              reply_to_message: nextActive.reply_to_message,
+              origin_contact_id: nextActive.origin_contact_id,
+            }
+          : shown);
+      }
       activePayloadRef.current = nextActive;
       // In compact mode, defer raising the badge text when a fresh arrival is about to
       // pinch-swap to B so A's right wing doesn't widen 2ms before fading out.
@@ -545,16 +731,202 @@ const PopupCardInner: React.FC = () => {
       }
     }
     tryPresentPending();
-  }), []);
+  }, undefined, 500), []);
 
   useEffect(() => {
     if (modeRef.current === "compact") tryPresentPending();
   }, [payload?.id, payload?.occurrence_key, actionPending, snoozeMenuPresence.item]);
 
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerHeight >= 200) {
+        setStageHeight(Math.min(STAGE_H_DEFAULT, Math.round(window.innerHeight)));
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   // 好友请求 / 已同意：本地化文案，动作分别为「稍后 + 同意」与「知道啦」，无稍后时长
   const friendRequest = payload?.source_kind === "contact_request";
   const friendNotice = friendRequest || payload?.source_kind === "contact_accepted";
   const messageText = payload ? localizePopupMessage(payload) : "";
+  const canReply = useMemo(() => {
+    if (!payload || friendNotice) return false;
+    if (payload.is_preview) return true;
+    if (!payload.origin_contact_id) return false;
+    if (!contactsLoaded) return true;
+    const target = contacts.find((c) => c.id === payload.origin_contact_id);
+    return Boolean(target && (target.is_self || isContactPaired(target)));
+  }, [payload, friendNotice, contacts, contactsLoaded]);
+  const replyDrawerActive = replyOpen && !quickSendOpen && islandMode === "expanded" && !macSwappingOut && quitToken === null;
+  const replyPresence = usePresence(replyDrawerActive ? true : null, REPLY_DRAWER_EXIT_MS);
+  const quickSendActive = quickSendOpen && islandMode === "expanded" && quitToken === null;
+  const popupNeedsFocus = replyDrawerActive || quickSendActive || Boolean(snoozeMenu?.initialFocus);
+
+  useEffect(() => {
+    // Keep focus changes ordered when one composer closes as another opens.
+    popupFocusQueue = popupFocusQueue.then(() => api.setPopupFocusable(popupNeedsFocus)).catch(() => {});
+  }, [popupNeedsFocus]);
+
+  useEffect(() => () => {
+    window.clearTimeout(quickSendCloseTimerRef.current);
+    quickSendSessionRef.current = null;
+    popupFocusQueue = popupFocusQueue.then(() => api.setPopupFocusable(false)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!activeComposition()) composingInput.current = null;
+  }, [quickSendActive, replyDrawerActive]);
+
+  useEffect(() => {
+    if (!replyDrawerActive) return;
+    let rafId = requestAnimationFrame(() => replyInputRef.current?.focus());
+    const timer = window.setTimeout(() => replyInputRef.current?.focus(), 45);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
+    };
+  }, [replyDrawerActive]);
+
+  useEffect(() => {
+    if (!quickSendActive) return;
+    const focusInput = () => {
+      const focused = document.activeElement;
+      if (!quickSendMenuOpenRef.current && !quickSendRef.current?.contains(focused)) {
+        quickSendInputRef.current?.focus();
+      }
+    };
+    const rafId = requestAnimationFrame(focusInput);
+    const timer = window.setTimeout(focusInput, 45);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.clearTimeout(timer);
+    };
+  }, [quickSendActive]);
+
+  const selectableQuickSendContacts = useMemo(
+    () => quickSendSelectableContacts(contacts),
+    [contacts]
+  );
+
+  // Initialize once. Sync must never choose a new recipient for an open draft.
+  useEffect(() => {
+    if (!quickSendOpen || quickSendTargetId || !contactsLoaded) return;
+    setQuickSendTargetId(pickLastSentRecipient(contacts, instantPings, readStoredLastTarget()));
+  }, [quickSendOpen, contacts, instantPings, contactsLoaded, quickSendTargetId, setQuickSendTargetId]);
+
+  const openQuickSend = (revision: number) => {
+    if (quitTokenRef.current !== null) return;
+    composingInput.current = null;
+    quickSendSessionRef.current = revision;
+    window.clearTimeout(quickSendCloseTimerRef.current);
+    setSnoozeMenu(null);
+    setReplyOpen(false);
+    setReplyText("");
+    setActionFailed(false);
+    setQuickSendMenu(null);
+    setQuickSendText("");
+    setQuickSendError(null);
+    setQuickSendSent(false);
+    setQuickSendSending(false);
+    quickSendSendingRef.current = false;
+    setQuickSendTargetId(
+      contactsRef.current.length > 0
+        ? pickLastSentRecipient(contactsRef.current, instantPingsRef.current, readStoredLastTarget())
+        : ""
+    );
+    const wasIdle =
+      modeRef.current === "closing" ||
+      (activeIdRef.current === null && !quickSendOpenRef.current && !macMotionRef.current.swap);
+    quickSendOpenRef.current = true;
+    setQuickSendOpen(true);
+    quickSendMountedRef.current = true;
+    setQuickSendMounted(true);
+    quickSendMeasuredRef.current = false;
+    hideCompactDuringDeparture();
+    setMacExpandedMounted(true);
+    applyInteraction({ type: "show", autoExpand: true });
+    collapsingRef.current = false;
+    startedCompactRef.current = false;
+    hasExpandedRef.current = true;
+    modeRef.current = "expanded";
+    setIslandMode("expanded");
+    if (wasIdle) {
+      setAnimKey((k) => k + 1);
+    } else {
+      macMotionRef.current.swap = null;
+      macMotionRef.current.useSwapSpring = false;
+      setMacSwappingOut(false);
+      setMacSwapEpoch((e) => e + 1);
+    }
+  };
+
+  const closeQuickSend = ({ notifyHost = true, handoffToPayload }: QuickSendCloseOptions = {}) => {
+    const revision = quickSendSessionRef.current;
+    if (revision === null) return;
+    composingInput.current = null;
+    quickSendSessionRef.current = null;
+    window.clearTimeout(quickSendCloseTimerRef.current);
+    setQuickSendMenu(null);
+    setQuickSendError(null);
+    setQuickSendSent(false);
+    setQuickSendSending(false);
+    quickSendSendingRef.current = false;
+    quickSendOpenRef.current = false;
+    setQuickSendOpen(false);
+    if (notifyHost) void api.closeQuickSend(revision).catch(() => {});
+
+    const pending = handoffToPayload ?? activePayloadRef.current;
+    if (pending) {
+      quickSendMountedRef.current = false;
+      setQuickSendMounted(false);
+      if (handoffToPayload) {
+        showReplacementRef.current(handoffToPayload);
+      } else {
+        const nextMode: IslandMode = pending.auto_expand ? "expanded" : "compact";
+        setMacExpandedMounted(pending.auto_expand);
+        applyInteraction({ type: "show", autoExpand: pending.auto_expand });
+        startedCompactRef.current = !pending.auto_expand;
+        hasExpandedRef.current = pending.auto_expand;
+        modeRef.current = nextMode;
+        setIslandMode(nextMode);
+        setPayload(pending);
+        setMacSwapEpoch((e) => e + 1);
+      }
+      return;
+    }
+
+    clearPopupInput();
+    modeRef.current = "closing";
+    hideCompactDuringDeparture();
+    setIslandMode("closing");
+    if (!isMacPopup(layoutRef.current)) {
+      window.setTimeout(() => {
+        if (!quickSendOpenRef.current) {
+          quickSendMountedRef.current = false;
+          setQuickSendMounted(false);
+        }
+      }, 420);
+    }
+  };
+
+  openQuickSendRef.current = openQuickSend;
+  closeQuickSendRef.current = closeQuickSend;
+
+  useEffect(() => subscribeWithInitial<QuickSendState>(
+    [receive => api.onPopupQuickSend(receive)],
+    api.getQuickSendOpen,
+    ({ revision, open }) => {
+      if (revision <= quickSendEventRevisionRef.current) return;
+      quickSendEventRevisionRef.current = revision;
+      if (open) {
+        openQuickSendRef.current(revision);
+      } else {
+        closeQuickSendRef.current({ notifyHost: false });
+      }
+    },
+  ), []);
 
   // Live relative timestamp refresh every 30s while popup stays on screen
   useEffect(() => {
@@ -591,8 +963,15 @@ const PopupCardInner: React.FC = () => {
     }
 
     if (!isMacPopup(layoutRef.current)) {
-      expandedHRef.current = targetH;
-      setExpandedHeight(targetH);
+      const drawer = replyOpenRef.current ? replyDrawerRef.current : null;
+      const drawerMarginTop = drawer ? (Number.parseFloat(getComputedStyle(drawer).marginTop) || 0) : 0;
+      const drawerH = replyOpenRef.current
+        ? (drawer ? Math.ceil(drawer.offsetHeight + drawerMarginTop) : REPLY_DRAWER_FALLBACK_H)
+        : 0;
+      const maxH = Math.max(EXPANDED_OVERFLOW.h, stageHeight - 16);
+      const finalH = Math.min(maxH, targetH + drawerH);
+      expandedHRef.current = finalH;
+      setExpandedHeight(finalH);
     }
     setIsOverflowMsg(overflow);
 
@@ -600,10 +979,34 @@ const PopupCardInner: React.FC = () => {
       scroller.scrollTop = 0;
     }
     setScrollFade(overflow ? "bottom" : "none");
-  }, [payload?.id, messageText, islandMode, macExpandedMounted]);
+  }, [payload?.id, messageText, islandMode, macExpandedMounted, replyOpen, stageHeight]);
 
   useLayoutEffect(() => {
-    if (!mac || !macExpandedMounted || !payload) return;
+    if (!quickSendMounted) return;
+    const measureQuickSend = () => {
+      const inner = macContentRef.current;
+      const qs = quickSendRef.current;
+      if (!inner || !qs) return;
+      const style = getComputedStyle(inner);
+      const padY = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
+      const height = Math.max(QUICK_SEND_FALLBACK_H, Math.ceil(qs.offsetHeight + padY));
+      const maxH = Math.max(EXPANDED_OVERFLOW.h, stageHeight - 16);
+      const clamped = mac ? height : Math.min(maxH, height);
+      expandedHRef.current = clamped;
+      setExpandedHeight(previous => previous === clamped ? previous : clamped);
+      if (!quickSendMeasuredRef.current) {
+        quickSendMeasuredRef.current = true;
+        setQuickSendMeasuredEpoch((e) => e + 1);
+      }
+    };
+    measureQuickSend();
+    const observer = new ResizeObserver(measureQuickSend);
+    if (quickSendRef.current) observer.observe(quickSendRef.current);
+    return () => observer.disconnect();
+  }, [mac, quickSendMounted, quickSendOpen, quickSendTargetId, quickSendError, quickSendSent, t, layout, stageHeight]);
+
+  useLayoutEffect(() => {
+    if (!mac || !macExpandedMounted || !payload || quickSendMounted) return;
     const measure = () => {
       const inner = macContentRef.current, avatar = avatarRef.current, body = bodyRef.current, message = msgMeasureRef.current;
       if (!inner || !avatar || !body || !message) return;
@@ -611,8 +1014,12 @@ const PopupCardInner: React.FC = () => {
       // intrinsic row heights. Both layout passes finish before the first paint.
       if ((message.scrollHeight > 50) !== isOverflowMsg) return;
       const style = getComputedStyle(inner);
-      const height = macPopupContentHeight(avatar.offsetHeight, body.offsetHeight,
+      const baseHeight = macPopupContentHeight(avatar.offsetHeight, body.offsetHeight,
         Number.parseFloat(style.paddingTop) || 0, Number.parseFloat(style.paddingBottom) || 0);
+      const drawer = replyOpenRef.current ? replyDrawerRef.current : null;
+      const drawerMarginTop = drawer ? (Number.parseFloat(getComputedStyle(drawer).marginTop) || 0) : 0;
+      const drawerHeight = drawer ? Math.ceil(drawer.offsetHeight + drawerMarginTop) : 0;
+      const height = baseHeight + drawerHeight;
       expandedHRef.current = height;
       setExpandedHeight(previous => previous === height ? previous : height);
       setExpandedMeasuredId(popupIdentityKey(payload));
@@ -621,8 +1028,9 @@ const PopupCardInner: React.FC = () => {
     const observer = new ResizeObserver(measure);
     if (avatarRef.current) observer.observe(avatarRef.current);
     if (bodyRef.current) observer.observe(bodyRef.current);
+    if (replyOpen && replyDrawerRef.current) observer.observe(replyDrawerRef.current);
     return () => observer.disconnect();
-  }, [mac, macExpandedMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout]);
+  }, [mac, macExpandedMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout, replyOpen, replyPresence.item]);
 
   const updateScrollMask = () => {
     const el = msgScrollRef.current;
@@ -900,23 +1308,31 @@ const PopupCardInner: React.FC = () => {
     const state = interactionRef.current;
     if (!activeIdRef.current || modeRef.current === "closing") return;
     const opening = state.hovered && !state.expanded && !isMacPopup(layoutRef.current);
-    const closing = !state.hovered && state.expanded && !isMacPopup(layoutRef.current) && state.source === "hover";
+    const closing = !state.hovered && state.expanded && !isMacPopup(layoutRef.current) && state.source === "hover" && !replyOpenRef.current;
     if (!opening && !closing) return;
     const timer = window.setTimeout(() => applyInteraction({ type: opening ? "hover-open" : "hover-close" }),
       opening ? interactionMetricsRef.current.openDelay : interactionMetricsRef.current.closeDelay);
     return () => window.clearTimeout(timer);
-  }, [interaction, actionPending, snoozeMenuPresence.item, payload?.id]);
+  }, [interaction, actionPending, snoozeMenuPresence.item, replyOpen, payload?.id]);
 
   useEffect(() => {
     const unsubscribe = subscribeWithInitial<boolean>([
       receive => api.onPopupCollapseRequested(() => receive(true)),
     ], async () => false, requested => {
-      if (!requested) return;
+      if (!requested || ignoreComposingOutsideClick()) return;
+      if (quickSendOpenRef.current) {
+        if (quickSendMenuOpenRef.current) setQuickSendMenu(null);
+        else closeQuickSendRef.current();
+        return;
+      }
       if (menuBlockedRef.current) setSnoozeMenu(null);
-      else applyInteraction({ type: "collapse" });
+      else {
+        if (replyOpenRef.current) setReplyOpen(false);
+        applyInteraction({ type: "collapse" });
+      }
     });
     const onOutside = (event: MouseEvent) => {
-      if (modeRef.current === "closing") return;
+      if (modeRef.current === "closing" || ignoreComposingOutsideClick()) return;
       if (isMacPopup(layoutRef.current)) {
         const rect = stageRef.current?.getBoundingClientRect();
         if (rect && pointInsidePopup({ x: event.clientX - rect.x, y: event.clientY - rect.y, inside_window: true })) return;
@@ -924,11 +1340,33 @@ const PopupCardInner: React.FC = () => {
         const target = event.target;
         if (target instanceof Element && target.closest(".dp-island-inner,.dp-island-compact,[data-camera-wing],.dp-island-menu")) return;
       }
+      if (quickSendOpenRef.current) {
+        if (quickSendMenuOpenRef.current) setQuickSendMenu(null);
+        else closeQuickSendRef.current();
+        return;
+      }
+      if (replyOpenRef.current) setReplyOpen(false);
       applyInteraction({ type: "collapse" });
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && modeRef.current === "expanded"
+      if (event.key !== "Escape" || isComposerImeKey(event)) return;
+      if (quickSendOpenRef.current && !quickSendSendingRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (quickSendMenuOpenRef.current) {
+          setQuickSendMenu(null);
+          quickSendTargetBtnRef.current?.focus();
+        } else closeQuickSendRef.current();
+        return;
+      }
+      if (modeRef.current === "expanded"
         && !actionPendingRef.current && !menuBlockedRef.current) {
+        if (replyOpenRef.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          setReplyOpen(false);
+          return;
+        }
         event.preventDefault();
         applyInteraction({ type: "collapse" });
       }
@@ -982,6 +1420,14 @@ const PopupCardInner: React.FC = () => {
 
     const triggerPopup = (next: PopupPayload) => {
       if (quitTokenRef.current !== null) return;
+      if (quickSendOpenRef.current) {
+        // Keep Quick-Send undisturbed while the user is composing; hand off seamlessly on close.
+        activeIdRef.current = next.id;
+        activePayloadRef.current = next;
+        setLiveQueuedRemaining(next.queued_remaining ?? 0);
+        setPayload(next);
+        return;
+      }
       setActionFailed(false);
       const reference = isMacPopup(layoutRef.current);
       const motion = macMotionRef.current;
@@ -1173,16 +1619,17 @@ const PopupCardInner: React.FC = () => {
     ], api.getActivePopup, next => {
       if (next) triggerPopup(next);
       else {
-        clearPopupInput();
         pendingReplacementRef.current = null;
-        macMotionRef.current.swap = null;
-        macMotionRef.current.useSwapSpring = false;
-        setMacSwappingOut(false);
         activePayloadRef.current = null;
         setLiveQueuedRemaining(null);
         setSnoozeMenu(null);
-        applyInteraction({ type: "show", autoExpand: false });
         activeIdRef.current = null;
+        if (quickSendOpenRef.current) return;
+        clearPopupInput();
+        macMotionRef.current.swap = null;
+        macMotionRef.current.useSwapSpring = false;
+        setMacSwappingOut(false);
+        applyInteraction({ type: "show", autoExpand: false });
         modeRef.current = "closing";
         hideCompactDuringDeparture();
         setIslandMode("closing");
@@ -1197,7 +1644,7 @@ const PopupCardInner: React.FC = () => {
 
   // Main spring loop driven directly in rAF (SEED -> COMPACT -> EXPANDED / height morph -> COLLAPSED)
   useEffect(() => {
-    if (!payload) return;
+    if (!payload && !quickSendMounted) return;
 
     if (isMacPopup(layoutRef.current)) {
       // Mac drives all geometry & weights with a shared-parameter continuous-velocity
@@ -1207,7 +1654,9 @@ const PopupCardInner: React.FC = () => {
       const payloadKey = popupIdentityKey(payload);
       // Both layout passes finish before this effect: never start with fallback
       // widths/heights and then switch endpoints halfway through the arrival.
-      if (!layoutReady || !wingMetricsRef.current || compactMeasuredId !== payloadKey
+      if (quickSendMounted) {
+        if (!layoutReady || !wingMetricsRef.current || (!closing && !quickSendMeasuredRef.current)) return;
+      } else if (!layoutReady || !wingMetricsRef.current || compactMeasuredId !== payloadKey
         || (!closing && modeRef.current === "expanded" && expandedMeasuredId !== payloadKey)) return;
       const fresh = animKey !== lastAnimKeyRef.current;
       const target = closing ? (motion.pose?.expanded ?? motion.pos) : modeRef.current === "expanded" ? 1 : 0;
@@ -1280,10 +1729,15 @@ const PopupCardInner: React.FC = () => {
         motion.presence.pos = pose.presence;
         motion.peek.pos = pose.preview;
       };
+      const shrinkingInExpanded = !closing && !swap && !motion.useSwapSpring
+        && target === 1 && motion.pose.expanded >= 0.95
+        && goal.frame.height < motion.pose.frame.height - 2;
       const spring = closing
         ? springMetricsRef.current.close
         : (swap || motion.useSwapSpring)
         ? (springMetricsRef.current.swap ?? springMetricsRef.current.open)
+        : shrinkingInExpanded
+        ? springMetricsRef.current.close
         : target === 1
         ? springMetricsRef.current.open
         : (motion.pose.expanded > 0.01 && target === 0)
@@ -1575,17 +2029,18 @@ const PopupCardInner: React.FC = () => {
       cancelAnimationFrame(warmRaf2);
       cancelAnimationFrame(rafId);
     };
-  }, [payload, animKey, islandMode, expandedHeight, reduceMotion, interaction, macExpandedMounted, layoutReady, compactMeasuredId, expandedMeasuredId, quitToken, macGeometry, macSwapEpoch]);
+  }, [payload, animKey, islandMode, expandedHeight, reduceMotion, interaction, macExpandedMounted, layoutReady, compactMeasuredId, expandedMeasuredId, quitToken, macGeometry, macSwapEpoch, quickSendMounted, quickSendOpen, quickSendMeasuredEpoch]);
 
   const handleExpandFromCompact = () => {
     applyInteraction({ type: "click" });
   };
 
-  const toggleSnoozeMenu = () => {
+  const toggleSnoozeMenu = (initialFocus?: "first" | "last") => {
     if (snoozeMenu) {
       setSnoozeMenu(null);
       return;
     }
+    setReplyOpen(false);
     const stage = stageRef.current;
     const split = snoozeSplitRef.current;
     if (!stage || !split) return;
@@ -1593,13 +2048,187 @@ const PopupCardInner: React.FC = () => {
     const br = split.getBoundingClientRect();
     // 优先覆盖在按钮上向下展开（macOS 弹出菜单习惯）；舞台高度不足时整体上移并改为向上弹出，不越出窗口
     const anchorTop = br.top - sr.top;
-    const maxTop = STAGE_H - SNOOZE_MENU_H - SNOOZE_MENU_EDGE;
+    const maxTop = stageHeight - SNOOZE_MENU_H - SNOOZE_MENU_EDGE;
     const flipUp = anchorTop > maxTop;
     const top = Math.max(8, Math.min(anchorTop, maxTop));
-    setSnoozeMenu({ top, right: sr.right - br.right, flipUp });
+    setSnoozeMenu({ top, right: sr.right - br.right, flipUp, initialFocus });
+  };
+
+  const toggleQuickSendMenu = (focus: "first" | "last" | "selected" = "selected") => {
+    if (quickSendMenu) {
+      setQuickSendMenu(null);
+      requestAnimationFrame(() => quickSendInputRef.current?.focus());
+      return;
+    }
+    const stage = stageRef.current;
+    const btn = quickSendTargetBtnRef.current;
+    if (!stage || !btn) return;
+    const sr = stage.getBoundingClientRect();
+    const br = btn.getBoundingClientRect();
+    const rowCount = Math.max(1, selectableQuickSendContacts.length || contacts.length);
+    const estH = Math.min(QUICK_SEND_MENU_MAX_H, rowCount * 32 + 10);
+    const belowTop = br.bottom - sr.top + 6;
+    const maxTop = stageHeight - estH - SNOOZE_MENU_EDGE;
+    const flipUp = belowTop > maxTop && br.top - sr.top > estH + 8;
+    const top = flipUp ? Math.max(8, br.top - sr.top - estH - 6) : Math.max(8, Math.min(belowTop, maxTop));
+    const left = Math.max(12, Math.min(br.left - sr.left, STAGE_W - 220));
+    quickSendMenuEntry.current = focus;
+    setQuickSendMenu({ top, left, flipUp });
+  };
+
+  const handleSelectQuickSendTarget = (contactId: string) => {
+    setQuickSendTargetId(contactId);
+    setQuickSendError(null);
+    setQuickSendMenu(null);
+    requestAnimationFrame(() => quickSendInputRef.current?.focus());
+  };
+
+  const handleQuickSendSubmit = async () => {
+    const trimmed = quickSendText.trim();
+    const revision = quickSendSessionRef.current;
+    if (!trimmed || revision === null || quickSendSendingRef.current || quickSendSent || quitTokenRef.current !== null) {
+      return;
+    }
+    if (recipientTokensRef.current[quickSendTargetId] !== quickSendTargetToken ||
+      !canQuickSendTo(contactsRef.current.find((contact) => contact.id === quickSendTargetId))) {
+      setQuickSendError(t.historyRecipientUnavailable);
+      return;
+    }
+    quickSendSendingRef.current = true;
+    setQuickSendSending(true);
+    setQuickSendError(null);
+    setQuickSendMenu(null);
+    try {
+      const next = await api.sendQuickPing({
+        content: trimmed,
+        target_contact_id: quickSendTargetId,
+      }, revision, quickSendTargetToken);
+      if (quickSendSessionRef.current !== revision) return;
+      writeStoredLastTarget(quickSendTargetId);
+      setQuickSendText("");
+      if (next.active_popup && (!activePayloadRef.current || !samePopupNotification(activePayloadRef.current, next.active_popup))) {
+        closeQuickSend({ handoffToPayload: next.active_popup });
+        return;
+      }
+      setQuickSendSent(true);
+      quickSendCloseTimerRef.current = window.setTimeout(() => {
+        if (quickSendSessionRef.current === revision) closeQuickSendRef.current();
+      }, QUICK_SEND_SENT_FLASH_MS);
+    } catch (err) {
+      if (quickSendSessionRef.current === revision) {
+        setQuickSendError(err === "quick_send_recipient_unavailable" ? t.historyRecipientUnavailable : localizeError(err, t.actionFailed));
+        requestAnimationFrame(() => {
+          if (quickSendSessionRef.current === revision) quickSendInputRef.current?.focus();
+        });
+      }
+    } finally {
+      if (quickSendSessionRef.current === revision) {
+        quickSendSendingRef.current = false;
+        setQuickSendSending(false);
+      }
+    }
+  };
+
+  // 快捷发送对象菜单打开时：点击外部关闭
+  useEffect(() => {
+    if (!quickSendMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (ignoreComposingOutsideClick()) return;
+      const target = e.target as Node;
+      if (
+        quickSendMenuRef.current?.contains(target) ||
+        quickSendTargetBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setQuickSendMenu(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [quickSendMenu]);
+
+  useLayoutEffect(() => {
+    if (!quickSendMenu || !quickSendMenuPresence.item) return;
+    const items = popupMenuItems(quickSendMenuRef.current);
+    const entry = quickSendMenuEntry.current;
+    const item = entry === "last" ? items[items.length - 1]
+      : entry === "first" ? items[0]
+      : items.find(button => button.classList.contains("is-selected")) ?? items[0];
+    focusPopupMenuItem(item);
+  }, [quickSendMenu, quickSendMenuPresence.item]);
+
+  const toggleReplyDrawer = () => {
+    if (!canReply || actionsDisabled) return;
+    setSnoozeMenu(null);
+    setActionFailed(false);
+    setReplyOpen((prev) => !prev);
+  };
+
+  const actionStillApplies = (expected: PopupPayload) =>
+    popupActionStillApplies(expected, activePayloadRef.current, macMotionRef.current.swap?.next);
+
+  const handleReplySubmit = async () => {
+    const trimmed = replyText.trim();
+    if (
+      !trimmed ||
+      actionPendingRef.current ||
+      replySending ||
+      !replyOpenRef.current ||
+      macMotionRef.current.swap?.phase === "out" ||
+      !payload ||
+      modeRef.current !== "expanded" ||
+      quitTokenRef.current !== null ||
+      activeIdRef.current !== payload.id ||
+      !samePopupNotification(activePayloadRef.current, payload)
+    ) {
+      return;
+    }
+    actionPendingRef.current = true;
+    setActionPending(true);
+    setReplySending(true);
+    setActionFailed(false);
+    setSnoozeMenu(null);
+    const expected = payload;
+    try {
+      const next = await api.replyPopup(trimmed, expected);
+      setReplyOpen(false);
+      setReplyText("");
+      if (!next.active_popup && actionStillApplies(expected)) {
+        clearPopupInput();
+        activeIdRef.current = null;
+        modeRef.current = "closing";
+        hideCompactDuringDeparture();
+        setIslandMode("closing");
+      }
+      if (
+        !next.active_popup &&
+        !isTauriRuntime() &&
+        !(import.meta.env.DEV && new URLSearchParams(window.location.search).has("device-lab")) &&
+        window.location.hash === "#popup"
+      ) {
+        window.setTimeout(() => {
+          if (window.location.hash === "#popup" && activeIdRef.current === null) window.location.hash = "";
+        }, 440);
+      }
+    } catch {
+      if (actionStillApplies(expected)) {
+        setActionFailed(true);
+        requestAnimationFrame(() => replyInputRef.current?.focus());
+      }
+    } finally {
+      actionPendingRef.current = false;
+      setActionPending(false);
+      setReplySending(false);
+    }
   };
 
   // 菜单打开时：点击外部 / Esc 关闭；弹窗切换或收起时自动关闭
+  useLayoutEffect(() => {
+    if (!snoozeMenu?.initialFocus || !snoozeMenuPresence.item) return;
+    const items = popupMenuItems(snoozeMenuRef.current);
+    focusPopupMenuItem(snoozeMenu.initialFocus === "last" ? items[items.length - 1] : items[0]);
+  }, [snoozeMenu, snoozeMenuPresence.item]);
+
   useEffect(() => {
     if (!snoozeMenu) return;
     const onDown = (e: MouseEvent) => {
@@ -1613,10 +2242,11 @@ const PopupCardInner: React.FC = () => {
       setSnoozeMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !isComposingKey(e)) {
         e.preventDefault();
         e.stopPropagation();
         setSnoozeMenu(null);
+        if (snoozeMenu.initialFocus) snoozeMoreRef.current?.focus();
       }
     };
     document.addEventListener("mousedown", onDown);
@@ -1629,7 +2259,9 @@ const PopupCardInner: React.FC = () => {
 
   useEffect(() => {
     setSnoozeMenu(null);
-  }, [payload?.id, islandMode]);
+    setReplyOpen(false);
+    setReplyText("");
+  }, [payload?.id, payload?.occurrence_key, islandMode]);
 
   /** minutes：稍后；"accept"：好友请求「同意」；省略：知道啦 / 好友通知稍后处理 */
   const handlePopupAction = async (minutes?: number | "accept") => {
@@ -1641,6 +2273,7 @@ const PopupCardInner: React.FC = () => {
     setActionPending(true);
     setActionFailed(false);
     setSnoozeMenu(null);
+    setReplyOpen(false);
     const expected = payload;
     try {
       const next = minutes === "accept"
@@ -1649,7 +2282,7 @@ const PopupCardInner: React.FC = () => {
         ? await api.acknowledgePopup(expected)
         : await api.snoozePopup(minutes, expected);
       // A newer queued message may already have arrived through the event stream.
-      if (!next.active_popup && activeIdRef.current === expected.id) {
+      if (!next.active_popup && actionStillApplies(expected)) {
         clearPopupInput();
         activeIdRef.current = null;
         modeRef.current = "closing";
@@ -1663,7 +2296,7 @@ const PopupCardInner: React.FC = () => {
       }
     } catch {
       // Keep the unread notification visible when the write/command failed.
-      if (activeIdRef.current === expected.id) setActionFailed(true);
+      if (actionStillApplies(expected)) setActionFailed(true);
     } finally {
       actionPendingRef.current = false;
       setActionPending(false);
@@ -1687,8 +2320,28 @@ const PopupCardInner: React.FC = () => {
         payload.header_label,
         senderName,
         payload.is_snooze_followup,
-        payload.source_kind === "scheduled_reminder"
+        payload.source_kind === "scheduled_reminder",
+        payload.reply_to_message
       );
+  const selectedQuickSendContact = recipientTokensRef.current[quickSendTargetId] === quickSendTargetToken
+    ? contacts.find((c) => c.id === quickSendTargetId)
+    : undefined;
+  const quickSendContactName = selectedQuickSendContact
+    ? selectedQuickSendContact.is_self
+      ? t.relations.self_user
+      : selectedQuickSendContact.name
+    : quickSendTargetId ? t.historyRecipientUnavailable : t.relations.self_user;
+  const quickSendTargetDnd = Boolean(
+    selectedQuickSendContact &&
+      (selectedQuickSendContact.remote_dnd_enabled ||
+        (selectedQuickSendContact.is_self && selfDndEnabled))
+  );
+  const quickSendTargetUnpaired = Boolean(
+    selectedQuickSendContact &&
+      !selectedQuickSendContact.is_self &&
+      !isContactPaired(selectedQuickSendContact)
+  );
+  const hasVisibleSurface = Boolean(payload || quickSendMounted);
 
   return (
     <div
@@ -1701,13 +2354,15 @@ const PopupCardInner: React.FC = () => {
       data-hover-state={popupHoverState(interaction)}
       data-hover-preview={popupHoverState(interaction) === "preview"}
       data-expanded-by={interaction.source ?? "none"}
-      data-notification-id={payload?.id ?? ""}
+      data-reply-open={replyOpen ? "true" : "false"}
+      data-quick-send-open={quickSendOpen ? "true" : "false"}
+      data-notification-id={quickSendOpen ? "__quick_send__" : (payload?.id ?? "")}
       onPointerDownCapture={event => {
         if (modeRef.current === "expanded" && event.target instanceof Element
           && event.target.closest(".dp-island-inner,.dp-island-menu")) applyInteraction({ type: "click" });
       }}
-      aria-hidden={closing || !payload}
-      style={{ width: STAGE_W, height: STAGE_H, "--island-content-inset": `${layout.top_inset}px`,
+      aria-hidden={closing || !hasVisibleSurface}
+      style={{ width: STAGE_W, height: stageHeight, "--island-content-inset": `${layout.top_inset}px`,
         ...(layout.shape === "capsule" && layout.camera_width > 0 && wingMetrics
           ? { "--island-shell-top": `${capsuleIslandGeometry(layout, wingMetrics).top}px` } : {}) } as React.CSSProperties}
     >
@@ -1728,8 +2383,8 @@ const PopupCardInner: React.FC = () => {
         ref={svgShellRef}
         className="dp-island-svg-shell"
         width={STAGE_W}
-        height={STAGE_H}
-        viewBox={`0 0 ${STAGE_W} ${STAGE_H}`}
+        height={stageHeight}
+        viewBox={`0 0 ${STAGE_W} ${stageHeight}`}
         aria-hidden="true"
       >
         <defs>
@@ -1780,12 +2435,131 @@ const PopupCardInner: React.FC = () => {
         onPointerLeave={() => { if (!nativeHoverAuthorityRef.current || !isMacPopup(layoutRef.current)) applyInteraction({ type: "leave" }); }}
         style={{
           width: STAGE_W,
-          height: STAGE_H,
+          height: stageHeight,
           clipPath: "url(#dpIslandLiveClip)",
-          pointerEvents: closing || !payload ? "none" : "auto",
+          pointerEvents: closing || !hasVisibleSurface ? "none" : "auto",
         }}
       >
-        {payload && (
+        {quickSendMounted ? (
+          (mac ? macExpandedMounted : (islandMode === "expanded" || (islandMode === "closing" && hasExpandedRef.current))) && (
+          <div
+            ref={macContentRef}
+            className="dp-island-inner dp-island-inner-quicksend"
+            style={{
+              width: EXPANDED_SHORT.w,
+              height: expandedHeight,
+              left: CENTER_X - EXPANDED_SHORT.w / 2,
+              top: mac && layout.camera_width > 0 ? cameraContentTop(layout)
+                : "calc(var(--island-shell-top) + var(--island-content-inset))",
+              pointerEvents: islandMode === "expanded" && quickSendOpen ? "auto" : "none",
+              opacity: mac ? 0 : undefined,
+            }}
+          >
+            <PopupHomeGroup mac={mac} groupRef={macHomeRef}>
+              <div ref={quickSendRef} className="dp-island-quick-send">
+                <div className="dp-island-qs-header">
+                  <div className="dp-island-qs-left">
+                    <button
+                      ref={quickSendTargetBtnRef}
+                      type="button"
+                      className={`dp-island-qs-target${quickSendMenu ? " open" : ""}`}
+                      aria-haspopup="menu"
+                      aria-expanded={Boolean(quickSendMenu)}
+                      aria-label={t.popupQuickSendTargetAria}
+                      disabled={quickSendSending || quickSendSent || !quickSendOpen}
+                      onClick={event => { if (event.detail <= 1) toggleQuickSendMenu(); }}
+                      onKeyDown={event => {
+                        if (quickSendMenu || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+                        event.preventDefault();
+                        toggleQuickSendMenu(event.key === "ArrowDown" ? "first" : "last");
+                      }}
+                    >
+                      <span className="dp-island-qs-avatar">
+                        <CharacterAvatar
+                          avatarId={selectedQuickSendContact?.avatar_id ?? "girl_warm"}
+                          customAvatarUrl={selectedQuickSendContact?.custom_avatar_url ?? null}
+                          size={22}
+                          seamless
+                        />
+                      </span>
+                      <span className="dp-island-qs-to">{t.popupQuickSendTo}</span>
+                      <span className="dp-island-qs-name" title={quickSendContactName}>
+                        {quickSendContactName}
+                      </span>
+                      {quickSendTargetDnd && (
+                        <IconMoon size={12} className="dp-island-qs-dnd" />
+                      )}
+                      <IconChevronDown
+                        size={13}
+                        className={`dp-chevron ${quickSendMenu ? "rotated" : ""}`}
+                      />
+                    </button>
+                    {quickSendTargetUnpaired && (
+                      <span className="dp-island-qs-badge">{t.popupQuickSendUnpaired}</span>
+                    )}
+                  </div>
+                  <div className="dp-island-qs-right">
+                    {quickSendError && (
+                      <span className="dp-island-qs-error" role="alert" title={quickSendError}>
+                        {quickSendError}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="dp-island-qs-close"
+                      aria-label={t.popupQuickSendCloseAria}
+                      disabled={quickSendSending}
+                      onClick={event => { if (event.detail <= 1) closeQuickSend(); }}
+                    >
+                      <IconClose size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="dp-island-qs-row">
+                  <input
+                    ref={quickSendInputRef}
+                    type="text"
+                    className="dp-island-reply-input dp-island-qs-input"
+                    value={quickSendText}
+                    disabled={quickSendSending || quickSendSent || !quickSendOpen}
+                    placeholder={t.popupQuickSendPlaceholder(quickSendContactName)}
+                    maxLength={500}
+                    onCompositionStart={onCompositionStart}
+                    onCompositionEnd={event => finishComposition(event.currentTarget)}
+                    onBlur={event => finishComposition(event.currentTarget)}
+                    onChange={e => {
+                      setQuickSendText(e.target.value);
+                      if (quickSendError) setQuickSendError(null);
+                    }}
+                    onKeyDown={e => {
+                      if (isComposerImeKey(e.nativeEvent)) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleQuickSendSubmit();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (quickSendMenu) setQuickSendMenu(null);
+                        else closeQuickSend();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={`dp-island-reply-send dp-island-qs-send${quickSendSent ? " is-sent" : ""}`}
+                    disabled={quickSendSending || quickSendSent || !quickSendOpen || !quickSendText.trim() || !canQuickSendTo(selectedQuickSendContact)}
+                    onClick={event => { if (event.detail <= 1) void handleQuickSendSubmit(); }}
+                  >
+                    {quickSendSent ? <IconCheck size={14} /> : <IconSend size={13} />}
+                    <span>{quickSendSent ? t.sentDone : t.popupReplySend}</span>
+                  </button>
+                </div>
+              </div>
+            </PopupHomeGroup>
+          </div>
+          )
+        ) : payload && (
           <>
             {/* Compact Dynamic Island pill */}
             {cameraWings ? (
@@ -1873,6 +2647,7 @@ const PopupCardInner: React.FC = () => {
               }}
             >
               <PopupHomeGroup mac={mac} groupRef={macHomeRef}>
+              <div className="dp-island-main-row">
               {/* 图片人物持续待机；SVG 角色在消息展开时播放收到消息。 */}
               <div ref={avatarRef} className="dp-island-avatar">
                 <div className="dp-island-figure">
@@ -1942,6 +2717,7 @@ const PopupCardInner: React.FC = () => {
                     </button>
                     <span className="dp-island-split-divider" aria-hidden="true" />
                     <button
+                      ref={snoozeMoreRef}
                       type="button"
                       className={`dp-island-btn snooze-more ${snoozeMenu ? "open" : ""}`}
                       aria-haspopup="menu"
@@ -1949,7 +2725,12 @@ const PopupCardInner: React.FC = () => {
                       aria-label={t.popupSnoozeMoreAria}
                       title={t.popupSnoozeMoreAria}
                       disabled={actionsDisabled}
-                      onClick={event => { if (event.detail <= 1) toggleSnoozeMenu(); }}
+                      onClick={event => { if (event.detail <= 1) toggleSnoozeMenu(event.detail === 0 ? "first" : undefined); }}
+                      onKeyDown={event => {
+                        if (snoozeMenu || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+                        event.preventDefault();
+                        toggleSnoozeMenu(event.key === "ArrowDown" ? "first" : "last");
+                      }}
                     >
                       <IconChevronDown
                         size={14}
@@ -1957,6 +2738,18 @@ const PopupCardInner: React.FC = () => {
                       />
                     </button>
                   </div>
+                  )}
+                  {canReply && (
+                    <button
+                      type="button"
+                      className={`dp-island-btn reply${replyOpen ? " open" : ""}`}
+                      aria-expanded={replyOpen}
+                      disabled={actionsDisabled}
+                      onClick={event => { if (event.detail <= 1) toggleReplyDrawer(); }}
+                    >
+                      <IconReply size={14} />
+                      <span>{t.popupReply}</span>
+                    </button>
                   )}
 
                   <button
@@ -1970,12 +2763,127 @@ const PopupCardInner: React.FC = () => {
                   </button>
                 </div>
               </div>
+              </div>
+
+              {replyPresence.item && (
+                <div
+                  ref={replyDrawerRef}
+                  className={`dp-island-reply-drawer${replyPresence.closing ? " is-closing" : ""}`}
+                >
+                  <div className="dp-island-reply-row">
+                    <input
+                      ref={replyInputRef}
+                      type="text"
+                      className="dp-island-reply-input"
+                      value={replyText}
+                      disabled={actionsDisabled || replySending || !replyDrawerActive}
+                      placeholder={t.popupReplyPlaceholder}
+                      maxLength={500}
+                      onCompositionStart={onCompositionStart}
+                      onCompositionEnd={event => finishComposition(event.currentTarget)}
+                      onBlur={event => finishComposition(event.currentTarget)}
+                      onChange={e => {
+                        setReplyText(e.target.value);
+                        if (actionFailed) setActionFailed(false);
+                      }}
+                      onKeyDown={e => {
+                        if (isComposerImeKey(e.nativeEvent)) return;
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleReplySubmit();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setReplyOpen(false);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="dp-island-reply-send"
+                      disabled={actionsDisabled || replySending || !replyDrawerActive || !replyText.trim()}
+                      onClick={event => { if (event.detail <= 1) void handleReplySubmit(); }}
+                    >
+                      <IconSend size={13} />
+                      <span>{t.popupReplySend}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
               </PopupHomeGroup>
             </div>
             )}
           </>
         )}
       </div>
+
+      {/* 快捷发送对象菜单：渲染在裁切层之外，不受灵动岛轮廓裁切 */}
+      {quickSendMenuPresence.item && (
+        <div
+          ref={quickSendMenuRef}
+          className={`dp-island-menu dp-island-qs-menu${
+            quickSendMenuPresence.item.flipUp ? " flip-up" : ""
+          }${quickSendMenuPresence.closing ? " is-closing" : ""}`}
+          role="menu"
+          aria-label={t.popupQuickSendTargetAria}
+          onKeyDown={event => {
+            if (event.key === "Tab") {
+              setQuickSendMenu(null);
+              quickSendTargetBtnRef.current?.focus();
+            } else movePopupMenuFocus(event);
+          }}
+          style={{
+            top: quickSendMenuPresence.item.top,
+            left: quickSendMenuPresence.item.left,
+          }}
+          onScroll={() => {
+            if (!mac || !quickSendMenu || !quickSendMenuRef.current || !inputMenuRef.current) return;
+            const menu = quickSendMenuRef.current;
+            const origin = inputMenuRef.current;
+            menuRowsRef.current = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')].map(element => ({
+              element,
+              rect: {
+                left: origin.left + element.offsetLeft,
+                top: origin.top + element.offsetTop - menu.scrollTop,
+                width: element.offsetWidth,
+                height: element.offsetHeight,
+              },
+            }));
+            refreshMenuHover();
+          }}
+        >
+          {(selectableQuickSendContacts.length > 0 ? selectableQuickSendContacts : contacts).map((contact) => {
+            const label = contact.is_self ? t.relations.self_user : contact.name;
+            const selected = contact.id === selectedQuickSendContact?.id;
+            const dnd = contact.remote_dnd_enabled || (contact.is_self && selfDndEnabled);
+            return (
+              <button
+                key={contact.id}
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                aria-current={selected || undefined}
+                className={`dp-island-qs-option${selected ? " is-selected" : ""}`}
+                disabled={quickSendMenuPresence.closing || quickSendSending}
+                onClick={event => { if (event.detail <= 1) handleSelectQuickSendTarget(contact.id); }}
+              >
+                <span className="dp-island-qs-option-avatar">
+                  <CharacterAvatar
+                    avatarId={contact.avatar_id}
+                    customAvatarUrl={contact.custom_avatar_url ?? null}
+                    size={20}
+                    seamless
+                  />
+                </span>
+                <span className="dp-island-qs-option-name">{label}</span>
+                {dnd && <IconMoon size={11} className="dp-island-qs-dnd" />}
+                {!contact.is_self && <span className="dp-island-qs-option-rel">{t.relations[contact.relation]}</span>}
+                {selected && <IconCheck size={13} className="dp-island-qs-option-check" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* 稍后时长菜单：渲染在裁切层之外，避免被灵动岛轮廓截断 */}
       {snoozeMenuPresence.item && (
@@ -1986,6 +2894,12 @@ const PopupCardInner: React.FC = () => {
           }${snoozeMenuPresence.closing ? " is-closing" : ""}`}
           role="menu"
           aria-label={t.popupSnoozeMoreAria}
+          onKeyDown={event => {
+            if (event.key === "Tab") {
+              setSnoozeMenu(null);
+              if (snoozeMenu?.initialFocus) snoozeMoreRef.current?.focus();
+            } else movePopupMenuFocus(event);
+          }}
           style={{
             top: snoozeMenuPresence.item.top,
             right: snoozeMenuPresence.item.right,
@@ -1996,6 +2910,7 @@ const PopupCardInner: React.FC = () => {
               key={minutes}
               type="button"
               role="menuitem"
+              tabIndex={-1}
               disabled={snoozeMenuPresence.closing || actionsDisabled}
               onClick={event => { if (event.detail <= 1) void handlePopupAction(minutes); }}
             >

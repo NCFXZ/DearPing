@@ -22,7 +22,7 @@ fn clean(dir:&std::path::Path){assert!(dir.starts_with(std::env::temp_dir()));le
 async fn unpair_online_is_bilateral_quiet_and_preserves_history_and_unrelated_contacts(){
     let broker=mqtt_broker::Broker::start(0).unwrap();let dir=std::env::temp_dir().join(format!("dearping-unpair-online-{}",uuid::Uuid::new_v4()));
     let(a,b)=setup(&dir,broker.port,"old-online-code").await;
-    b.service.send_instant_ping(SendInstantPingInput{content:"Keep history".into(),target_contact_id:"partner-default".into()}).unwrap();
+    b.service.send_instant_ping(SendInstantPingInput{content:"Keep history".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap();
     wait(||a.service.get_active_popup().is_some()).await;
     b.service.create_reminder(CreateReminderInput{title:"Stop reminder".into(),target_contact_id:"partner-default".into(),schedule:ScheduleRule::Daily{times:vec!["23:59".into()]}}).unwrap();
     wait(||!a.service.get_snapshot().reminders.is_empty()).await;
@@ -42,7 +42,7 @@ async fn unpair_online_is_bilateral_quiet_and_preserves_history_and_unrelated_co
     let b_id=b.service.upsert_contact(new_b).unwrap().contacts.into_iter().find(|c|c.name=="A").unwrap().id;
     wait(||a.service.get_snapshot().contacts.iter().any(|c|c.id==a_id&&c.avatar_synced)&&b.service.get_snapshot().contacts.iter().any(|c|c.id==b_id&&c.avatar_synced)).await;
     assert!(a.service.get_active_popup().is_none(),"old unacknowledged history must not be resent through the new pairing");
-    b.service.send_instant_ping(SendInstantPingInput{content:"New pairing works".into(),target_contact_id:b_id}).unwrap();
+    b.service.send_instant_ping(SendInstantPingInput{content:"New pairing works".into(),target_contact_id:b_id,..Default::default()}).unwrap();
     wait(||a.service.get_active_popup().map_or(false,|p|p.message=="New pairing works")).await;clean(&dir);
 }
 
@@ -51,7 +51,7 @@ async fn offline_peer_observes_unpair_before_publishing_its_cached_outbox_and_af
     let broker=mqtt_broker::Broker::start(0).unwrap();let dir=std::env::temp_dir().join(format!("dearping-unpair-peer-offline-{}",uuid::Uuid::new_v4()));
     let(a,mut b)=setup(&dir,broker.port,"offline-peer-code").await;
     b.transport.set_online(false);wait(||b.service.get_snapshot().sync_status.state==SyncConnectionState::Disabled).await;
-    b.service.send_instant_ping(SendInstantPingInput{content:"Old outbox".into(),target_contact_id:"partner-default".into()}).unwrap();
+    b.service.send_instant_ping(SendInstantPingInput{content:"Old outbox".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap();
     a.service.delete_contact("partner-default").unwrap();
     let room=derive_room_keys("offline-peer-code").unwrap().room_id;
     let unpair=format!("dearping/v1/{room}/unpair/{}",a.service.get_snapshot().profile.device_id);
@@ -97,7 +97,7 @@ async fn true_socket_reconnect_drops_unacknowledged_data_before_unpair_preflight
     let(a,b)=setup(&dir,broker.port,"socket-unpair-code").await;
     let room=derive_room_keys("socket-unpair-code").unwrap().room_id;let b_id=b.service.get_snapshot().profile.device_id;
     let live=format!("dearping/v1/{room}/live/{b_id}");broker.disconnect_on_next_publish(live.clone());
-    b.service.send_instant_ping(SendInstantPingInput{content:"Lose this PUBACK".into(),target_contact_id:"partner-default".into()}).unwrap();
+    b.service.send_instant_ping(SendInstantPingInput{content:"Lose this PUBACK".into(),target_contact_id:"partner-default".into(),..Default::default()}).unwrap();
     wait(||b.service.get_snapshot().sync_status.state==SyncConnectionState::Error).await;
     let before=broker.publication_count(&live);assert!(before>0);
     a.service.delete_contact("partner-default").unwrap();
@@ -118,6 +118,6 @@ async fn many_active_and_revoked_rooms_do_not_deadlock_mqtt_preflight(){
     let device=lab_device::LabDevice::new(&dir.join("many.json"),broker.port,"Many rooms");
     wait(||device.service.get_snapshot().sync_status.state==SyncConnectionState::Connected).await;
     wait(||revoked.iter().all(|room|broker.publication_count(&format!("dearping/v1/{room}/unpair/{id}"))>0)).await;
-    device.service.send_instant_ping(SendInstantPingInput{content:"All contact barriers completed".into(),target_contact_id:"self".into()}).unwrap();
+    device.service.send_instant_ping(SendInstantPingInput{content:"All contact barriers completed".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
     wait(||device.service.get_active_popup().is_some()).await;clean(&dir);
 }

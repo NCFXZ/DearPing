@@ -11,13 +11,15 @@ use std::collections::BTreeMap;
 
 pub const DEVICE_ROOM_CONTACT: &str = "__my_devices__";
 // Give record metadata and the encrypted envelope room under the 8 MiB MQTT packet cap.
-const MAX_DEVICE_ANIMATED_AVATAR_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DEVICE_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RecordVersion {
     pub counter: u64,
     pub device_id: String,
 }
+
+pub type ReminderScopeTombstones = BTreeMap<String, BTreeMap<String, RecordVersion>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecordRevision {
@@ -139,6 +141,8 @@ pub struct DeviceWireSnapshot {
     /// apply all record metadata with their preset avatars.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub animated_avatars: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub static_avatars: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub removed_members: BTreeMap<String, RecordVersion>,
     #[serde(default)]
@@ -151,6 +155,8 @@ pub struct DeviceWireSnapshot {
     pub request_withdrawals: BTreeMap<String,String>,
     #[serde(default)]
     pub secure_request_controls: BTreeMap<String, StoredRequestControl>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reminder_scope_tombstones: ReminderScopeTombstones,
 }
 
 pub fn generate_device_code() -> String {
@@ -211,6 +217,38 @@ fn digest(value: &DeviceValue) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(value).unwrap()))
 }
 
+fn remember_reminder_scope_tombstone(
+    tombstones: &mut ReminderScopeTombstones, contact_id: &str, reminder_id: &str, version: &RecordVersion,
+) -> bool {
+    let old = tombstones.entry(contact_id.to_owned()).or_default().entry(reminder_id.to_owned()).or_default();
+    if *old >= *version { return false; }
+    *old = version.clone();
+    true
+}
+
+fn record_scope_change(state: &mut PersistedState, key: &str, next_scope: Option<&str>, version: &RecordVersion) {
+    let Some(reminder_id) = key.strip_prefix("reminder:") else { return; };
+    let Some(next_scope) = next_scope else { return; };
+    let previous = state.device_sync.revisions.get(key).and_then(|revision| revision.contact_scope.as_deref());
+    if let Some(previous) = previous.filter(|previous| *previous != next_scope && *previous != "self") {
+        remember_reminder_scope_tombstone(&mut state.reminder_scope_tombstones, previous, reminder_id, version);
+    }
+}
+
+fn matches_legacy_reply_projection(value: &DeviceValue, previous_digest: &str, animated_avatar: Option<&str>) -> bool {
+    let DeviceValue::Ping(ping) = value else { return false; };
+    if ping.reply_to_id.is_none() && ping.reply_to_message.is_none() { return false; }
+    let mut ping = ping.clone();
+    ping.reply_to_id = None;
+    ping.reply_to_message = None;
+    if let Some(avatar) = animated_avatar {
+        let mut ping_with_avatar = ping.clone();
+        ping_with_avatar.sender_custom_avatar_url = Some(avatar.into());
+        if digest(&DeviceValue::Ping(ping_with_avatar)) == previous_digest { return true; }
+    }
+    digest(&DeviceValue::Ping(ping)) == previous_digest
+}
+
 fn values(state: &PersistedState) -> BTreeMap<String, DeviceValue> {
     let mut out = BTreeMap::new();
     let mut add = |v: DeviceValue| { out.insert(value_key(&v), v); };
@@ -258,8 +296,10 @@ pub fn capture_changes(state: &mut PersistedState) {
             _ => state.device_sync.revisions.get(&key).and_then(|r| r.contact_scope.clone()),
         };
         state.device_sync.clock = state.device_sync.clock.saturating_add(1).max(chrono::Utc::now().timestamp_millis() as u64);
+        let version = RecordVersion { counter: state.device_sync.clock, device_id: state.profile.device_id.clone() };
+        record_scope_change(state, &key, contact_scope.as_deref(), &version);
         state.device_sync.revisions.insert(key, RecordRevision {
-            version: RecordVersion { counter: state.device_sync.clock, device_id: state.profile.device_id.clone() }, digest: hash, contact_scope });
+            version, digest: hash, contact_scope });
     }
 }
 
@@ -272,32 +312,38 @@ pub fn wire_snapshot(state: &PersistedState) -> Option<DeviceWireSnapshot> {
             value: if rev.digest.is_some() { current.remove(key) } else { None },
         }).collect()
     };
-    let animated_avatars = pack_animated_avatars(&mut records);
+    let (animated_avatars, static_avatars) = pack_avatars(&mut records);
     Some(DeviceWireSnapshot {
         user_id: state.device_sync.user_id.clone(), device_id: state.profile.device_id.clone(),
         device_name: state.device_sync.device_name.clone(),
-        members: state.device_sync.members.values().cloned().collect(), records, animated_avatars,
+        members: state.device_sync.members.values().cloned().collect(), records, animated_avatars, static_avatars,
         removed_members: state.device_sync.removed_members.clone(),
         membership_only: state.device_sync.joining,
         revoked_pairings: state.revoked_pairings.clone(),
         handled_contact_requests: state.handled_contact_requests.clone(),
         request_withdrawals: state.request_withdrawals.clone(),
         secure_request_controls: state.secure_request_controls.clone(),
+        reminder_scope_tombstones: state.reminder_scope_tombstones.clone(),
     })
 }
 
-fn pack_animated_avatars(records: &mut [DeviceRecord]) -> BTreeMap<String, Vec<String>> {
-    let mut avatars = BTreeMap::<String, Vec<String>>::new();
+fn pack_avatars(records: &mut [DeviceRecord]) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) {
+    let mut animated = BTreeMap::<String, Vec<String>>::new();
+    let mut still = BTreeMap::<String, Vec<String>>::new();
     let mut bytes = 0;
     let mut pack = |record: &mut DeviceRecord| {
         let Some(avatar) = record.value.as_mut().and_then(DeviceValue::avatar_mut) else { return; };
-        if !avatar.as_deref().is_some_and(is_animated_avatar) { return; }
+        let Some(data) = avatar.as_deref() else { return; };
+        let is_animated = is_animated_avatar(data);
+        // Legacy peers still render the profile's static avatar directly.
+        if !is_animated && record.key == "profile" { bytes += data.len(); return; }
+        let assets = if is_animated { &mut animated } else { &mut still };
         let data = avatar.take().unwrap();
-        if let Some(keys) = avatars.get_mut(&data) {
+        if let Some(keys) = assets.get_mut(&data) {
             keys.push(record.key.clone());
-        } else if bytes + data.len() <= MAX_DEVICE_ANIMATED_AVATAR_BYTES {
+        } else if bytes + data.len() <= MAX_DEVICE_AVATAR_BYTES {
             bytes += data.len();
-            avatars.insert(data, vec![record.key.clone()]);
+            assets.insert(data, vec![record.key.clone()]);
         }
     };
     // Current avatars take priority. Old records still sync when the attachment budget is used up.
@@ -307,10 +353,10 @@ fn pack_animated_avatars(records: &mut [DeviceRecord]) -> BTreeMap<String, Vec<S
     for contact in records.iter_mut().filter(|record| record.key.starts_with("contact:")) {
         pack(contact);
     }
-    for record in records {
+    for record in records.iter_mut().filter(|r| r.key != "profile" && !r.key.starts_with("contact:")) {
         pack(record);
     }
-    avatars
+    (animated, still)
 }
 
 pub fn view(state: &PersistedState, ready: bool) -> DeviceSyncView {
@@ -353,7 +399,7 @@ fn apply_value(state: &mut PersistedState, value: DeviceValue) {
                 let key = format!("{}:{}", v.target_contact_id, v.id);
                 if state.peer_reminder_versions.get(&key).map_or(true, |old| version > *old) { state.peer_reminder_versions.insert(key, version); }
             }
-            if let Some(old) = state.reminders.iter().find(|r| r.id == v.id) {
+            if let Some(old) = state.reminders.iter().find(|r| r.id == v.id && r.schedule == v.schedule && r.target_contact_id == v.target_contact_id) {
                 v.last_fired_slot = old.last_fired_slot.clone(); v.snoozed_until_ms = old.snoozed_until_ms;
                 if matches!(v.schedule, ScheduleRule::Once { .. }) && v.last_fired_slot.is_some() { v.enabled = false; }
             }
@@ -422,6 +468,62 @@ fn delete_value(state: &mut PersistedState, key: &str) {
     // Receipt tombstones are deliberately not supported: an old device may still replay this message.
 }
 
+fn remap_contact_references(state: &mut PersistedState, previous: &str, replacement: &str) {
+    for reminder in state.reminders.iter_mut().filter(|r| r.target_contact_id == previous) {
+        reminder.target_contact_id = replacement.into();
+    }
+    for ping in state.instant_pings.iter_mut().filter(|p| p.target_contact_id == previous) {
+        ping.target_contact_id = replacement.into();
+    }
+    for popup in state.pending_popups.iter_mut().chain(state.open_notification.iter_mut()) {
+        if popup.origin_contact_id.as_deref() == Some(previous) { popup.origin_contact_id = Some(replacement.into()); }
+    }
+    for revision in state.device_sync.revisions.values_mut() {
+        if revision.contact_scope.as_deref() == Some(previous) { revision.contact_scope = Some(replacement.into()); }
+    }
+    if let Some(tombstones) = state.reminder_scope_tombstones.remove(previous) {
+        for (reminder_id, version) in tombstones {
+            remember_reminder_scope_tombstone(&mut state.reminder_scope_tombstones, replacement, &reminder_id, &version);
+        }
+    }
+    let prefix = format!("{previous}:");
+    let versions = std::mem::take(&mut state.peer_reminder_versions);
+    for (key, version) in versions {
+        let key = key.strip_prefix(&prefix).map(|id| format!("{replacement}:{id}")).unwrap_or(key);
+        let current = state.peer_reminder_versions.entry(key).or_default();
+        if version > *current { *current = version; }
+    }
+}
+
+pub(crate) fn coalesce_paired_contacts(state: &mut PersistedState) -> bool {
+    let mut canonical_by_secret: BTreeMap<String, String> = BTreeMap::new();
+    for contact in state.contacts.iter().filter(|c| !c.is_self && c.pending_request.is_none() && !c.pairing_secret.trim().is_empty()) {
+        let canonical = canonical_by_secret.entry(contact.pairing_secret.clone()).or_insert_with(|| contact.id.clone());
+        if contact.id == "partner-default" || (canonical != "partner-default" && contact.id < *canonical) {
+            *canonical = contact.id.clone();
+        }
+    }
+    let mut duplicates = Vec::new();
+    state.contacts.retain(|contact| {
+        if contact.is_self || contact.pending_request.is_some() { return true; }
+        match canonical_by_secret.get(&contact.pairing_secret) {
+            Some(canonical) if *canonical != contact.id => {
+                duplicates.push((contact.clone(), canonical.clone()));
+                false
+            }
+            _ => true,
+        }
+    });
+    for (contact, canonical) in &duplicates {
+        remap_contact_references(state, &contact.id, canonical);
+        if let Some(kept) = state.contacts.iter_mut().find(|c| c.id == *canonical) {
+            if !kept.name_is_remark && contact.name_is_remark { kept.set_remark(&contact.name); }
+            if kept.request_approval.is_none() { kept.request_approval = contact.request_approval.clone(); }
+        }
+    }
+    !duplicates.is_empty()
+}
+
 /// Per-record merge, explicit tombstones, and terminal acknowledgements. No blanket snapshot replacement.
 pub fn merge_snapshot(state: &mut PersistedState, snapshot: DeviceWireSnapshot) -> bool {
     if snapshot.user_id != state.device_sync.user_id || snapshot.device_id == state.profile.device_id || state.device_sync.removed || state.device_sync.removed_members.contains_key(&snapshot.device_id) { return false; }
@@ -429,21 +531,47 @@ pub fn merge_snapshot(state: &mut PersistedState, snapshot: DeviceWireSnapshot) 
     if state.device_sync.removed || state.device_sync.removed_members.contains_key(&snapshot.device_id) { return changed; }
     let establishes_identity = snapshot.records.iter().any(|r| matches!(r.value, Some(DeviceValue::Profile(_))));
     let confirms_membership = snapshot.members.iter().any(|m| m.id == state.profile.device_id);
+    for (contact_id, reminders) in &snapshot.reminder_scope_tombstones {
+        for (reminder_id, version) in reminders {
+            if !state.device_sync.removed_members.contains_key(&version.device_id) {
+                state.device_sync.clock = state.device_sync.clock.max(version.counter);
+                changed |= remember_reminder_scope_tombstone(&mut state.reminder_scope_tombstones, contact_id, reminder_id, version);
+            }
+        }
+    }
     // Two joining devices cannot establish an identity by exchanging empty hello packets.
     // Preserve an existing computer's distinct pre-link contact if a default contact ID collides.
     if state.device_sync.joining && establishes_identity {
         for record in &snapshot.records {
             if let Some(DeviceValue::Contact(remote)) = &record.value {
                 if let Some(local) = state.contacts.iter_mut().find(|c| !c.is_self && c.id == remote.id && !c.pairing_secret.is_empty() && c.pairing_secret != remote.pairing_secret) {
-                    let old_id = local.id.clone(); let new_id = uuid::Uuid::new_v4().to_string(); local.id = new_id.clone();
-                    for r in &mut state.reminders { if r.target_contact_id == old_id { r.target_contact_id = new_id.clone(); } }
-                    for p in &mut state.instant_pings { if p.target_contact_id == old_id { p.target_contact_id = new_id.clone(); } }
+                    let old_id = local.id.clone();
+                    let new_id = uuid::Uuid::new_v4().to_string();
+                    local.id = new_id.clone();
+                    remap_contact_references(state, &old_id, &new_id);
                 }
             }
         }
     }
+    // The first computer to coalesce a duplicate publishes the losing ID as a
+    // contact tombstone. Preserve unpublished local references on another
+    // computer by identifying its replacement before applying that tombstone.
+    for tombstone in snapshot.records.iter().filter(|record| record.value.is_none()) {
+        let Some(old_id) = tombstone.key.strip_prefix("contact:") else { continue; };
+        let Some(old) = state.contacts.iter().find(|c| c.id == old_id && !c.is_self && !c.pairing_secret.is_empty()) else { continue; };
+        if state.device_sync.removed_members.contains_key(&tombstone.version.device_id)
+            || state.device_sync.revisions.get(&tombstone.key).is_some_and(|revision| revision.version >= tombstone.version)
+            || derive_room_keys(&old.pairing_secret).is_ok_and(|room| state.revoked_pairings.contains_key(&room.room_id)) { continue; }
+        let replacement = snapshot.records.iter().find_map(|record| {
+            let Some(DeviceValue::Contact(contact)) = &record.value else { return None; };
+            (!contact.is_self && contact.pending_request.is_none() && contact.id != old_id && contact.pairing_secret == old.pairing_secret
+                && !state.device_sync.removed_members.contains_key(&record.version.device_id)).then(|| contact.id.clone())
+        });
+        if let Some(replacement) = replacement { remap_contact_references(state, old_id, &replacement); }
+    }
     let avatars_by_record: BTreeMap<_, _> = snapshot.animated_avatars.iter()
         .filter(|(avatar, _)| valid_animated_avatar(avatar))
+        .chain(snapshot.static_avatars.iter().filter(|(avatar, _)| !is_animated_avatar(avatar) && valid_custom_avatar(&Some((*avatar).clone()))))
         .flat_map(|(avatar, keys)| keys.iter().map(move |key| (key.as_str(), avatar)))
         .collect();
     for mut record in snapshot.records {
@@ -463,18 +591,25 @@ pub fn merge_snapshot(state: &mut PersistedState, snapshot: DeviceWireSnapshot) 
         if existing_ack && !incoming_ack { continue; }
         let previous = state.device_sync.revisions.get(&record.key);
         let newer = previous.is_none_or(|r| state.device_sync.removed_members.contains_key(&r.version.device_id) || record.version > r.version);
-        let animated = avatars_by_record.get(record.key.as_str()).filter(|_| {
+        let attachment = avatars_by_record.get(record.key.as_str()).filter(|_| {
             record.value.as_mut().and_then(DeviceValue::avatar_mut).is_some_and(|avatar| avatar.is_none())
         });
         // An older device can forward the preset-avatar projection first. The original
         // attachment can fill that exact record later without overriding newer edits.
-        let recover_attachment = animated.is_some() && previous.is_some_and(|old| {
+        let recover_attachment = attachment.is_some() && previous.is_some_and(|old| {
             old.version == record.version && old.digest.as_ref().is_some_and(|hash| {
                 record.value.as_ref().is_some_and(|value| digest(value) == *hash)
             })
         });
-        if !newer && !recover_attachment && !(incoming_ack && !existing_ack) && !incoming_history_delete { continue; }
-        if let (Some(avatar), Some(data)) = (record.value.as_mut().and_then(DeviceValue::avatar_mut), animated) {
+        // A legacy relay can also drop the reply fields without changing the
+        // originating revision. Accept only an exact projection of that revision.
+        let recover_reply = !newer && previous.is_some_and(|old| {
+            old.version == record.version && old.digest.as_ref().is_some_and(|hash| {
+                record.value.as_ref().is_some_and(|value| matches_legacy_reply_projection(value, hash, attachment.map(|data| data.as_str())))
+            })
+        });
+        if !newer && !recover_attachment && !recover_reply && !(incoming_ack && !existing_ack) && !incoming_history_delete { continue; }
+        if let (Some(avatar), Some(data)) = (record.value.as_mut().and_then(DeviceValue::avatar_mut), attachment) {
             *avatar = Some((*data).to_string());
         }
         let hash = record.value.as_ref().map(digest);
@@ -482,6 +617,7 @@ pub fn merge_snapshot(state: &mut PersistedState, snapshot: DeviceWireSnapshot) 
             Some(DeviceValue::Reminder(r)) => Some(r.reminder.target_contact_id.clone()),
             _ => state.device_sync.revisions.get(&record.key).and_then(|r| r.contact_scope.clone()),
         };
+        record_scope_change(state, &record.key, contact_scope.as_deref(), &record.version);
         if let Some(value) = record.value { apply_value(state, value); } else { delete_value(state, &record.key); }
         state.device_sync.revisions.insert(record.key, RecordRevision { version: record.version, digest: hash, contact_scope });
         changed = true;
@@ -489,6 +625,7 @@ pub fn merge_snapshot(state: &mut PersistedState, snapshot: DeviceWireSnapshot) 
     if establishes_identity && confirms_membership { state.device_sync.joining = false; }
     state.instant_pings.sort_by_key(|p| std::cmp::Reverse(p.created_at_ms));
     state.history.sort_by_key(|h| std::cmp::Reverse(h.timestamp_ms));
+    changed |= coalesce_paired_contacts(state);
     changed |= purge_revoked_contacts(state);
     changed
 }
@@ -663,8 +800,8 @@ mod secure_friend_tests {
             user_id: state.device_sync.user_id.clone(), device_id: "other-computer".into(), device_name: "Other".into(),
             members: vec![], records: vec![DeviceRecord { key: format!("contact:{}", pending.id),
                 version: RecordVersion { counter: 1, device_id: "other-computer".into() }, value: Some(DeviceValue::Contact(pending.clone())) }],
-            animated_avatars: BTreeMap::new(), removed_members: BTreeMap::new(), membership_only: false, revoked_pairings: BTreeMap::new(),
-            handled_contact_requests: vec![], request_withdrawals: BTreeMap::new(), secure_request_controls: controls,
+            animated_avatars: BTreeMap::new(), static_avatars: BTreeMap::new(), removed_members: BTreeMap::new(), membership_only: false, revoked_pairings: BTreeMap::new(),
+            handled_contact_requests: vec![], request_withdrawals: BTreeMap::new(), secure_request_controls: controls, reminder_scope_tombstones: BTreeMap::new(),
         };
         assert!(merge_snapshot(&mut state, snapshot));
         let imported = state.contacts.iter().find(|c| c.id == pending.id).unwrap();
@@ -708,5 +845,81 @@ mod secure_friend_tests {
         assert!(merge_snapshot(&mut receiver, wire));
         assert_eq!(receiver.profile.custom_avatar_url.as_deref(), Some(GIF));
         assert_eq!(receiver.contacts.iter().find(|contact| !contact.is_self).unwrap().custom_avatar_url.as_deref(), Some(GIF));
+    }
+
+    #[test]
+    fn repeated_static_avatars_share_an_attachment_and_keep_legacy_profile_avatar() {
+        const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK9sAAAAASUVORK5CYII=";
+        let mut sender = PersistedState::new_default();
+        sender.device_sync.user_id = "avatar-household".into();
+        sender.device_sync.pairing_code = generate_device_code();
+        sender.profile.custom_avatar_url = Some(PNG.into());
+        for number in 0..20 {
+            sender.instant_pings.push(InstantPing {
+                id: format!("ping-{number:02}"), content: "Shared static avatar".into(),
+                sender_device_id: sender.profile.device_id.clone(), sender_name: "Sender".into(), sender_avatar_id: "boy_beanie".into(),
+                sender_custom_avatar_url: Some(PNG.into()), target_contact_id: "self".into(), target_name: "Self".into(),
+                direction: MessageDirection::SelfOnly, created_at_ms: number, acknowledged_at_ms: None,
+                snoozed_until_ms: None, reply_to_id: None, reply_to_message: None,
+            });
+        }
+        capture_changes(&mut sender);
+        let full = wire_snapshot(&sender).unwrap();
+        assert_eq!(full.static_avatars[PNG].len(), 20);
+        assert_eq!(serde_json::to_string(&full).unwrap().matches(PNG).count(), 2);
+        let mut legacy = full.clone();
+        legacy.static_avatars.clear();
+        let mut receiver = PersistedState::new_default();
+        receiver.device_sync.user_id = sender.device_sync.user_id;
+        merge_snapshot(&mut receiver, legacy);
+        assert_eq!(receiver.profile.custom_avatar_url.as_deref(), Some(PNG));
+        assert!(receiver.instant_pings.iter().all(|ping| ping.sender_custom_avatar_url.is_none()));
+        merge_snapshot(&mut receiver, full);
+        assert!(receiver.instant_pings.iter().all(|ping| ping.sender_custom_avatar_url.as_deref() == Some(PNG)));
+    }
+
+    #[test]
+    fn device_reply_metadata_recovers_after_an_equal_revision_legacy_projection() {
+        const GIF: &str = "data:image/gif;base64,R0lGODdhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=";
+        let mut sender = PersistedState::new_default();
+        sender.device_sync.user_id = "own-user".into();
+        sender.device_sync.pairing_code = generate_device_code();
+        sender.instant_pings.push(InstantPing {
+            id: "reply".into(), content: "Reply body".into(), sender_device_id: sender.profile.device_id.clone(),
+            sender_name: "Sender".into(), sender_avatar_id: sender.profile.avatar_id.clone(), sender_custom_avatar_url: Some(GIF.into()),
+            target_contact_id: "partner-default".into(), target_name: "Contact".into(), direction: MessageDirection::Outgoing,
+            created_at_ms: 1000, acknowledged_at_ms: None, snoozed_until_ms: None,
+            reply_to_id: Some("original".into()), reply_to_message: Some("Original message".into()),
+        });
+        capture_changes(&mut sender);
+        let complete = wire_snapshot(&sender).unwrap();
+
+        for legacy_keeps_gif in [false, true] {
+            let mut legacy = complete.clone();
+            if !legacy_keeps_gif { legacy.animated_avatars.clear(); }
+            if let Some(DeviceValue::Ping(ping)) = legacy.records.iter_mut().find(|r| r.key == "ping:reply").unwrap().value.as_mut() {
+                ping.reply_to_id = None;
+                ping.reply_to_message = None;
+            }
+            let mut receiver = PersistedState::new_default();
+            receiver.device_sync.user_id = sender.device_sync.user_id.clone();
+            assert!(merge_snapshot(&mut receiver, legacy.clone()));
+            assert!(receiver.instant_pings[0].reply_to_message.is_none());
+
+            let mut unrelated = complete.clone();
+            if let Some(DeviceValue::Ping(ping)) = unrelated.records.iter_mut().find(|r| r.key == "ping:reply").unwrap().value.as_mut() {
+                ping.content = "Different body with the same revision".into();
+            }
+            merge_snapshot(&mut receiver, unrelated);
+            assert_eq!(receiver.instant_pings[0].content, "Reply body");
+            assert!(receiver.instant_pings[0].reply_to_message.is_none());
+
+            assert!(merge_snapshot(&mut receiver, complete.clone()));
+            merge_snapshot(&mut receiver, legacy);
+            let ping = &receiver.instant_pings[0];
+            assert_eq!(ping.reply_to_id.as_deref(), Some("original"));
+            assert_eq!(ping.reply_to_message.as_deref(), Some("Original message"));
+            assert_eq!(ping.sender_custom_avatar_url.as_deref(), Some(GIF));
+        }
     }
 }

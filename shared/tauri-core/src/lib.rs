@@ -1,13 +1,13 @@
 pub mod commands;
 
-use commands::SharedAppState;
+use commands::{ClientSnapshot, SharedAppState};
 use dearping_core::domain::{AppLanguage, AppStateSnapshot, PopupPayload, PreferencesPatch, ThemeMode, UpdateState, UpdateStatusInfo};
 use dearping_core::platform::{PlatformAdapter, TrayRect, WindowBackdrop, WindowPosition};
 use dearping_core::service::{DearPingService, ServiceEvent};
 use dearping_core::storage::{JsonFileStore, StateStore};
 use dearping_core::sync::SyncTransport;
 use dearping_core::sync::mqtt::MqttSyncTransport;
-use dearping_core::updater::{check_github_latest_release, download_release_asset};
+use dearping_core::updater::{check_github_latest_release, download_verified_release_asset, VerifiedUpdate};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,10 +28,54 @@ pub const EVENT_POPUP_POINTER: &str = "dearping://popup-pointer";
 pub const EVENT_PREPARE_QUIT: &str = "dearping://prepare-quit";
 pub const EVENT_OPEN_SETTINGS: &str = "dearping://open-settings";
 pub const EVENT_POPOVER_VISIBILITY: &str = "dearping://popover-visibility";
+pub const EVENT_POPUP_QUICK_SEND: &str = "dearping://popup-quick-send";
 
 static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
+static POPUP_PRESENTATION: AtomicU64 = AtomicU64::new(0);
 static POPUP_WARMED: AtomicBool = AtomicBool::new(false);
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static VERIFIED_UPDATE: Mutex<Option<VerifiedUpdate>> = Mutex::new(None);
+
+struct UpdateOperation;
+
+impl UpdateOperation {
+    fn begin() -> Option<Self> {
+        UPDATE_IN_FLIGHT.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for UpdateOperation {
+    fn drop(&mut self) { UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst); }
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct QuickSendState {
+    revision: u64,
+    open: bool,
+}
+
+impl QuickSendState {
+    fn set_open(&mut self, open: bool) -> Self {
+        if self.open != open {
+            self.revision += 1;
+            self.open = open;
+        }
+        *self
+    }
+
+    fn is_open_at(self, revision: u64) -> bool {
+        self.open && self.revision == revision
+    }
+
+    fn close_if_current(&mut self, revision: u64) {
+        if self.is_open_at(revision) {
+            self.set_open(false);
+        }
+    }
+}
+
+static QUICK_SEND: Mutex<QuickSendState> = Mutex::new(QuickSendState { revision: 0, open: false });
 
 #[derive(Clone, serde::Serialize)]
 struct PopupPointer {
@@ -52,8 +96,7 @@ impl QuitState {
     }
     fn complete(&self, token: u64) -> bool {
         if token == 0 || self.token.load(Ordering::SeqCst) != token { return false; }
-        self.ready.store(true, Ordering::SeqCst);
-        true
+        !self.ready.swap(true, Ordering::SeqCst)
     }
 }
 
@@ -64,11 +107,12 @@ pub(crate) fn uses_reference_popup(adapter: &dyn PlatformAdapter) -> bool {
 }
 
 pub(crate) fn request_quit(app: &AppHandle) {
+    QUICK_SEND.lock().unwrap().set_open(false);
     if !uses_reference_popup(&*app.state::<SharedAppState>().adapter) { app.exit(0); return; }
     let state = app.state::<QuitState>();
     let Some(token) = state.request() else { return; };
     if !POPUP_VISIBLE.load(Ordering::SeqCst) {
-        if state.complete(token) { app.exit(0); }
+        complete_quit(app, token);
         return;
     }
     if let Some(popup) = app.get_webview_window("popup") {
@@ -78,19 +122,67 @@ pub(crate) fn request_quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        if app.state::<QuitState>().complete(token) { app.exit(0); }
+        complete_quit(&app, token);
     });
+}
+
+fn complete_quit(app: &AppHandle, token: u64) {
+    if app.state::<QuitState>().complete(token) && !app.state::<SharedAppState>().adapter.complete_system_quit() {
+        app.exit(0);
+    }
 }
 
 #[tauri::command]
 fn popup_animation_finished(app: AppHandle, quit_token: Option<u64>) {
     if let Some(token) = quit_token {
-        if app.state::<QuitState>().complete(token) { app.exit(0); }
+        complete_quit(&app, token);
         return;
     }
-    if app.state::<SharedAppState>().service.get_active_popup().is_none() {
-        if let Some(window) = app.get_webview_window("popup") { hide_popup_surface_on_ui(&app, &window); }
+    if !quick_send_state().open
+        && app.state::<SharedAppState>().service.get_active_popup().is_none()
+    {
+        if let Some(window) = app.get_webview_window("popup") { hide_popup_surface_on_ui(&app, &window, None); }
     }
+}
+
+pub(crate) fn quick_send_state() -> QuickSendState {
+    *QUICK_SEND.lock().unwrap()
+}
+
+pub(crate) fn mark_quick_send_closed(revision: u64) {
+    QUICK_SEND.lock().unwrap().close_if_current(revision);
+}
+
+pub(crate) fn toggle_quick_send_on_ui(app: &AppHandle) {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if app_clone.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
+        let state = app_clone.state::<SharedAppState>();
+        let closed = {
+            let mut quick_send = QUICK_SEND.lock().unwrap();
+            if quick_send.open { Some(quick_send.set_open(false)) } else { None }
+        };
+        if let Some(closed) = closed {
+            if let Some(win) = app_clone.get_webview_window("popup") {
+                let _ = win.emit(EVENT_POPUP_QUICK_SEND, closed);
+            }
+            return;
+        }
+        if sharing_suppresses_popup(&state.service, &*state.adapter) {
+            return;
+        }
+        if let Some(win) = app_clone.get_webview_window("popup") {
+            position_popup_window(&win, &*state.adapter);
+            if let Some(raw) = extract_raw_window_handle(&win) {
+                state.adapter.configure_popup_window_raw(raw);
+                state.adapter.set_popup_capture_excluded(raw, state.service.hide_popup_when_screen_sharing());
+            }
+            let _ = win.emit(EVENT_POPUP_LAYOUT, state.adapter.popup_layout());
+            let opened = QUICK_SEND.lock().unwrap().set_open(true);
+            show_popup_surface(&win, &*state.adapter);
+            let _ = win.emit(EVENT_POPUP_QUICK_SEND, opened);
+        }
+    });
 }
 
 /// Coordinates focus-loss auto-hide with tray/menu-bar click toggling so clicking the
@@ -172,6 +264,32 @@ fn service_with_events(
     Ok((service, events))
 }
 
+fn command_allowed(window: &str, command: &str) -> bool {
+    window == "main" || (window == "popup" && matches!(command,
+        "get_app_state" | "get_system_appearance" | "get_active_popup" | "popup_layout"
+        | "set_popup_input_region" | "set_popup_focusable" | "get_quick_send_open"
+        | "close_quick_send" | "send_quick_ping" | "present_next_pending_popup"
+        | "popup_animation_finished" | "accept_contact_request" | "acknowledge_popup"
+        | "snooze_popup" | "reply_popup"
+    ))
+}
+
+fn refresh_autostart(state: &SharedAppState) {
+    let service = state.service.clone();
+    let adapter = state.adapter.clone();
+    let change = state.autostart_change.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(_guard) = change.try_lock() else { return; };
+        if !adapter.supports_autostart() { return; }
+        let enabled = adapter.is_autostart_enabled();
+        if enabled != service.get_snapshot().autostart_enabled {
+            if let Err(error) = service.set_autostart_flag(enabled) {
+                tracing::warn!(%error, "Could not refresh the system login-item state");
+            }
+        }
+    });
+}
+
 pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
     let graceful_quit = uses_reference_popup(&*adapter);
     let app = tauri::Builder::default()
@@ -184,14 +302,27 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
         .setup(move |app| {
             let data_path = adapter.app_data_dir().join("state.json");
             let first_launch = !data_path.exists();
-            let store = Arc::new(JsonFileStore::new(data_path));
+            let store = Arc::new(JsonFileStore::new(&data_path));
 
             let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
             let transport = tauri::async_runtime::block_on(async {
                 Arc::new(MqttSyncTransport::spawn(inbound_tx))
             });
-            let (service, mut events_rx) = service_with_events(store, transport)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            let (service, mut events_rx) = service_with_events(store, transport).map_err(|error| {
+                let path = data_path.display();
+                let locale = adapter.system_locale().unwrap_or_default().to_ascii_lowercase();
+                let message = if locale.starts_with("zh") {
+                    if locale.contains("hant") || locale.contains("tw") || locale.contains("hk") {
+                        format!("無法讀取或儲存本機資料。請先保留原檔，再檢查資料夾權限或從備份還原。\n{path}")
+                    } else {
+                        format!("无法读取或保存本机资料。请先保留原文件，再检查目录权限或从备份恢复。\n{path}")
+                    }
+                } else {
+                    format!("DearPing could not read or save its local data. Keep the original file, then check folder access or restore a backup.\n{path}")
+                };
+                adapter.report_startup_error(&message);
+                std::io::Error::other(error)
+            })?;
 
             service.set_update_status(UpdateStatusInfo::idle(app.package_info().version.to_string()));
 
@@ -199,7 +330,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             if first_launch && adapter.supports_autostart() {
                 match commands::set_autostart_transaction(&service, &*adapter, true) {
                     Ok(_) => {}
-                    Err(error) if error == "autostart_change_failed" => {
+                    Err(error) if matches!(error.as_str(), "autostart_change_failed" | "autostart_requires_approval") => {
                         tracing::warn!("Could not enable launch at startup; keeping the system setting");
                         service.set_autostart_flag(adapter.is_autostart_enabled())
                             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
@@ -217,12 +348,19 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 popover_pinned: AtomicBool::new(false),
                 popover_backdrop: Mutex::new(WindowBackdrop::None),
                 autostart_change: Arc::new(Mutex::new(())),
+                shortcut_change: Arc::new(Mutex::new(())),
                 applied_tray_prefs: Mutex::new(None),
             };
             app.manage(shared_state);
 
             let system_quit_app = app.handle().clone();
             adapter.set_system_quit_handler(Arc::new(move || request_quit(&system_quit_app)));
+
+            let quick_send_app = app.handle().clone();
+            adapter.set_quick_send_shortcut_handler(Arc::new(move || toggle_quick_send_on_ui(&quick_send_app)));
+            if let Err(error) = commands::restore_quick_send_shortcut(&service, &*adapter) {
+                tracing::warn!(%error, "Could not register initial quick-send shortcut");
+            }
 
             let collapse_app = app.handle().clone();
             adapter.set_popup_collapse_handler(Arc::new(move || {
@@ -249,6 +387,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 if let Some(main) = vis_app.get_webview_window("main") {
                     let _ = main.emit(EVENT_POPOVER_VISIBILITY, visible);
                 }
+                if visible { refresh_autostart(&vis_app.state::<SharedAppState>()); }
             }));
 
             let initial_prefs = service.get_snapshot().preferences;
@@ -321,6 +460,9 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                             }
                         }
                     }
+                    if let WindowEvent::Focused(true) = event {
+                        refresh_autostart(&app_handle_for_blur.state::<SharedAppState>());
+                    }
                 });
             }
 
@@ -339,13 +481,14 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                 // Briefly warm up the transparent empty popup surface off-focus so WebView2 initializes
                 // its GPU compositor ahead of the very first notification, then hide cleanly.
                 show_popup_surface(&popup_win, &*adapter);
+                let warm_presentation = POPUP_PRESENTATION.load(Ordering::SeqCst);
                 let popup_warm_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(320)).await;
                     let state = popup_warm_handle.state::<SharedAppState>();
                     if state.service.get_active_popup().is_none() {
                         if let Some(w) = popup_warm_handle.get_webview_window("popup") {
-                            hide_popup_surface_on_ui(&popup_warm_handle, &w);
+                            hide_popup_surface_on_ui(&popup_warm_handle, &w, Some(warm_presentation));
                         }
                     }
                     POPUP_WARMED.store(true, Ordering::Relaxed);
@@ -415,7 +558,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                                     apply_tray_language(&app, &*state.adapter);
                                 });
                             }
-                            let _ = app_handle_events.emit(EVENT_STATE_CHANGED, snapshot);
+                            let _ = app_handle_events.emit(EVENT_STATE_CHANGED, &ClientSnapshot::redacted(snapshot));
                         }
                         ServiceEvent::PopupTriggered(payload) => {
                             show_top_popup(&app_handle_events, adapter_events.clone(), &payload);
@@ -430,12 +573,19 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler({
+            let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
             commands::get_app_state,
+            commands::get_sync_settings,
             commands::get_system_appearance,
             commands::get_active_popup,
             commands::popup_layout,
             commands::set_popup_input_region,
+            commands::set_popup_focusable,
+            commands::get_quick_send_open,
+            commands::close_quick_send,
+            commands::trigger_quick_send,
+            commands::set_shortcut_recording,
             commands::present_next_pending_popup,
             popup_animation_finished,
             get_pending_settings_request,
@@ -443,11 +593,14 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::create_reminder,
             commands::toggle_reminder,
             commands::update_reminder,
+            commands::patch_reminder,
             commands::delete_reminder,
             commands::delete_history,
             commands::send_instant_ping,
+            commands::send_quick_ping,
             commands::update_profile,
             commands::upsert_contact,
+            commands::patch_contact,
             commands::delete_contact,
             commands::generate_pairing_code,
             commands::send_contact_request,
@@ -468,10 +621,19 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::preview_popup,
             commands::acknowledge_popup,
             commands::snooze_popup,
+            commands::reply_popup,
             commands::set_popover_pinned,
             commands::hide_popover,
             commands::quit_app,
-        ])
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                if !command_allowed(invoke.message.webview_ref().label(), invoke.message.command()) {
+                    invoke.resolver.reject("This command belongs to the main DearPing window");
+                    return true;
+                }
+                dispatch(invoke)
+            }
+        })
         .build(context)
         .expect("error while building DearPing");
     app.run(move |app, event| {
@@ -522,7 +684,37 @@ mod navigation_tests {
         assert!(!quit.complete(2));
         assert!(!quit.ready.load(Ordering::SeqCst));
         assert!(quit.complete(1));
+        assert!(!quit.complete(1));
         assert!(quit.ready.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn popup_can_act_on_notifications_but_cannot_read_or_manage_credentials() {
+        use super::command_allowed;
+        for command in ["get_app_state", "send_quick_ping", "accept_contact_request", "reply_popup", "popup_animation_finished"] {
+            assert!(command_allowed("popup", command));
+        }
+        for command in ["get_sync_settings", "update_sync_settings", "create_my_device_code", "install_update", "patch_reminder"] {
+            assert!(!command_allowed("popup", command));
+            assert!(command_allowed("main", command));
+        }
+    }
+
+    #[test]
+    fn quick_send_close_cannot_close_a_new_session() {
+        use super::QuickSendState;
+        let mut quick_send = QuickSendState { revision: 0, open: false };
+        let first = quick_send.set_open(true);
+        let closed = quick_send.set_open(false);
+        let second = quick_send.set_open(true);
+        assert!(first.revision < closed.revision && closed.revision < second.revision);
+
+        quick_send.close_if_current(first.revision);
+        assert!(quick_send.is_open_at(second.revision));
+        assert!(!quick_send.is_open_at(first.revision));
+
+        quick_send.close_if_current(second.revision);
+        assert!(!quick_send.is_open_at(second.revision));
     }
 
     #[test]
@@ -617,7 +809,7 @@ mod navigation_tests {
             id:"message".into(), occurrence_key:Some("2026-12-03 10:00".into()), source_kind:PopupSourceKind::ScheduledReminder,
             header_label:"Header".into(), message:"Message".into(), avatar_id:"girl_warm".into(), custom_avatar_url:None,
             sender_name:"Peer".into(), created_at_ms:1234, is_snooze_followup:false, origin_contact_id:Some("peer".into()),
-            auto_expand:true, is_preview:false, is_default_preview:false, queued_remaining:0, is_daily_reminder:true, relation:None,
+            auto_expand:true, is_preview:false, is_default_preview:false, queued_remaining:0, is_daily_reminder:true, relation:None, reply_to_message:None,
         };
         assert!(popup_delivery_is_current(Some(&expected), &expected));
         assert!(!popup_delivery_is_current(None, &expected));
@@ -702,7 +894,8 @@ mod navigation_tests {
         let mut persisted = PersistedState::new_default();
         persisted.preferences = AppPreferences { theme_mode: super::ThemeMode::Dark,
             language: AppLanguage::ZhTw, dnd_enabled: false, auto_expand_popup: false,
-            hide_popup_when_screen_sharing: false, auto_download_updates: false };
+            hide_popup_when_screen_sharing: false, auto_download_updates: false,
+            ..AppPreferences::default() };
         let store = Arc::new(Store(Mutex::new(persisted)));
         let (service, mut events) = service_with_events(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
         let original = service.get_snapshot().preferences;
@@ -757,10 +950,10 @@ mod navigation_tests {
         }
         let service=dearping_core::service::DearPingService::new(Arc::new(Store(Mutex::new(PersistedState::new_default()))),Arc::new(dearping_core::sync::NoopSyncTransport)).unwrap();
         use dearping_core::domain::SendInstantPingInput;
-        service.send_instant_ping(SendInstantPingInput{content:"A".into(),target_contact_id:"self".into()}).unwrap();
+        service.send_instant_ping(SendInstantPingInput{content:"A".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
         let old=service.get_active_popup().unwrap();
         service.acknowledge_popup().unwrap();
-        service.send_instant_ping(SendInstantPingInput{content:"B".into(),target_contact_id:"self".into()}).unwrap();
+        service.send_instant_ping(SendInstantPingInput{content:"B".into(),target_contact_id:"self".into(),..Default::default()}).unwrap();
         let new=service.get_active_popup().unwrap();
         assert_ne!(old.id,new.id);
         // A delayed Dismissed(old) reaches the main-thread presentation decision
@@ -1107,12 +1300,7 @@ pub(crate) fn spawn_update_check(
     adapter: Arc<dyn PlatformAdapter>,
     allow_auto_download: bool,
 ) {
-    if UPDATE_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let Some(operation) = UpdateOperation::begin() else { return; };
 
     let prev = service.get_update_status();
     let current_version = prev.current_version.clone();
@@ -1123,6 +1311,7 @@ pub(crate) fn spawn_update_check(
     });
 
     tauri::async_runtime::spawn(async move {
+        let _operation = operation;
         let check_res =
             check_github_latest_release(&current_version, adapter.platform_name()).await;
         let checked_at = now_epoch_ms();
@@ -1185,7 +1374,6 @@ pub(crate) fn spawn_update_check(
         if should_download {
             run_update_download_inner(service, adapter).await;
         }
-        UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
     });
 }
 
@@ -1193,16 +1381,11 @@ pub(crate) fn spawn_update_download(
     service: Arc<DearPingService>,
     adapter: Arc<dyn PlatformAdapter>,
 ) {
-    if UPDATE_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let Some(operation) = UpdateOperation::begin() else { return; };
 
     tauri::async_runtime::spawn(async move {
+        let _operation = operation;
         run_update_download_inner(service, adapter).await;
-        UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
     });
 }
 
@@ -1220,6 +1403,7 @@ async fn run_update_download_inner(
 
     let dest_dir = adapter.app_data_dir().join("updates");
     let current_ver = status.current_version.clone();
+    *VERIFIED_UPDATE.lock().unwrap() = None;
     service.set_update_status(UpdateStatusInfo {
         state: UpdateState::Downloading,
         downloaded_bytes: 0,
@@ -1229,7 +1413,7 @@ async fn run_update_download_inner(
 
     let svc_for_prog = service.clone();
     let base_status = status.clone();
-    let download_res = download_release_asset(
+    let download_res = download_verified_release_asset(
         &url,
         &dest_dir,
         &asset_name,
@@ -1247,11 +1431,13 @@ async fn run_update_download_inner(
     .await;
 
     match download_res {
-        Ok(path) => {
+        Ok(update) => {
+            let path = update.path().to_string_lossy().into_owned();
+            *VERIFIED_UPDATE.lock().unwrap() = Some(update);
             let cur = service.get_update_status();
             service.set_update_status(UpdateStatusInfo {
                 state: UpdateState::ReadyToInstall,
-                downloaded_path: Some(path.to_string_lossy().to_string()),
+                downloaded_path: Some(path),
                 error: None,
                 ..cur
             });
@@ -1273,21 +1459,21 @@ fn reconcile_popup_dismissal_on_ui(app: &AppHandle) {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         let state = app_clone.state::<SharedAppState>();
-        let snapshot = state.service.get_snapshot();
-        if let ServiceEvent::PopupTriggered(current) = current_popup_presentation(&snapshot) {
+        if let Some(current) = state.service.get_active_popup() {
             show_top_popup_on_ui(&app_clone, &*state.adapter, &current);
             return;
         }
         let _ = app_clone.emit(EVENT_POPUP_DISMISSED, ());
         let app_for_hide = app_clone.clone();
+        let presentation = POPUP_PRESENTATION.load(Ordering::SeqCst);
         // Reference notifications report their own completed departure; this is only a fallback.
         let delay = if uses_reference_popup(&*state.adapter) { Duration::from_secs(2) } else { Duration::from_millis(440) };
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(delay).await;
             let state = app_for_hide.state::<SharedAppState>();
-            if state.service.get_active_popup().is_none() {
+            if !quick_send_state().open && state.service.get_active_popup().is_none() {
                 if let Some(window) = app_for_hide.get_webview_window("popup") {
-                    hide_popup_surface_on_ui(&app_for_hide, &window);
+                    hide_popup_surface_on_ui(&app_for_hide, &window, Some(presentation));
                 }
             }
         });
@@ -1305,7 +1491,7 @@ fn sync_popup_privacy_on_ui(app: &AppHandle, display_changed: bool) {
         let state = current.state::<SharedAppState>();
         let suppressed = sharing_suppresses_popup(&state.service, &*state.adapter);
         state.service.set_runtime_suppressed(suppressed);
-        if state.service.get_active_popup().is_none() { return; }
+        if state.service.get_active_popup().is_none() && !quick_send_state().open { return; }
         if suppressed {
             defer_popup_for_sharing(&current, &state.service);
         } else if display_changed && POPUP_VISIBLE.load(Ordering::SeqCst) {
@@ -1320,10 +1506,12 @@ fn sync_popup_privacy_on_ui(app: &AppHandle, display_changed: bool) {
 
 /// Keep the notification unread and queued; privacy changes hide immediately, without a close animation.
 fn defer_popup_for_sharing(app: &AppHandle, service: &DearPingService) {
+    let closed = QUICK_SEND.lock().unwrap().set_open(false);
+    let _ = app.emit(EVENT_POPUP_QUICK_SEND, closed);
     service.requeue_active_popup();
     let _ = app.emit(EVENT_POPUP_DISMISSED, ());
     if let Some(win) = app.get_webview_window("popup") {
-        hide_popup_surface_on_ui(app, &win);
+        hide_popup_surface_on_ui(app, &win, None);
     }
 }
 
@@ -1340,20 +1528,27 @@ fn show_top_popup(
 }
 
 fn show_popup_surface(win: &WebviewWindow, adapter: &dyn PlatformAdapter) {
+    POPUP_PRESENTATION.fetch_add(1, Ordering::SeqCst);
     POPUP_VISIBLE.store(true, Ordering::SeqCst);
     if extract_raw_window_handle(win).is_some_and(|raw| adapter.show_popup_window_raw(raw)) { return; }
     let _ = win.show();
 }
 
-fn hide_popup_surface_on_ui(app: &AppHandle, win: &WebviewWindow) {
+fn hide_popup_surface_on_ui(app: &AppHandle, win: &WebviewWindow, presentation: Option<u64>) {
     let win = win.clone();
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
+        // An earlier timeout must not cut short a later popup's departure even
+        // when the service has already cleared that later popup from its queue.
+        if presentation.is_some_and(|expected| expected != POPUP_PRESENTATION.load(Ordering::SeqCst)) {
+            return;
+        }
         let state = app_clone.state::<SharedAppState>();
-        // A newer popup can replace the dismissed one while this action is queued.
-        if state.service.get_active_popup().is_some()
+        // A newer popup or an interactive Quick-Send panel can own the surface while this hide is queued.
+        if (state.service.get_active_popup().is_some() || quick_send_state().open)
             && !sharing_suppresses_popup(&state.service, &*state.adapter) { return; }
         POPUP_VISIBLE.store(false, Ordering::SeqCst);
+        state.adapter.set_popup_focusable(false);
         if extract_raw_window_handle(&win).is_some_and(|raw| state.adapter.hide_popup_window_raw(raw)) { return; }
         let _ = win.hide();
     });

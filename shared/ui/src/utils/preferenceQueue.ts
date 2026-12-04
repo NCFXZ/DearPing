@@ -32,3 +32,49 @@ export function createPreferenceQueue<T extends object, S extends { preferences:
     },
   };
 }
+
+/** Serialize & coalesce rapid boolean toggles (e.g. OS login-item switch) so stale intermediate clicks never race. */
+export function createCoalescingToggleQueue<S>(
+  write: (enabled: boolean) => Promise<S>,
+  hooks: {
+    onSuccess: (snapshot: S, applied: boolean, hasPending: boolean) => void;
+    onError: (error: unknown, hasPending: boolean) => void;
+  },
+) {
+  let running = false;
+  let hasPending = false;
+  let pendingValue = false;
+  let idleResolvers: (() => void)[] = [];
+
+  const flush = async () => {
+    running = true;
+    try {
+      while (hasPending) {
+        const nextValue = pendingValue;
+        hasPending = false;
+        try {
+          const snapshot = await write(nextValue);
+          hooks.onSuccess(snapshot, nextValue, hasPending);
+        } catch (error) {
+          hooks.onError(error, hasPending);
+        }
+      }
+    } finally {
+      running = false;
+      const resolvers = idleResolvers;
+      idleResolvers = [];
+      for (const resolve of resolvers) resolve();
+    }
+  };
+
+  return {
+    toggle(nextValue: boolean): void {
+      pendingValue = nextValue;
+      hasPending = true;
+      if (!running) void flush();
+    },
+    whenIdle(): Promise<void> {
+      return running ? new Promise((resolve) => idleResolvers.push(resolve)) : Promise.resolve();
+    },
+  };
+}

@@ -122,6 +122,67 @@ fn request_is_approved_once_and_both_sides_pair_without_typing_a_shared_code() {
     assert!(a.svc.get_active_popup().is_none());
 }
 
+#[test]
+fn accepting_the_same_request_on_two_devices_preserves_one_recipient() {
+    let sender = User::new("Sender");
+    let first = User::new("First computer");
+    let second = User::new("Second computer");
+    let code = first.svc.create_my_device_code("A".into()).unwrap();
+    second.svc.join_my_devices(code, "B".into()).unwrap();
+    let exchange = || {
+        for _ in 0..4 {
+            for (from, to) in [(&first, &second), (&second, &first)] {
+                let snapshot = from.wire.devices.lock().unwrap().clone().unwrap();
+                to.svc.handle_sync_inbound(SyncInbound::DeviceSnapshot(snapshot));
+                to.svc.handle_sync_inbound(SyncInbound::DeviceSyncCaughtUp);
+            }
+        }
+    };
+    exchange();
+    sender.ask(&first, RelationKind::Friend).unwrap();
+    let request = sender.last_request();
+    let id = request.1.clone();
+    first.receive(request.clone());
+    second.receive(request);
+    first.svc.accept_contact_request(&id).unwrap();
+    second.svc.accept_contact_request(&id).unwrap();
+    exchange();
+    let synced_contacts = |recipient: &User| recipient.svc.get_snapshot().contacts.into_iter()
+        .filter(|contact| !contact.pairing_secret.is_empty()).map(|contact| contact.id).collect::<Vec<_>>();
+    let contacts = synced_contacts(&first);
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts, synced_contacts(&second));
+}
+
+#[test]
+fn an_approved_retained_page_can_precede_primary_contact_state() {
+    let sender = User::new("Still pending");
+    let peer = User::new("Already approved");
+    sender.ask(&peer, RelationKind::Friend).unwrap();
+    let pending = waiting(&sender);
+    let request = sender.last_request();
+    let id = request.1.clone();
+    peer.receive(request);
+    let accepted = peer.svc.accept_contact_request(&id).unwrap();
+    let peer_contact = accepted.contacts.iter().find(|contact| contact.pairing_secret == pending.pairing_secret).unwrap();
+    peer.svc.send_instant_ping(SendInstantPingInput {
+        content: "Arrives through a retained page".into(), target_contact_id: peer_contact.id.clone(), ..Default::default()
+    }).unwrap();
+    let primary = peer.state_for(&pending.pairing_secret);
+    let mut page = primary.clone();
+    page.backlog_only = true;
+    let deliver = |snapshot| sender.svc.handle_sync_inbound(SyncInbound::StateSnapshot {
+        room_id: room_id(&pending.pairing_secret), contact_id: pending.id.clone(), snapshot,
+    });
+    deliver(page);
+    assert!(waiting(&sender).pending_request.is_some());
+    assert_eq!(sender.svc.get_snapshot().instant_pings.len(), 1);
+    deliver(primary);
+    let state = sender.svc.get_snapshot();
+    assert!(state.contacts.iter().find(|contact| contact.id == pending.id).unwrap().pending_request.is_none());
+    assert_eq!(state.instant_pings.len(), 1);
+}
+
 fn waiting_secret(user: &User) -> String {
     user.svc.get_snapshot().contacts.into_iter().find(|c| c.id == "partner-default").unwrap().pairing_secret
 }
@@ -359,7 +420,7 @@ fn friend_request_and_notifications_use_nickname_when_remark_is_empty() {
     });
     let send_from_a = |content: &str| {
         a.svc.send_instant_ping(SendInstantPingInput {
-            content: content.into(), target_contact_id: pending.id.clone(),
+            content: content.into(), target_contact_id: pending.id.clone(), ..Default::default()
         }).unwrap();
         deliver_to_b();
     };
@@ -483,7 +544,7 @@ fn cleared_and_replaced_contacts_reject_old_room_state_and_profile_events() {
     b.receive(a.last_request()); b.svc.accept_contact_request(&a.last_request().1).unwrap();
     let mut old = b.state_for(&mine.pairing_secret);
     old.sender_avatar_id = "cat_peach".into(); old.sender_dnd_enabled = true;
-    old.recent_pings.push(WireInstantPing { id: "old-room-message".into(), content: "Must stay in the old room".into(), created_at_ms: Utc::now().timestamp_millis() });
+    old.recent_pings.push(WireInstantPing { id: "old-room-message".into(), content: "Must stay in the old room".into(), created_at_ms: Utc::now().timestamp_millis(), reply_to_id: None, reply_to_message: None });
     for replacement_secret in ["", "replacement-contact-room"] {
         {
             let mut inner = a.svc.inner.lock().unwrap();

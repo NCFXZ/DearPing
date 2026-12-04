@@ -47,18 +47,21 @@ export function withDeviceLab<T extends object>(base: T): T {
     getAppState: ["get_app_state", []], getActivePopup: ["get_active_popup", []],
     createMyDeviceCode: ["create_my_device_code", ["deviceName"]], joinMyDevices: ["join_my_devices", ["code", "deviceName"]],
     renameMyDevice: ["rename_my_device", ["deviceName"]], removeMyDevice: ["remove_my_device", ["deviceId"]], sendInstantPing: ["send_instant_ping", ["input"]],
+    sendQuickPing: ["send_quick_ping", ["input"]],
     createReminder: ["create_reminder", ["input"]], toggleReminder: ["toggle_reminder", ["id", "enabled"]],
-    updateReminder: ["update_reminder", ["input"]], deleteReminder: ["delete_reminder", ["id"]],
+    updateReminder: ["update_reminder", ["input"]], patchReminder: ["patch_reminder", ["input"]], deleteReminder: ["delete_reminder", ["id"]],
     deleteHistory: ["delete_history", ["id"]],
-    updateProfile: ["update_profile", ["input"]], upsertContact: ["upsert_contact", ["input"]], deleteContact: ["delete_contact", ["id"]],
+    updateProfile: ["update_profile", ["input"]], upsertContact: ["upsert_contact", ["input"]], patchContact: ["patch_contact", ["input"]], deleteContact: ["delete_contact", ["id"]],
     generatePairingCode: ["generate_pairing_code", []],
     sendContactRequest: ["send_contact_request", ["input"]], acceptContactRequest: ["accept_contact_request", ["requestId", "name"]],
     ignoreContactRequest: ["ignore_contact_request", ["requestId"]], resetFriendCode: ["reset_friend_code", []], updatePreferences: ["update_preferences", ["preferences"]],
     patchPreferences: ["patch_preferences", ["patch"]],
     setAutostartEnabled: ["set_autostart_enabled", ["enabled"]], previewPopup: ["preview_popup", ["reminderId"]],
     acknowledgePopup: ["acknowledge_popup", ["expected"]], snoozePopup: ["snooze_popup", ["minutes", "expected"]],
+    replyPopup: ["reply_popup", ["content", "expected"]],
   };
   return new Proxy(base, { get(target, key, receiver) {
+    if (key === "getSyncSettings") return async () => (await labRequest<AppStateSnapshot>(device, "get_app_state")).sync_settings;
     if (key === "onStateChanged") return (cb: (s: AppStateSnapshot) => void) => subscribe(states, cb);
     if (key === "onPopupTriggered") return (cb: (p: PopupPayload) => void) => subscribe(popups, cb);
     if (key === "onPopupDismissed") return (cb: () => void) => subscribe(dismissals, cb);

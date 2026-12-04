@@ -6,6 +6,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -14,9 +15,7 @@ use url::Url;
 
 pub const GITHUB_REPO_OWNER: &str = "NCFXZ";
 pub const GITHUB_REPO_NAME: &str = "DearPing";
-pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/NCFXZ/DearPing/releases/latest";
-// One maximum-size GitHub page finds recent Mac releases independently of
+// One maximum-size GitHub page finds each platform's releases independently of
 // the repository-wide Latest designation, within one bounded metadata request.
 const GITHUB_RECENT_RELEASES_API: &str =
     "https://api.github.com/repos/NCFXZ/DearPing/releases?per_page=100";
@@ -212,7 +211,7 @@ pub async fn check_github_latest_release(
     platform: &str,
 ) -> Result<ReleaseCheckResult, String> {
     let (status, body) = https_get_bytes(
-        if platform == "macos" { GITHUB_RECENT_RELEASES_API } else { GITHUB_RELEASES_API },
+        GITHUB_RECENT_RELEASES_API,
         current_version,
         Some("application/vnd.github+json"),
         Duration::from_secs(15),
@@ -228,11 +227,8 @@ pub async fn check_github_latest_release(
         return Err(format!("GitHub Releases API returned HTTP {}", status.as_u16()));
     }
 
-    let releases: Vec<GitHubRelease> = if platform == "macos" {
-        serde_json::from_slice(&body)
-    } else {
-        serde_json::from_slice(&body).map(|release| vec![release])
-    }.map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+    let releases: Vec<GitHubRelease> = serde_json::from_slice(&body)
+        .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
     Ok(select_platform_release(releases, current_version, platform))
 }
 
@@ -259,13 +255,67 @@ fn select_platform_release(releases: Vec<GitHubRelease>, current_version: &str, 
         .unwrap_or_else(|| ReleaseCheckResult::up_to_date(current_version))
 }
 
+#[derive(Clone, Debug)]
+pub struct VerifiedUpdate {
+    path: PathBuf,
+    size: u64,
+    digest: String,
+}
+
+impl VerifiedUpdate {
+    pub fn path(&self) -> &Path { &self.path }
+
+    /// Verify the same bytes again just before calling the platform installer.
+    /// Keep the handle open across launch so Windows denies writes and replacement.
+    pub fn open_for_install(&self, update_dir: &Path) -> Result<(std::fs::File, PathBuf), String> {
+        let directory = update_dir.canonicalize().map_err(|_| "Update directory no longer exists")?;
+        let canonical = self.path.canonicalize().map_err(|_| "Update file no longer exists")?;
+        if canonical.parent() != Some(directory.as_path()) || canonical.file_name() != self.path.file_name() {
+            return Err("Update path is outside the verified download directory".into());
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            options.share_mode(FILE_SHARE_READ);
+        }
+        let mut file = options.open(&canonical).map_err(|e| format!("Could not open verified update: {e}"))?;
+        let metadata = file.metadata().map_err(|e| format!("Could not inspect verified update: {e}"))?;
+        if !metadata.is_file() || metadata.len() != self.size { return Err("Update integrity check failed".into()); }
+
+        let mut hasher = Sha256::new();
+        let mut limit = (&mut file).take(self.size + 1);
+        let consumed = std::io::copy(&mut limit, &mut hasher)
+            .map_err(|e| format!("Could not verify update before installation: {e}"))?;
+        verify_download_integrity(consumed, self.size, &hasher.finalize(), &self.digest)?;
+        Ok((file, canonical))
+    }
+}
+
 pub async fn download_release_asset<F>(
     download_url: &str,
     dest_dir: &Path,
     asset_name: &str,
     current_version: &str,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_verified_release_asset(download_url, dest_dir, asset_name, current_version, on_progress)
+        .await
+        .map(|update| update.path)
+}
+
+pub async fn download_verified_release_asset<F>(
+    download_url: &str,
+    dest_dir: &Path,
+    asset_name: &str,
+    current_version: &str,
+    mut on_progress: F,
+) -> Result<VerifiedUpdate, String>
 where
     F: FnMut(u64, Option<u64>),
 {
@@ -359,7 +409,7 @@ where
     finalize_download(&part_path, &final_path).await?;
 
     on_progress(downloaded, total_bytes.or(Some(downloaded)));
-    Ok(final_path)
+    Ok(VerifiedUpdate { path: final_path, size: asset.size, digest: expected_digest })
 }
 
 async fn finalize_download(part_path: &Path, final_path: &Path) -> Result<(), String> {
@@ -591,6 +641,28 @@ mod tests {
         assert!(!select_platform_release(history, "1.10.1+local", "macos").has_update);
         assert!(!select_platform_release(vec![release("v1.1.0", "Mac.dmg")], "1.0.0", "windows").has_update);
         assert!(!select_platform_release(vec![], "1.1.0", "macos").has_update);
+    }
+
+    #[test]
+    fn windows_update_is_found_when_the_latest_release_is_mac_only() {
+        let releases = vec![release("v1.3.0", "Mac.dmg"), release("v1.2.0", "DearPing-setup.exe")];
+        let result = select_platform_release(releases, "1.1.0", "windows");
+        assert_eq!(result.latest_version, "1.2.0");
+        assert_eq!(result.asset_name.as_deref(), Some("DearPing-setup.exe"));
+    }
+
+    #[test]
+    fn installation_rechecks_a_complete_file_even_when_its_size_did_not_change() {
+        let dir = std::env::temp_dir().join(format!("dearping-install-verification-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("DearPing-setup.exe");
+        let bytes = b"downloaded fixture";
+        std::fs::write(&path, bytes).unwrap();
+        let update = VerifiedUpdate { path: path.clone(), size: bytes.len() as u64, digest: hex::encode(Sha256::digest(bytes)) };
+        assert!(update.open_for_install(&dir).is_ok());
+        std::fs::write(path, vec![0; bytes.len()]).unwrap();
+        assert!(update.open_for_install(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

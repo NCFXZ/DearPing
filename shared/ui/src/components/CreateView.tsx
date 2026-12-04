@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import type { BannerToast, Contact, InstantPing, ReminderView, ScheduleRule } from "../types";
+import type { BannerToast, Contact, InstantPing, PatchReminderInput, ReminderView, ScheduleRule } from "../types";
 import { dismissRecentMessage, parseRecentDismissals, recentSentMessages } from "../utils/recentMessages";
-import { isResendRecipientAvailable, type ResendDraft } from "../utils/historyActions";
+import { isResendRecipientAvailable, type ReplyDraft, type ResendDraft } from "../utils/historyActions";
 import { isContactPaired } from "../utils/contactState";
 import { isComposingKey } from "../utils/keyboard";
 import { defaultOnceDateTime } from "../utils/scheduleDefaults";
@@ -16,6 +16,7 @@ import {
   IconMinusCircle,
   IconMoon,
   IconPlus,
+  IconReply,
 } from "./Icons";
 import {
   MOTION,
@@ -34,6 +35,7 @@ export type SendWhen = "now" | "daily" | "once";
 
 interface CreateViewProps {
   contacts: Contact[];
+  recipientTokens?: Record<string, string>;
   instantPings: InstantPing[];
   dndEnabled?: boolean;
   timezoneLabel: string;
@@ -41,21 +43,21 @@ interface CreateViewProps {
   editing?: ReminderView | null;
   /** 历史再次发送只回填，必须由用户在发送页确认。 */
   draft?: ResendDraft;
+  /** 历史收到消息「回复」带入的上下文：切回发送页「现在」模式并选中对方。 */
+  reply?: ReplyDraft;
   onCreateReminder: (
     title: string,
     targetContactId: string,
-    schedule: ScheduleRule
+    schedule: ScheduleRule,
+    expectedRecipient?: string,
   ) => Promise<BannerToast | null>;
   onSendInstant: (
     content: string,
-    targetContactId: string
-  ) => Promise<BannerToast | null>;
-  onUpdateReminder?: (
-    id: string,
-    title: string,
     targetContactId: string,
-    schedule: ScheduleRule
-  ) => Promise<void>;
+    reply?: ReplyDraft,
+    expectedRecipient?: string,
+  ) => Promise<BannerToast | null>;
+  onUpdateReminder?: (input: PatchReminderInput, isCurrentDraft: () => boolean, expectedRecipient?: string) => Promise<void>;
   /** 打开某个对象的编辑页（去配对） */
   onOpenContact: (contactId: string) => void;
   /** 打开「我们 › 伴侣与亲友」 */
@@ -117,6 +119,7 @@ function buildInitial(
   editing: ReminderView | null | undefined,
   contacts: Contact[],
   draft?: ResendDraft,
+  reply?: ReplyDraft,
 ): FormSnapshot {
   const once = defaultOnceDateTime();
   if (editing) {
@@ -135,32 +138,29 @@ function buildInitial(
   }
   return {
     content: draft?.content ?? "",
-    targetId: draft?.targetContactId ?? pickDefaultTarget(contacts),
-    when: draft ? "now" : pickDefaultWhen(),
+    targetId: reply?.targetContactId ?? draft?.targetContactId ?? pickDefaultTarget(contacts),
+    when: reply || draft ? "now" : pickDefaultWhen(),
     slots: [{ key: 1, time: "11:00" }],
     onceDate: once.date,
     onceTime: once.time,
   };
 }
 
-/** 用于判断编辑页是否有未保存修改 */
-function fingerprint(f: FormSnapshot): string {
-  return JSON.stringify([
-    f.content.trim(),
-    f.targetId,
-    f.when,
-    f.when === "daily" ? f.slots.map((s) => s.time).sort() : null,
-    f.when === "once" ? [f.onceDate, f.onceTime] : null,
-  ]);
+function scheduleKey(schedule: ScheduleRule): string {
+  return schedule.type === "daily"
+    ? JSON.stringify([schedule.type, ...Array.from(new Set(schedule.times)).sort()])
+    : JSON.stringify([schedule.type, schedule.date, schedule.time]);
 }
 
 export const CreateView: React.FC<CreateViewProps> = ({
   contacts,
+  recipientTokens,
   instantPings,
   dndEnabled = false,
   timezoneLabel,
   editing = null,
   draft,
+  reply,
   onCreateReminder,
   onSendInstant,
   onUpdateReminder,
@@ -191,11 +191,16 @@ export const CreateView: React.FC<CreateViewProps> = ({
     setDismissedRecent(next);
     writeStored(DISMISSED_RECENT_KEY, JSON.stringify(next));
   };
-  const [draftActive, setDraftActive] = useState(Boolean(draft));
-  const [initial] = useState(() => buildInitial(editing, contacts, draft));
+  const [draftActive, setDraftActive] = useState(Boolean(draft || reply));
+  const [replyDraft, setReplyDraft] = useState<ReplyDraft | null>(reply ?? null);
+  const replyContextPresence = usePresence(replyDraft);
+  const [initial] = useState(() => buildInitial(editing, contacts, draft, reply));
 
-  const [content, setContent] = useState(initial.content);
+  const [contentDraft, setContent] = useState<string | null>(editing ? null : initial.content);
+  const content = contentDraft ?? editing?.title ?? initial.content;
   const [targetId, setTargetId] = useState(initial.targetId);
+  const [targetToken, setTargetToken] = useState(recipientTokens?.[initial.targetId]);
+  const [confirmedTarget, setConfirmedTarget] = useState(editing?.target_contact_id);
   const [when, setWhen] = useState<SendWhen>(initial.when);
   const nextSlotKey = useRef(initial.slots.length + 1);
   const addedSlotKeysRef = useRef<Set<number>>(new Set());
@@ -204,29 +209,30 @@ export const CreateView: React.FC<CreateViewProps> = ({
   const [removingKeys, setRemovingKeys] = useState<number[]>([]);
   const [onceDate, setOnceDate] = useState(initial.onceDate);
   const [onceTime, setOnceTime] = useState(initial.onceTime);
+  const syncedSchedule = editing ? scheduleKey(editing.schedule) : null;
+  const [scheduleBaseline, setScheduleBaseline] = useState(syncedSchedule);
   const [submitting, setSubmitting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [status, setStatus] = useState<BannerToast | null>(null);
   const [statusSeq, setStatusSeq] = useState(0);
   const statusPresence = usePresence(status);
-  const [doneKind, setDoneKind] = useState<"now" | "schedule" | null>(null);
+  const [doneKind, setDoneKind] = useState<"now" | "saved" | null>(null);
   const draftRevision = useRef(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const timeListRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (reply) {
+      const raf = requestAnimationFrame(() => inputRef.current?.focus());
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [reply]);
+
   const markDraftChanged = () => {
     draftRevision.current++;
     setDoneKind((prev) => (prev !== null ? null : prev));
   };
-
-  // 之前选中的对象在别处被删除时，回落到默认对象
-  useEffect(() => {
-    if (!draftActive && !contacts.some((c) => c.id === targetId) && contacts[0]) {
-      setTargetId(pickDefaultTarget(contacts));
-      markDraftChanged();
-    }
-  }, [contacts, targetId, draftActive]);
 
   // 底栏状态与「已发送 ✓」自动消失
   useEffect(() => {
@@ -241,50 +247,69 @@ export const CreateView: React.FC<CreateViewProps> = ({
   }, [doneKind]);
 
   const activeSlots = dailySlots.filter((s) => !removingKeys.includes(s.key));
+  const schedule: ScheduleRule = when === "daily"
+    ? { type: "daily", times: activeSlots.map(slot => slot.time) }
+    : { type: "once", date: onceDate, time: onceTime };
+  const scheduleChanged = isEdit && scheduleKey(schedule) !== scheduleBaseline;
+
+  // Adopt synced fields the user hasn't edited. Only locally changed fields are
+  // written back, so a title edit cannot undo a newer schedule.
+  useLayoutEffect(() => {
+    if (!editing || scheduleBaseline === syncedSchedule) return;
+    if (!scheduleChanged) {
+      setWhen(editing.schedule.type);
+      if (editing.schedule.type === "daily") {
+        setDailySlots(editing.schedule.times.map(time => ({ key: nextSlotKey.current++, time })));
+        setRemovingKeys([]);
+      } else {
+        setOnceDate(editing.schedule.date);
+        setOnceTime(editing.schedule.time);
+      }
+    }
+    setScheduleBaseline(syncedSchedule);
+  }, [editing, scheduleBaseline, scheduleChanged, syncedSchedule]);
 
   // 编辑模式：上报是否有未保存修改（由顶栏返回 / Esc 做二次确认）
-  const dirty =
-    isEdit &&
-    fingerprint({
-      content,
-      targetId,
-      when,
-      slots: activeSlots,
-      onceDate,
-      onceTime,
-    }) !== fingerprint(initial);
+  const titleChanged = Boolean(editing && content.trim() !== editing.title);
+  const targetChanged = Boolean(editing && targetId !== editing.target_contact_id);
+  const targetNeedsConfirmation = Boolean(editing && confirmedTarget !== editing.target_contact_id);
+  const dirty = titleChanged || scheduleChanged ||
+    (targetChanged && (!targetNeedsConfirmation || targetId !== initial.targetId));
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
-  const selectedContact = useMemo(
-    () => contacts.find((c) => c.id === targetId) ?? (draftActive ? undefined : contacts[0]),
-    [contacts, targetId, draftActive]
-  );
+  const targetReassigned = recipientTokens?.[targetId] !== targetToken;
+  const selectedContact = targetReassigned ? undefined : contacts.find((c) => c.id === targetId);
 
-  const effectiveTargetId = selectedContact?.id ?? targetId;
-  const resendUnavailable = draftActive && !isResendRecipientAvailable(selectedContact);
+  const recipientError = !selectedContact || (draftActive && !isResendRecipientAvailable(selectedContact))
+    ? t.historyRecipientUnavailable
+    : targetNeedsConfirmation
+    ? localizeError("reminder_recipient_changed", t.historyRecipientUnavailable)
+    : null;
   const needsPairingHint =
     selectedContact &&
     !selectedContact.is_self &&
     !isContactPaired(selectedContact);
   const pairingHint = usePresence(needsPairingHint ? selectedContact : null);
 
-  const canSubmit = content.trim().length > 0 && !submitting && !resendUnavailable;
+  const canSubmit = content.trim().length > 0 && !submitting && !recipientError;
 
   const targetOptions = useMemo(() => {
     const options = contacts.map((c) => {
       const isDnd = c.remote_dnd_enabled || (c.is_self && dndEnabled);
+      const relation = t.relations[c.relation];
+      const label = c.is_self && c.name === "我" ? t.relations.self_user : c.name;
       const baseTitle = c.is_self
         ? t.selfTooltip
         : c.pending_request
         ? `${c.name} · ${t.friends.waiting}`
-        : c.pairing_secret.trim()
+        : isContactPaired(c)
         ? t.pairedTooltip(c.name)
         : t.unpairedTooltip(c.name);
       return {
         value: c.id,
-        label: c.name,
+        label,
         leading: (
           <span className="dp-select-avatar">
             <CharacterAvatar
@@ -297,13 +322,10 @@ export const CreateView: React.FC<CreateViewProps> = ({
         trailing: isDnd ? (
           <IconMoon size={12} className="dp-dnd-moon" />
         ) : undefined,
-        badge: t.relations[c.relation],
+        badge: c.is_self && label === relation ? undefined : relation,
         title: isDnd ? `${baseTitle}${t.dndSuffix}` : baseTitle,
       };
     });
-    if (draftActive && !contacts.some(c => c.id === targetId)) {
-      options.unshift({ value: targetId, label: t.historyRecipientUnavailable, leading: <></>, trailing: undefined, badge: "", title: t.historyRecipientUnavailable });
-    }
     if (isEdit) return options;
     return [
       ...options,
@@ -320,20 +342,28 @@ export const CreateView: React.FC<CreateViewProps> = ({
         title: t.manageContacts,
       },
     ];
-  }, [contacts, dndEnabled, isEdit, t, draftActive, targetId]);
+  }, [contacts, dndEnabled, isEdit, t]);
 
   const handleTargetChange = (value: string) => {
     if (value === MANAGE_VALUE) {
       onOpenPeople();
       return;
     }
+    if (!contacts.some(contact => contact.id === value)) return;
     setTargetId(value);
+    const token = recipientTokens?.[value];
+    setTargetToken(token);
+    setConfirmedTarget(editing?.target_contact_id);
+    if (replyDraft && (value !== replyDraft.targetContactId || token !== targetToken)) {
+      setReplyDraft(null);
+      setDraftActive(false);
+    }
     setErrorText(null);
     markDraftChanged();
   };
 
   const handleContentChange = (value: string) => {
-    setContent(value);
+    setContent(value === editing?.title ? null : value);
     markDraftChanged();
   };
 
@@ -341,6 +371,10 @@ export const CreateView: React.FC<CreateViewProps> = ({
     if (next !== when) {
       animateWhenPanelRef.current = true;
       addedSlotKeysRef.current.clear();
+    }
+    if (next !== "now" && replyDraft) {
+      setReplyDraft(null);
+      setDraftActive(false);
     }
     setWhen(next);
     markDraftChanged();
@@ -396,40 +430,41 @@ export const CreateView: React.FC<CreateViewProps> = ({
     }, MOTION.exit);
   };
 
-  const buildSchedule = (): ScheduleRule =>
-    when === "daily"
-      ? { type: "daily", times: activeSlots.map((s) => s.time) }
-      : { type: "once", date: onceDate, time: onceTime };
-
   const handleSubmit = async () => {
     const trimmed = content.trim();
     if (!trimmed || submitting || doneKind !== null) return;
-    if (resendUnavailable) { setErrorText(t.historyRecipientUnavailable); return; }
+    if (recipientError) { setErrorText(recipientError); return; }
     setErrorText(null);
     setSubmitting(true);
+    const submittedRevision = draftRevision.current;
     try {
       if (editing) {
         await onUpdateReminder?.(
-          editing.id,
-          trimmed,
-          effectiveTargetId,
-          buildSchedule()
+          {
+            id: editing.id,
+            expected_target_contact_id: editing.target_contact_id,
+            ...(titleChanged ? { title: trimmed } : {}),
+            ...(targetChanged ? { target_contact_id: targetId } : {}),
+            ...(scheduleChanged ? { schedule } : {}),
+          },
+          () => submittedRevision === draftRevision.current,
+          targetToken,
         );
         return;
       }
       const submittedWhen = when;
-      const submittedRevision = draftRevision.current;
       const result =
         submittedWhen === "now"
-          ? await onSendInstant(trimmed, effectiveTargetId)
-          : await onCreateReminder(trimmed, effectiveTargetId, buildSchedule());
-      writeStored(LAST_TARGET_KEY, effectiveTargetId);
+          ? await onSendInstant(trimmed, targetId, replyDraft ?? undefined, targetToken)
+          : await onCreateReminder(trimmed, targetId, schedule, targetToken);
+      writeStored(LAST_TARGET_KEY, targetId);
       writeStored(LAST_WHEN_KEY, submittedWhen);
       // A slow send must leave any newer draft ready for the next submission.
       if (submittedRevision === draftRevision.current) {
         setContent("");
         setDraftActive(false);
-        setDoneKind(submittedWhen === "now" ? "now" : "schedule");
+        setReplyDraft(null);
+        setDoneKind(submittedWhen === "now" && !result?.actionContactId ? "now" : "saved");
       }
       setStatus(result);
       if (result) setStatusSeq((n) => n + 1);
@@ -470,7 +505,8 @@ export const CreateView: React.FC<CreateViewProps> = ({
             <SelectDropdown
               size="md"
               ariaLabel={t.labelTarget}
-              value={effectiveTargetId}
+              value={targetReassigned ? "" : targetId}
+              unavailableLabel={t.historyRecipientUnavailable}
               onChange={handleTargetChange}
               options={targetOptions}
             />
@@ -496,6 +532,40 @@ export const CreateView: React.FC<CreateViewProps> = ({
                   {t.unpairedHintAction}
                 </a>
                 </>}
+              </div>
+            </Collapse>
+          )}
+
+          {replyContextPresence.item && (
+            <Collapse
+              className="dp-reply-collapse"
+              closing={replyContextPresence.closing}
+              animateIn={mountedRef.current}
+            >
+              <div className="dp-form-row dp-reply-row">
+                <span className="dp-row-label">{t.replyLabel}</span>
+                <div
+                  className="dp-reply-context-pill"
+                  title={replyContextPresence.item.replyToMessage}
+                >
+                  <IconReply size={12} className="dp-reply-context-icon" />
+                  <span className="dp-reply-context-text">
+                    {replyContextPresence.item.replyToMessage}
+                  </span>
+                  <button
+                    type="button"
+                    className="dp-reply-context-close"
+                    aria-label={t.cancelReplyAria}
+                    title={t.cancelReplyAria}
+                    onClick={() => {
+                      setReplyDraft(null);
+                      setDraftActive(false);
+                      markDraftChanged();
+                    }}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </div>
               </div>
             </Collapse>
           )}
@@ -621,7 +691,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
           </div>
         )}
 
-        {(errorText || resendUnavailable) && <div className="dp-error-msg" role="alert">{errorText ?? t.historyRecipientUnavailable}</div>}
+        {(errorText || recipientError) && <div className="dp-error-msg" role="alert">{errorText ?? recipientError}</div>}
       </div>
 
       <div className="dp-create-footer">

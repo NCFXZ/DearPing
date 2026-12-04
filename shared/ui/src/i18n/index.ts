@@ -105,7 +105,7 @@ export interface Messages {
     idle: string;
     connecting: string;
     connected: (rooms: number) => string;
-    error: (err?: string | null) => string;
+    error: string;
   };
 
   // CreateView
@@ -114,6 +114,8 @@ export interface Messages {
   labelContent: string;
   labelTarget: string;
   labelRepeat: string;
+  replyLabel: string;
+  cancelReplyAria: string;
   placeholderScheduled: string;
   placeholderInstant: string;
   repeatDaily: string;
@@ -185,20 +187,25 @@ export interface Messages {
   historyAll: string;
   historyEmpty: string;
   historyResend: string;
+  historyReply: string;
   historyDelete: string;
   historyDeleteTitle: string;
   historyDeleteDesc: string;
   historyMessageMissing: string;
+  historyReplyMessageMissing: string;
   historyRecipientUnavailable: string;
   historyStatus: Record<HistoryStatus, string>;
   /** 后端以简体中文持久化的记录说明，在界面层按模式翻译（见 localizeHistoryDetail） */
   historyDetail: {
     sentTo: (name: string) => string;
+    repliedTo: (name: string) => string;
+    replied: string;
     acked: string;
     snoozedFor: (minutes: number) => string;
     queued: (header: string) => string;
     shown: (header: string) => string;
     receivedFrom: (name: string) => string;
+    fromPeerReply: (name: string, msg: string) => string;
     peerAcked: string;
     peerAckedTitle: (name: string) => string;
     peerSnoozedTitle: (name: string, minutes: number) => string;
@@ -294,6 +301,17 @@ export interface Messages {
   popupSnoozeMoreAria: string;
   popupSnoozeOption: (minutes: number) => string;
   popupAck: string;
+  popupReply: string;
+  popupReplyPlaceholder: string;
+  popupReplySend: string;
+  popupReplyContextAria: string;
+  popupReplyHeader: (message: string) => string;
+  popupReplySnoozeHeader: (message: string) => string;
+  popupQuickSendTo: string;
+  popupQuickSendPlaceholder: (name: string) => string;
+  popupQuickSendTargetAria: string;
+  popupQuickSendCloseAria: string;
+  popupQuickSendUnpaired: string;
   popupScheduledHeader: string;
   popupScheduledSnoozeHeader: string;
   popupFromSnoozeHeader: (name: string) => string;
@@ -306,6 +324,23 @@ export interface Messages {
   // Update morphing button
   updateNowBtn: string;
   updateDownloadShort: (ver?: string | null) => string;
+
+  // Shortcuts 3rd-level settings page
+  shortcuts: {
+    title: string;
+    quickSendLabel: string;
+    quickSendHint: string;
+    pressKeys: string;
+    notSet: string;
+    resetDefault: string;
+    clearShortcut: string;
+    needModifier: string;
+    keypadUnsupported: string;
+    saved: string;
+    cleared: string;
+    unsupported: string;
+    recordAria: (current: string) => string;
+  };
 
   // 3D 形象
   avatarEditor: AvatarEditorMessages;
@@ -326,8 +361,18 @@ const ZH_CN: Messages = {
     pairing_code_revoked: "此配对已解除，请生成新口令重新配对",
     pairing_change_requires_unpair: "请先解除现有配对，再使用新口令重新配对",
     autostart_change_failed: "无法更改系统自启设置，请重试",
+    autostart_requires_approval: "请在系统设置的登录项中允许心念开机启动",
     autostart_save_failed: "设置未保存，系统自启已恢复原状，请重试",
     autostart_restore_failed: "设置未保存，请检查系统的启动应用设置",
+    "当前没有可回复的提醒": "当前没有可回复的提醒",
+    "该提醒已关闭或已切换": "该提醒已关闭或已切换",
+    "好友请求无法直接回复": "好友请求无法直接回复",
+    "该对象当前无法回复": "该对象当前无法回复",
+    invalid_shortcut: "请配合 Control、Option 或 Command 键使用",
+    reminder_recipient_changed: "提醒对象已在另一台电脑上变更，请重新选择",
+    recipient_changed: "收件人已变更，请重新选择",
+    once_time_in_past: "请选择当前或将来的提醒时间",
+    shortcut_registration_failed: "该快捷键已被系统或其他应用占用，请换一个组合",
   },
   appName: "心念",
   appTitle: "DearPing · 心念",
@@ -383,7 +428,7 @@ const ZH_CN: Messages = {
     idle: "待配对（添加好友码配对后自动连接）",
     connecting: "正在加密连接公共通道...",
     connected: (rooms) => `已端到端加密连接（${rooms} 个配对房间）`,
-    error: (err) => `连接重连中：${err || "网络异常"}`,
+    error: "连接失败，正在重连…",
   },
 
   modeScheduled: "定时提醒",
@@ -391,6 +436,8 @@ const ZH_CN: Messages = {
   labelContent: "内容",
   labelTarget: "发给",
   labelRepeat: "提醒方式",
+  replyLabel: "回复",
+  cancelReplyAria: "取消回复",
   placeholderScheduled: "记得喝水！",
   placeholderInstant: "记得喝水！",
   repeatDaily: "每天重复",
@@ -464,10 +511,12 @@ const ZH_CN: Messages = {
   historyAll: "全部",
   historyEmpty: "还没有收发记录",
   historyResend: "再次发送",
+  historyReply: "回复",
   historyDelete: "删除记录",
   historyDeleteTitle: "删除这条记录？",
   historyDeleteDesc: "从我的设备中删除此记录，消息和提醒不受影响。",
   historyMessageMissing: "原消息已不可用，无法再次发送",
+  historyReplyMessageMissing: "原消息已不可用，无法回复",
   historyRecipientUnavailable: "对象未配对或已移除",
   historyStatus: {
     scheduled: "已设定",
@@ -478,11 +527,14 @@ const ZH_CN: Messages = {
   },
   historyDetail: {
     sentTo: (name) => `立即发送给 ${name}`,
+    repliedTo: (name) => `回复 ${name}`,
+    replied: "已回复",
     acked: "已点击「知道啦」",
     snoozedFor: (m) => `稍后 ${m} 分钟再提醒`,
     queued: (h) => `已暂存待补发 · ${h}`,
     shown: (h) => `已弹出提醒 · ${h}`,
     receivedFrom: (name) => `收到来自 ${name} 的即时消息`,
+    fromPeerReply: (name, msg) => `来自 ${name} · 回复 ${msg}`,
     peerAcked: "对方已确认收到",
     peerAckedTitle: (name) => `${name} 已点击「知道啦」`,
     peerSnoozedTitle: (name, minutes) => `${name} 选择了稍后 ${minutes} 分钟`,
@@ -590,6 +642,17 @@ const ZH_CN: Messages = {
   popupSnoozeMoreAria: "选择稍后提醒时长",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小时后` : `${m} 分钟后`),
   popupAck: "知道啦",
+  popupReply: "回复",
+  popupReplyPlaceholder: "回复消息...",
+  popupReplySend: "发送",
+  popupReplyContextAria: "回复原消息",
+  popupReplyHeader: (message) => `回复 ${message}`,
+  popupReplySnoozeHeader: (message) => `回复 ${message} · 稍后提醒`,
+  popupQuickSendTo: "发给",
+  popupQuickSendPlaceholder: (name) => `发消息给 ${name}...`,
+  popupQuickSendTargetAria: "选择发送对象",
+  popupQuickSendCloseAria: "关闭快捷发送",
+  popupQuickSendUnpaired: "未配对",
   popupScheduledHeader: "定时提醒",
   popupScheduledSnoozeHeader: "定时提醒 · 稍后提醒",
   popupFromSnoozeHeader: (name) => `来自 ${name} · 稍后提醒`,
@@ -601,6 +664,22 @@ const ZH_CN: Messages = {
 
   updateNowBtn: "现在更新",
   updateDownloadShort: (ver) => (ver ? `下载 v${ver}` : "下载更新"),
+
+  shortcuts: {
+    title: "快捷键",
+    quickSendLabel: "快捷发送消息",
+    quickSendHint: "点击右侧快捷键后按下组合键即可修改，按 Esc 取消、Delete 清除。全局按下可从顶部灵动岛快速发消息。",
+    pressKeys: "按下快捷键…",
+    notSet: "未设置",
+    resetDefault: "恢复默认",
+    clearShortcut: "清除",
+    needModifier: "请包含 Control、Option 或 Command 键",
+    keypadUnsupported: "请使用主键盘上的按键",
+    saved: "快捷键已更新",
+    cleared: "快捷键已清除",
+    unsupported: "当前平台暂不支持全局快捷键。",
+    recordAria: (current) => (current ? `修改快捷发送消息快捷键，当前为 ${current}` : "设置快捷发送消息快捷键"),
+  },
 
   myDevices: { title: "我的设备", description: "多台电脑同步数据，一处已读，其他不再提醒。", name: "这台电脑的名称", addAnother: "添加另一台电脑", generate: "生成我的设备配对码", showCode: "显示我的设备配对码", pairingCode: "我的设备配对码", copy: "复制配对码", copied: "已复制", privateCode: "配对时请保持两台电脑在线。", joinLabel: "输入已有电脑的配对码", join: "加入我的设备", working: "正在处理", devices: "已加入的设备", thisDevice: "这台电脑", notLinked: "尚未添加其他设备", offline: "离线，等待同步", ready: "已同步", syncing: "正在同步设备与已读记录", waiting: "两台电脑需使用相同的加密通道。", failed: "操作未完成，请重试。", removed: "此设备已移除", removedHelp: "重新配对后可继续同步。", removeDevice: (name) => `移除 ${name}`, confirmRemoveTitle: (name) => `移除「${name}」？`, confirmRemoveDesc: "移除后，这台电脑将停止同步消息和提醒。已有记录会保留。", confirmRemove: "确认移除", errors: { cannot_remove_current_device: "无法在这里移除这台电脑。", device_not_linked: "这台电脑尚未加入设备组。", device_not_found: "未找到此设备，请刷新后重试。", device_removed: "这台电脑已移除，请重新配对。",  invalid_device_code: "配对码无效，请复制完整的 DP-MY 配对码。", invalid_device_name: "请输入 1–40 个字的设备名称。", device_already_linked: "这台电脑已经加入另一组设备。", device_sync_pending: "正在等待已有电脑同步，请稍后重试。", device_preview_link: "请使用双设备测试网页验证配对与同步。" } },
   friends: {
@@ -653,8 +732,18 @@ const ZH_TW: Messages = {
     pairing_code_revoked: "此配對已解除，請產生新口令重新配對",
     pairing_change_requires_unpair: "請先解除現有配對，再使用新口令重新配對",
     autostart_change_failed: "無法變更系統自動啟動設定，請重試",
+    autostart_requires_approval: "請在系統設定的登入項目中允許心念自動啟動",
     autostart_save_failed: "設定未儲存，系統自動啟動已恢復原狀，請重試",
     autostart_restore_failed: "設定未儲存，請檢查系統的啟動應用程式設定",
+    "当前没有可回复的提醒": "目前沒有可回覆的提醒",
+    "该提醒已关闭或已切换": "此提醒已關閉或已切換",
+    "好友请求无法直接回复": "好友請求無法直接回覆",
+    "该对象当前无法回复": "此對象目前無法回覆",
+    invalid_shortcut: "請配合 Control、Option 或 Command 鍵使用",
+    reminder_recipient_changed: "提醒對象已在另一台電腦上變更，請重新選擇",
+    recipient_changed: "收件人已變更，請重新選擇",
+    once_time_in_past: "請選擇目前或將來的提醒時間",
+    shortcut_registration_failed: "此快捷鍵已被系統或其他應用佔用，請換一組",
   },
   appName: "心念",
   appTitle: "DearPing · 心念",
@@ -710,7 +799,7 @@ const ZH_TW: Messages = {
     idle: "待配對（新增好友碼配對後自動連線）",
     connecting: "正在加密連線公共通道...",
     connected: (rooms) => `已端對端加密連線（${rooms} 個配對房間）`,
-    error: (err) => `重新連線中：${err || "網路異常"}`,
+    error: "連線失敗，正在重新連線…",
   },
 
   modeScheduled: "定時提醒",
@@ -718,6 +807,8 @@ const ZH_TW: Messages = {
   labelContent: "內容",
   labelTarget: "傳給",
   labelRepeat: "提醒方式",
+  replyLabel: "回覆",
+  cancelReplyAria: "取消回覆",
   placeholderScheduled: "記得喝水！",
   placeholderInstant: "記得喝水！",
   repeatDaily: "每天重複",
@@ -791,10 +882,12 @@ const ZH_TW: Messages = {
   historyAll: "全部",
   historyEmpty: "還沒有收發紀錄",
   historyResend: "再次傳送",
+  historyReply: "回覆",
   historyDelete: "刪除紀錄",
   historyDeleteTitle: "刪除此紀錄？",
   historyDeleteDesc: "從我的裝置中刪除此紀錄，訊息和提醒不受影響。",
   historyMessageMissing: "原訊息已無法使用，不能再次傳送",
+  historyReplyMessageMissing: "原訊息已無法使用，不能回覆",
   historyRecipientUnavailable: "對象未配對或已移除",
   historyStatus: {
     scheduled: "已設定",
@@ -805,11 +898,14 @@ const ZH_TW: Messages = {
   },
   historyDetail: {
     sentTo: (name) => `立即傳送給 ${name}`,
+    repliedTo: (name) => `回覆 ${name}`,
+    replied: "已回覆",
     acked: "已點擊「知道啦」",
     snoozedFor: (m) => `稍後 ${m} 分鐘再提醒`,
     queued: (h) => `已暫存待補發 · ${h}`,
     shown: (h) => `已彈出提醒 · ${h}`,
     receivedFrom: (name) => `收到來自 ${name} 的即時訊息`,
+    fromPeerReply: (name, msg) => `來自 ${name} · 回覆 ${msg}`,
     peerAcked: "對方已確認收到",
     peerAckedTitle: (name) => `${name} 已點擊「知道啦」`,
     peerSnoozedTitle: (name, minutes) => `${name} 選擇了稍後 ${minutes} 分鐘`,
@@ -917,6 +1013,17 @@ const ZH_TW: Messages = {
   popupSnoozeMoreAria: "選擇稍後提醒時長",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `${m / 60} 小時後` : `${m} 分鐘後`),
   popupAck: "知道啦",
+  popupReply: "回覆",
+  popupReplyPlaceholder: "回覆訊息...",
+  popupReplySend: "傳送",
+  popupReplyContextAria: "回覆原訊息",
+  popupReplyHeader: (message) => `回覆 ${message}`,
+  popupReplySnoozeHeader: (message) => `回覆 ${message} · 稍後提醒`,
+  popupQuickSendTo: "傳給",
+  popupQuickSendPlaceholder: (name) => `傳訊息給 ${name}...`,
+  popupQuickSendTargetAria: "選擇傳送對象",
+  popupQuickSendCloseAria: "關閉快捷傳送",
+  popupQuickSendUnpaired: "未配對",
   popupScheduledHeader: "定時提醒",
   popupScheduledSnoozeHeader: "定時提醒 · 稍後提醒",
   popupFromSnoozeHeader: (name) => `來自 ${name} · 稍後提醒`,
@@ -928,6 +1035,22 @@ const ZH_TW: Messages = {
 
   updateNowBtn: "立即更新",
   updateDownloadShort: (ver) => (ver ? `下載 v${ver}` : "下載更新"),
+
+  shortcuts: {
+    title: "快捷鍵",
+    quickSendLabel: "快捷傳送訊息",
+    quickSendHint: "點擊右側快捷鍵後按下組合鍵即可修改，按 Esc 取消、Delete 清除。全域按下可從頂部靈動島快速傳訊息。",
+    pressKeys: "按下快捷鍵…",
+    notSet: "未設定",
+    resetDefault: "恢復預設",
+    clearShortcut: "清除",
+    needModifier: "請包含 Control、Option 或 Command 鍵",
+    keypadUnsupported: "請使用主鍵盤上的按鍵",
+    saved: "快捷鍵已更新",
+    cleared: "快捷鍵已清除",
+    unsupported: "目前平台暫不支援全域快捷鍵。",
+    recordAria: (current) => (current ? `修改快捷傳送訊息快捷鍵，目前為 ${current}` : "設定快捷傳送訊息快捷鍵"),
+  },
 
   myDevices: { title: "我的裝置", description: "多台電腦同步資料，一處已讀，其他不再提醒。", name: "這台電腦的名稱", addAnother: "新增另一台電腦", generate: "產生我的裝置配對碼", showCode: "顯示我的裝置配對碼", pairingCode: "我的裝置配對碼", copy: "複製配對碼", copied: "已複製", privateCode: "配對時請保持兩台電腦連線。", joinLabel: "輸入既有電腦的配對碼", join: "加入我的裝置", working: "處理中", devices: "已加入的裝置", thisDevice: "這台電腦", notLinked: "尚未新增其他裝置", offline: "離線，等待同步", ready: "已同步", syncing: "正在同步裝置與已讀紀錄", waiting: "兩台電腦需使用相同的加密通道。", failed: "操作未完成，請重試。", removed: "此裝置已移除", removedHelp: "重新配對後可繼續同步。", removeDevice: (name) => `移除 ${name}`, confirmRemoveTitle: (name) => `移除「${name}」？`, confirmRemoveDesc: "移除後，這台電腦將停止同步訊息和提醒。既有紀錄會保留。", confirmRemove: "確認移除", errors: { cannot_remove_current_device: "無法在這裡移除此電腦。", device_not_linked: "此電腦尚未加入裝置群組。", device_not_found: "找不到此裝置，請重新整理後重試。", device_removed: "此電腦已移除，請重新配對。",  invalid_device_code: "配對碼無效，請複製完整的 DP-MY 配對碼。", invalid_device_name: "請輸入 1–40 個字的裝置名稱。", device_already_linked: "這台電腦已加入另一組裝置。", device_sync_pending: "正在等待既有電腦同步，請稍後重試。", device_preview_link: "請使用雙裝置測試網頁驗證配對與同步。" } },
   friends: {
@@ -980,8 +1103,18 @@ const EN: Messages = {
     pairing_code_revoked: "This pairing has ended. Generate a new code to pair again.",
     pairing_change_requires_unpair: "Unpair first, then use a new code to pair again.",
     autostart_change_failed: "Unable to change startup settings. Please try again.",
+    autostart_requires_approval: "Allow DearPing in System Settings under Login Items.",
     autostart_save_failed: "Settings were not saved. Startup was restored. Please try again.",
     autostart_restore_failed: "Settings were not saved. Check this app in your system's startup settings.",
+    "当前没有可回复的提醒": "There is no active notification to reply to",
+    "该提醒已关闭或已切换": "This notification has closed or changed",
+    "好友请求无法直接回复": "Friend requests cannot be replied to directly",
+    "该对象当前无法回复": "This contact is not available for replies",
+    invalid_shortcut: "Include Control, Option, or Command",
+    reminder_recipient_changed: "The recipient changed on another computer. Choose a recipient again.",
+    recipient_changed: "The recipient changed. Choose a recipient again.",
+    once_time_in_past: "Choose the current minute or a future reminder time.",
+    shortcut_registration_failed: "That shortcut is already in use. Try another combination.",
   },
   appName: "DearPing",
   appTitle: "DearPing",
@@ -1037,7 +1170,7 @@ const EN: Messages = {
     idle: "Add a friend code to connect automatically",
     connecting: "Connecting to public encrypted relay...",
     connected: (rooms) => `E2EE connected (${rooms} paired room${rooms === 1 ? "" : "s"})`,
-    error: (err) => `Reconnecting: ${err || "Network error"}`,
+    error: "Connection failed. Reconnecting…",
   },
 
   modeScheduled: "Scheduled",
@@ -1045,6 +1178,8 @@ const EN: Messages = {
   labelContent: "Message",
   labelTarget: "To",
   labelRepeat: "Repeat",
+  replyLabel: "Reply",
+  cancelReplyAria: "Cancel reply",
   placeholderScheduled: "Remember to drink water!",
   placeholderInstant: "Remember to drink water!",
   repeatDaily: "Daily",
@@ -1118,10 +1253,12 @@ const EN: Messages = {
   historyAll: "All",
   historyEmpty: "No history yet.",
   historyResend: "Send Again",
+  historyReply: "Reply",
   historyDelete: "Delete Record",
   historyDeleteTitle: "Delete this record?",
   historyDeleteDesc: "Deletes this record from your devices. Messages and reminders stay.",
   historyMessageMissing: "The original message is no longer available.",
+  historyReplyMessageMissing: "The original message is no longer available.",
   historyRecipientUnavailable: "Contact is unpaired or no longer available",
   historyStatus: {
     scheduled: "Scheduled",
@@ -1132,11 +1269,14 @@ const EN: Messages = {
   },
   historyDetail: {
     sentTo: (name) => `Instant message to ${name}`,
+    repliedTo: (name) => `Replied to ${name}`,
+    replied: "Replied",
     acked: "Tapped \"Got It\"",
     snoozedFor: (m) => `Snoozed for ${m} min`,
     queued: (h) => `Held for later · ${h}`,
     shown: (h) => `Shown · ${h}`,
     receivedFrom: (name) => `Instant message from ${name}`,
+    fromPeerReply: (name, msg) => `From ${name} · Reply to ${msg}`,
     peerAcked: "They got it",
     peerAckedTitle: (name) => `${name} tapped "Got It"`,
     peerSnoozedTitle: (name, minutes) => `${name} snoozed for ${minutes} min`,
@@ -1246,6 +1386,17 @@ const EN: Messages = {
   popupSnoozeMoreAria: "Choose snooze duration",
   popupSnoozeOption: (m) => (m >= 60 && m % 60 === 0 ? `In ${m / 60} hr` : `In ${m} min`),
   popupAck: "Got It",
+  popupReply: "Reply",
+  popupReplyPlaceholder: "Write a reply...",
+  popupReplySend: "Send",
+  popupReplyContextAria: "Replying to message",
+  popupReplyHeader: (message) => `Reply to ${message}`,
+  popupReplySnoozeHeader: (message) => `Reply to ${message} · Snoozed`,
+  popupQuickSendTo: "To",
+  popupQuickSendPlaceholder: (name) => `Message ${name}...`,
+  popupQuickSendTargetAria: "Choose recipient",
+  popupQuickSendCloseAria: "Close quick send",
+  popupQuickSendUnpaired: "Not paired",
   popupScheduledHeader: "Reminder",
   popupScheduledSnoozeHeader: "Reminder · Snoozed",
   popupFromSnoozeHeader: (name) => `From ${name} · Snoozed`,
@@ -1257,6 +1408,22 @@ const EN: Messages = {
 
   updateNowBtn: "Update Now",
   updateDownloadShort: (ver) => (ver ? `Get v${ver}` : "Download"),
+
+  shortcuts: {
+    title: "Shortcuts",
+    quickSendLabel: "Quick Send Message",
+    quickSendHint: "Click the shortcut and press a new combination. Press Esc to cancel or Delete to clear. Use the shortcut to send from the Dynamic Island.",
+    pressKeys: "Press shortcut…",
+    notSet: "Not Set",
+    resetDefault: "Reset Default",
+    clearShortcut: "Clear",
+    needModifier: "Include Control, Option, or Command",
+    keypadUnsupported: "Use a key on the main keyboard.",
+    saved: "Shortcut updated",
+    cleared: "Shortcut cleared",
+    unsupported: "Global shortcuts are not supported on this platform.",
+    recordAria: (current) => (current ? `Change Quick Send shortcut, currently ${current}` : "Set Quick Send shortcut"),
+  },
 
   myDevices: { title: "My Devices", description: "Sync across your computers. Read once, dismiss everywhere.", name: "This computer's name", addAnother: "Add another computer", generate: "Create Device Pairing Code", showCode: "Show Device Pairing Code", pairingCode: "Device pairing code", copy: "Copy Code", copied: "Copied", privateCode: "Keep both computers online while pairing.", joinLabel: "Code from an existing computer", join: "Link This Computer", working: "Working", devices: "Linked devices", thisDevice: "This computer", notLinked: "No other devices linked", offline: "Offline, waiting to sync", ready: "Synced", syncing: "Syncing devices and read receipts", waiting: "Both computers must use the same encrypted channel.", failed: "Unable to finish. Please try again.", removed: "This device was removed", removedHelp: "Pair again to resume syncing.", removeDevice: (name) => `Remove ${name}`, confirmRemoveTitle: (name) => `Remove “${name}”?`, confirmRemoveDesc: "This computer will stop syncing messages and reminders. Existing records will be kept.", confirmRemove: "Remove Device", errors: { cannot_remove_current_device: "You cannot remove this computer here.", device_not_linked: "This computer has not joined a device group.", device_not_found: "Device not found. Refresh and try again.", device_removed: "This computer was removed. Pair again to sync.",  invalid_device_code: "Enter the complete DP-MY device pairing code.", invalid_device_name: "Use a device name with 1–40 characters.", device_already_linked: "This computer already belongs to another device group.", device_sync_pending: "Waiting for the existing computer to sync. Try again shortly.", device_preview_link: "Use the two-device test page to try pairing and sync." } },
   friends: {
@@ -1354,7 +1521,13 @@ export interface I18nContextValue {
   localizeHistoryDetail: (raw: string) => string;
   localizeHistoryTitle: (item: HistoryEntry) => string;
   localizePopupMessage: (payload: PopupPayload) => string;
-  localizePopupHeader: (raw: string, senderName: string, isSnooze: boolean, isScheduled: boolean) => string;
+  localizePopupHeader: (
+    raw: string,
+    senderName: string,
+    isSnooze: boolean,
+    isScheduled: boolean,
+    replyToMessage?: string | null
+  ) => string;
   localizeTimezone: (raw: string) => string;
 }
 
@@ -1385,13 +1558,21 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
     }
     return raw;
   };
-  /** 后端头部标签（「定时提醒」「来自 X」及其「 · 稍后提醒」变体）→ 当前语言 */
+  /** 后端头部标签（「定时提醒」「来自 X」「回复 X」及其「 · 稍后提醒」变体）→ 当前语言 */
   const localizeHeaderLabel = (raw: string): string => {
     const suffix = " · 稍后提醒";
     const snooze = raw.endsWith(suffix);
     const base = snooze ? raw.slice(0, -suffix.length) : raw;
     if (base === "定时提醒") {
       return snooze ? t.popupScheduledSnoozeHeader : t.popupScheduledHeader;
+    }
+    const peerReply = /^来自 (.+?) · 回复 (.+)$/.exec(base);
+    if (peerReply) {
+      return t.historyDetail.fromPeerReply(peerReply[1], peerReply[2]);
+    }
+    if (base.startsWith("回复 ")) {
+      const msg = base.slice(3);
+      return snooze ? t.popupReplySnoozeHeader(msg) : t.popupReplyHeader(msg);
     }
     if (base.startsWith("来自 ")) {
       const name = base.slice(3);
@@ -1518,7 +1699,7 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
     localizeNextTrigger,
     localizeHistoryTitle(item: HistoryEntry): string {
       // Message bodies can contain the same words. Only exact native receipt records qualify.
-      if (item.kind !== "instant" || item.direction !== "outgoing") return item.title;
+      if (item.direction !== "outgoing") return item.title;
       if (item.status === "acknowledged" && item.detail === "对方已确认收到" && item.title === `${item.peer_name} 已点击「知道啦」`) {
         return t.historyDetail.peerAckedTitle(item.peer_name);
       }
@@ -1543,11 +1724,14 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
         return t.toastSavedSub(m[1], m[2] === "已设定" ? null : localizeNextTrigger(m[2]));
       }
       if ((m = /^立即发送给 (.+)$/.exec(raw))) return d.sentTo(m[1]);
+      if (raw === "已回复") return d.replied;
+      if ((m = /^回复 (.+)$/.exec(raw))) return d.repliedTo(m[1]);
       if (raw === "已点击「知道啦」") return d.acked;
       if ((m = /^稍后 (\d+) 分钟再提醒$/.exec(raw))) return d.snoozedFor(Number(m[1]));
       if ((m = /^已暂存待补发 · (.+)$/.exec(raw))) return d.queued(localizeHeaderLabel(m[1]));
       if ((m = /^已弹出提醒 · (.+)$/.exec(raw))) return d.shown(localizeHeaderLabel(m[1]));
       if ((m = /^收到来自 (.+) 的即时消息$/.exec(raw))) return d.receivedFrom(m[1]);
+      if ((m = /^来自 (.+?) · 回复 (.+)$/.exec(raw))) return d.fromPeerReply(m[1], m[2]);
       if ((m = /^来自 (.+)$/.exec(raw))) return t.fromPeer(m[1]);
       if (raw === "对方已确认收到") return d.peerAcked;
       if ((m = /^将于 (.+) 再次提醒$/.exec(raw))) {
@@ -1568,8 +1752,21 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
       raw: string,
       senderName: string,
       isSnooze: boolean,
-      isScheduled: boolean
+      isScheduled: boolean,
+      replyToMessage?: string | null
     ): string {
+      const replyText = replyToMessage?.trim();
+      if (replyText) {
+        return isSnooze ? t.popupReplySnoozeHeader(replyText) : t.popupReplyHeader(replyText);
+      }
+      if (!isScheduled) {
+        const suffix = " · 稍后提醒";
+        const base = raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
+        if (base.startsWith("回复 ") || base.startsWith("回覆 ")) {
+          const msg = base.slice(3).trim();
+          if (msg) return isSnooze ? t.popupReplySnoozeHeader(msg) : t.popupReplyHeader(msg);
+        }
+      }
       if (isScheduled) {
         return isSnooze ? t.popupScheduledSnoozeHeader : t.popupScheduledHeader;
       }

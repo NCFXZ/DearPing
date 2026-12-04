@@ -21,6 +21,12 @@ pub struct JsonFileStore {
     path: PathBuf,
 }
 
+enum LocalState {
+    Missing,
+    Readable(PersistedState),
+    Damaged { bytes: Vec<u8>, error: serde_json::Error },
+}
+
 impl JsonFileStore {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
@@ -42,17 +48,21 @@ impl JsonFileStore {
             Err(error) => Err(error),
         }
     }
-}
 
-impl StateStore for JsonFileStore {
-    fn load(&self) -> Result<PersistedState, StorageError> {
+    fn sibling(&self, suffix: &str) -> Self {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(suffix);
+        Self::new(PathBuf::from(path))
+    }
+
+    fn read_state(&self) -> Result<LocalState, StorageError> {
         // A concurrent save can atomically replace the directory entry between
         // lookup and open. Retry that race without following a replacement link.
         let mut found_state = false;
         for _ in 0..16 {
             let Some(entry) = self.existing_state()? else {
                 if found_state { continue; }
-                return Ok(PersistedState::new_default());
+                return Ok(LocalState::Missing);
             };
             found_state = true;
             let mut file = match retry_state_contention(|| open_existing_state(&self.path)) {
@@ -64,9 +74,12 @@ impl StateStore for JsonFileStore {
             check_state_file(&opened)?;
             if !same_state_file(&entry, &opened) { continue; }
 
-            let mut content = String::new();
-            file.read_to_string(&mut content)?;
-            let parsed = serde_json::from_str(&content)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            let parsed = match serde_json::from_slice(&bytes) {
+                Ok(state) => state,
+                Err(error) => return Ok(LocalState::Damaged { bytes, error }),
+            };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -80,23 +93,15 @@ impl StateStore for JsonFileStore {
                     file.set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
             }
-            return Ok(parsed);
+            return Ok(LocalState::Readable(parsed));
         }
         Err(io::Error::new(io::ErrorKind::WouldBlock, "state file changed repeatedly during loading").into())
     }
 
-    fn save(&self, state: &PersistedState) -> Result<(), StorageError> {
+    fn write_private(&self, bytes: &[u8]) -> io::Result<()> {
         self.existing_state()?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
-        }
-        let serialized = serde_json::to_string_pretty(state)?;
-        // Earlier releases reused this slot. Unlink a leftover entry without
-        // opening it, so its old contents and permissions cannot be reused.
-        match retry_state_contention(|| fs::remove_file(self.path.with_extension("json.tmp"))) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
         }
         let tmp_path = self.path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let mut options = fs::OpenOptions::new();
@@ -119,7 +124,7 @@ impl StateStore for JsonFileStore {
                     temporary.set_permissions(fs::Permissions::from_mode(0o600))?;
                 }
             }
-            temporary.write_all(serialized.as_bytes())?;
+            temporary.write_all(bytes)?;
             temporary.sync_all()?;
             drop(temporary);
             // Only a complete private file may replace the last good state.
@@ -135,7 +140,52 @@ impl StateStore for JsonFileStore {
             })
         })();
         if result.is_err() { let _ = fs::remove_file(&tmp_path); }
-        result.map_err(StorageError::Io)
+        result
+    }
+}
+
+impl StateStore for JsonFileStore {
+    fn load(&self) -> Result<PersistedState, StorageError> {
+        let damaged = match self.read_state()? {
+            LocalState::Readable(state) => return Ok(state),
+            LocalState::Missing => None,
+            LocalState::Damaged { bytes, error } => Some((bytes, error)),
+        };
+        let state = match self.sibling(".bak").read_state() {
+            Ok(LocalState::Readable(state)) => state,
+            backup => {
+                if let Some((_, error)) = damaged { return Err(error.into()); }
+                return match backup? {
+                    LocalState::Missing => Ok(PersistedState::new_default()),
+                    LocalState::Damaged { error, .. } => Err(error.into()),
+                    LocalState::Readable(state) => Ok(state),
+                };
+            }
+        };
+        if let Some((bytes, _)) = damaged {
+            self.sibling(&format!(".damaged-{}", uuid::Uuid::new_v4())).write_private(&bytes)?;
+        }
+        self.write_private(&serde_json::to_vec_pretty(&state)?)?;
+        tracing::warn!("Restored DearPing state from the last committed backup");
+        Ok(state)
+    }
+
+    fn save(&self, state: &PersistedState) -> Result<(), StorageError> {
+        // Earlier releases reused this temporary file name. Remove its directory
+        // entry without opening it or reusing its contents and permissions.
+        match retry_state_contention(|| fs::remove_file(self.path.with_extension("json.tmp"))) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let bytes = serde_json::to_vec_pretty(state)?;
+        self.write_private(&bytes)?;
+        // The primary commit succeeded. A backup error must not roll the caller
+        // back to a different state than the one now on disk.
+        if let Err(error) = self.sibling(".bak").write_private(&bytes) {
+            tracing::warn!(%error, "Could not refresh the last committed state backup");
+        }
+        Ok(())
     }
 }
 
@@ -210,6 +260,40 @@ fn open_existing_state(path: &Path) -> io::Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_primary_restores_verified_backup_and_preserves_original_bytes() {
+        let dir = std::env::temp_dir().join(format!("dearping-state-recovery-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let store = JsonFileStore::new(dir.join("state.json"));
+        let mut state = PersistedState::new_default();
+        state.profile.display_name = "Backup fixture".to_string();
+        store.save(&state).unwrap();
+        let damage = b"truncated local JSON";
+        fs::write(store.path(), damage).unwrap();
+
+        assert_eq!(store.load().unwrap().profile.display_name, state.profile.display_name);
+        assert_eq!(store.read_state().ok().map(|s| matches!(s, LocalState::Readable(_))), Some(true));
+        let archived = fs::read_dir(&dir).unwrap().filter_map(Result::ok).find(|item| {
+            item.file_name().to_string_lossy().starts_with("state.json.damaged-")
+        }).unwrap();
+        assert_eq!(fs::read(archived.path()).unwrap(), damage);
+        fs::remove_file(store.path()).unwrap();
+        assert_eq!(store.load().unwrap().profile.device_id, state.profile.device_id);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_state_without_backup_is_retained() {
+        let dir = std::env::temp_dir().join(format!("dearping-state-unrecoverable-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let store = JsonFileStore::new(dir.join("state.json"));
+        let bytes = b"broken state";
+        fs::write(store.path(), bytes).unwrap();
+        assert!(matches!(store.load(), Err(StorageError::Serde(_))));
+        assert_eq!(fs::read(store.path()).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -305,7 +389,12 @@ mod tests {
         });
         let last = JsonFileStore::new(&path).load().unwrap();
         assert!(last.profile.display_name.ends_with("-24"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let backup = JsonFileStore::new(dir.join("state.json.bak")).load().unwrap();
+        assert!(backup.profile.display_name.starts_with("writer-"));
+        assert!(backup.profile.display_name.ends_with("-24"));
+        let mut files: Vec<_> = fs::read_dir(&dir).unwrap().map(|item| item.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["state.json", "state.json.bak"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -337,7 +426,8 @@ mod tests {
         store.save(&state).unwrap();
         reader.join().unwrap();
         assert_eq!(store.load().unwrap().profile.display_name, "Saved after busy reader");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(store.sibling(".bak").load().unwrap().profile.display_name, "Saved after busy reader");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -35,9 +35,12 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
     contact && contact.relation !== "self_user" ? contact.relation : "partner";
   const initialCode = pending?.friend_code ?? "";
   const initialName = contactRemark(contact);
-  const [name, setName] = useState(initialName);
-  const [relation, setRelation] = useState<RelationKind>(initialRelation);
-  const [code, setCode] = useState(initialCode);
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const [relationDraft, setRelationDraft] = useState<RelationKind | null>(null);
+  const [codeDraft, setCodeDraft] = useState<string | null>(null);
+  const name = nameDraft ?? initialName;
+  const relation = relationDraft ?? initialRelation;
+  const code = paired ? "" : codeDraft ?? initialCode;
   const [saving, setSaving] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -75,8 +78,10 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
   const saveIntent = contactSaveIntent(contact, { name, relation, friendCode: code });
   const sendsRequest = saveIntent === "request";
   const primaryLabel = sendsRequest ? (pending ? t.friends.resend : t.friends.send) : t.saveContact;
+  const canSave = !saving && (remarkOptional || Boolean(name.trim())) && (!contact || dirty || sendsRequest);
 
   const handleSave = async () => {
+    if (!canSave) return;
     setSaving(true);
     try {
       if (saveIntent === "invalidCode") throw "invalid_friend_code";
@@ -90,14 +95,13 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
         onSaved(next, t.friends.sent);
         return;
       }
-      const next = await api.upsertContact({
-        id: contact?.id ?? null,
-        name,
-        relation,
-        avatar_id: contact?.avatar_id ?? "",
-        custom_avatar_url: contact?.custom_avatar_url ?? null,
-        pairing_secret: contact?.pairing_secret ?? "",
-      });
+      const next = contact
+        ? await api.patchContact({
+            id: contact.id,
+            ...(nameChanged ? { name } : {}),
+            ...(relationChanged ? { relation } : {}),
+          })
+        : await api.upsertContact({ name, relation, avatar_id: "", pairing_secret: "" });
       onSaved(next, t.feedbackSavedContact);
     } catch (err) {
       setSaving(false);
@@ -139,7 +143,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
               id="dp-contact-name"
               className="dp-text-input"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => setNameDraft(e.target.value === initialName ? null : e.target.value)}
               placeholder={remarkOptional ? t.contactRemarkPlaceholder : t.contactNamePlaceholder}
               maxLength={16}
               disabled={saving}
@@ -151,7 +155,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
             <SegmentedPill
               className="dp-segment-3"
               value={relation}
-              onChange={setRelation}
+              onChange={(value) => setRelationDraft(value === initialRelation ? null : value)}
               options={relationOptions}
               disabled={saving}
             />
@@ -164,7 +168,10 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
                 id="dp-contact-code"
                 className="dp-text-input dp-mono"
                 value={code}
-                onChange={(e) => setCode(e.target.value.toUpperCase())}
+                onChange={(e) => {
+                  const value = e.target.value.toUpperCase();
+                  setCodeDraft(value === initialCode ? null : value);
+                }}
                 placeholder="DPF2-…"
                 autoComplete="off"
                 spellCheck={false}
@@ -199,7 +206,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
           <button
             type="button"
             className="dp-primary-btn"
-            disabled={saving || (!remarkOptional && !name.trim())}
+            disabled={!canSave}
             onClick={() => void handleSave()}
           >
             {primaryLabel}

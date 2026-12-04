@@ -2,6 +2,7 @@
 // xcrun swiftc -module-cache-path /tmp/dearping-ui-swift-cache macos/tools/verify-ui.swift -o /tmp/dearping-verify-ui
 // Run /tmp/dearping-verify-ui [output-directory] while Vite listens on 127.0.0.1:1420.
 // Set DEARPING_UI_SHADOW_ONLY=1 for four native-shell shadow comparison scenes.
+// DEARPING_UI_CAMERA_ONLY=1 also needs the device_lab example on port 1430 with a fresh temporary data directory.
 // DEARPING_UI_ORIGIN selects another loopback server; DEARPING_UI_SCENARIO_FILTER selects one scene.
 // This uses isolated, in-memory website data and never opens the production data directory.
 import AppKit
@@ -18,11 +19,13 @@ struct Scenario {
     let captureDelay: TimeInterval
     let actionDelay: TimeInterval
     let reduced: Bool
+    let setup: String?
     init(name: String, width: CGFloat, height: CGFloat, suffix: String, language: String, dark: Bool,
-         actions: [String], captureDelay: TimeInterval = 0.35, actionDelay: TimeInterval = 0.35, reduced: Bool = false) {
+         actions: [String], captureDelay: TimeInterval = 0.35, actionDelay: TimeInterval = 0.35, reduced: Bool = false,
+         setup: String? = nil) {
         self.name = name; self.width = width; self.height = height; self.suffix = suffix
         self.language = language; self.dark = dark; self.actions = actions
-        self.captureDelay = captureDelay; self.actionDelay = actionDelay; self.reduced = reduced
+        self.captureDelay = captureDelay; self.actionDelay = actionDelay; self.reduced = reduced; self.setup = setup
     }
 }
 
@@ -36,6 +39,212 @@ let people = click(".dp-topbar-pair-btn")
 let activity = click(".dp-topbar-btn")
 let profile = click(".dp-settings-view .dp-segment-btn:nth-of-type(2)")
 let scenarios: [Scenario] = {
+    if ProcessInfo.processInfo.environment["DEARPING_UI_QUICK_SEND_REVIEW"] == "1" {
+        let mac = "document.documentElement.dataset.platform='macos';document.documentElement.dataset.backdrop='solid';document.documentElement.dataset.autostartSupported='supported';document.documentElement.dataset.screenShareSuppression='supported';document.documentElement.dataset.globalShortcutSupported='supported';true"
+        let verifyReorderedReply = """
+        (()=>{
+          const split=document.querySelector('.dp-island-split');
+          const reply=document.querySelector('.dp-island-btn.reply');
+          const ack=document.querySelector('.dp-island-btn.ack');
+          if(!split||!reply||!ack)throw Error('Missing split/reply/ack buttons');
+          const sr=split.getBoundingClientRect(), rr=reply.getBoundingClientRect(), ar=ack.getBoundingClientRect();
+          if(!(sr.right<=rr.left+1 && rr.right<=ar.left+1))throw Error('Expected order [snooze, reply, ack], got x='+JSON.stringify({snooze:[sr.left,sr.right],reply:[rr.left,rr.right],ack:[ar.left,ar.right]}));
+          if(document.querySelector('.dp-island-reply-context'))throw Error('Redundant .dp-island-reply-context should be removed');
+          const input=document.querySelector('.dp-island-reply-input');
+          if(!input)throw Error('Missing reply input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'好哒，马上就去喝水！');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          return true;
+        })()
+        """
+        let openShortcutsPage = """
+        (()=>{
+          const row=[...document.querySelectorAll('.dp-utility-row')].find(b=>b.textContent.includes('快捷键')||b.textContent.includes('Shortcuts'));
+          if(!row)throw Error('Missing Shortcuts row in Settings');
+          row.click();
+          return true;
+        })()
+        """
+        let verifyDefaultPill = """
+        (()=>{
+          const pill=document.querySelector('.dp-shortcut-pill');
+          if(!pill)throw Error('Missing shortcut pill');
+          const keys=[...pill.querySelectorAll('.dp-shortcut-key')].map(e=>e.textContent.trim());
+          if(keys.join(' ')!=='⌃ ⇧ Space')throw Error('Expected ⌃ ⇧ Space, got '+JSON.stringify(keys));
+          return true;
+        })()
+        """
+        let holdModifiers = """
+        (()=>{
+          const pill=document.querySelector('.dp-shortcut-pill');
+          if(!pill)throw Error('Missing shortcut pill');
+          pill.click();
+          setTimeout(()=>{
+            window.dispatchEvent(new KeyboardEvent('keydown',{key:'Shift',code:'ShiftLeft',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+          }, 40);
+          return true;
+        })()
+        """
+        let recordShiftCmdR = """
+        (()=>{
+          const pill=document.querySelector('.dp-shortcut-pill');
+          if(!pill)throw Error('Missing shortcut pill');
+          pill.click();
+          setTimeout(()=>{
+            window.dispatchEvent(new KeyboardEvent('keydown',{key:'r',code:'KeyR',metaKey:true,shiftKey:true,bubbles:true,cancelable:true}));
+          }, 40);
+          return true;
+        })()
+        """
+        let verifyRecordedCmdShiftR = """
+        (()=>{
+          const pill=document.querySelector('.dp-shortcut-pill');
+          const keys=[...pill.querySelectorAll('.dp-shortcut-key')].map(e=>e.textContent.trim());
+          if(keys.join(' ')!=='⇧ ⌘ R')throw Error('Expected ⇧ ⌘ R after recording, got '+JSON.stringify(keys));
+          return true;
+        })()
+        """
+        let verifyQuickSendDefault = """
+        (()=>{
+          const target=document.querySelector('.dp-island-qs-name');
+          const input=document.querySelector('.dp-island-qs-input');
+          if(!target||!input)throw Error('Missing Quick-Send controls');
+          if(target.textContent.trim()!=='妈妈')throw Error('Expected last-sent default recipient 妈妈, got '+target.textContent);
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'晚上七点一起吃火锅吗？');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          return true;
+        })()
+        """
+        let verifyQuickSendMenuOpen = """
+        (()=>{
+          const menu=document.querySelector('.dp-island-qs-menu');
+          if(!menu)throw Error('Missing Quick-Send recipient menu');
+          const opts=[...menu.querySelectorAll('[role=menuitem]')];
+          if(opts.length<3)throw Error('Expected at least 3 contacts in menu, got '+opts.length);
+          const mr=menu.getBoundingClientRect();
+          if(mr.bottom>308-4)throw Error('Recipient menu clipped bottom of 308px canvas: '+mr.bottom);
+          return true;
+        })()
+        """
+        let notch = "?popup-shape=notch&popup-inset=38&camera-width=185&camera-height=38"
+        let capsule = "?popup-shape=capsule&popup-inset=32&camera-width=112&camera-height=24&camera-top=8"
+        return [
+            Scenario(name: "qs-reply-reordered-plain", width: 520, height: 308, suffix: "/?popup-shape=plain#popup", language: "zh-CN", dark: true, actions: [click(".dp-island-btn.reply"), verifyReorderedReply], captureDelay: 0.65, actionDelay: 0.55),
+            Scenario(name: "qs-settings-general-dark", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: true, actions: [mac, settings]),
+            Scenario(name: "qs-settings-shortcuts-dark", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: true, actions: [mac, settings, openShortcutsPage, verifyDefaultPill]),
+            Scenario(name: "qs-settings-shortcuts-light", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: false, actions: [mac, settings, openShortcutsPage, verifyDefaultPill]),
+            Scenario(name: "qs-settings-shortcuts-recording-dark", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: true, actions: [mac, settings, openShortcutsPage, holdModifiers], captureDelay: 0.25, actionDelay: 0.25),
+            Scenario(name: "qs-settings-shortcuts-recorded-dark", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: true, actions: [mac, settings, openShortcutsPage, recordShiftCmdR, verifyRecordedCmdShiftR], captureDelay: 0.3, actionDelay: 0.3),
+            Scenario(name: "qs-island-plain", width: 520, height: 308, suffix: "/?popup-shape=plain#popup&demo=quick-send", language: "zh-CN", dark: true, actions: [verifyQuickSendDefault], captureDelay: 0.65, actionDelay: 0.45),
+            Scenario(name: "qs-island-notch", width: 520, height: 308, suffix: "/\(notch)#popup&demo=quick-send", language: "zh-CN", dark: true, actions: [verifyQuickSendDefault], captureDelay: 0.65, actionDelay: 0.45),
+            Scenario(name: "qs-island-capsule", width: 520, height: 308, suffix: "/\(capsule)#popup&demo=quick-send", language: "zh-CN", dark: true, actions: [verifyQuickSendDefault], captureDelay: 0.65, actionDelay: 0.45),
+            Scenario(name: "qs-island-menu-plain", width: 520, height: 308, suffix: "/?popup-shape=plain#popup&demo=quick-send", language: "zh-CN", dark: true, actions: [click(".dp-island-qs-target"), verifyQuickSendMenuOpen], captureDelay: 0.55, actionDelay: 0.45),
+            Scenario(name: "qs-island-en-plain", width: 520, height: 308, suffix: "/?popup-shape=plain#popup&demo=quick-send", language: "en", dark: true, actions: [], captureDelay: 0.65, actionDelay: 0.45),
+        ]
+    }
+    if ProcessInfo.processInfo.environment["DEARPING_UI_REPLY_REVIEW"] == "1" {
+        let mac = "document.documentElement.dataset.platform='macos';document.documentElement.dataset.backdrop='solid';document.documentElement.dataset.autostartSupported='supported';document.documentElement.dataset.screenShareSuppression='supported';true"
+        let checkButtonsFit = """
+        (()=>{
+          const actions=document.querySelector('.dp-island-actions');
+          const body=document.querySelector('.dp-island-body');
+          if(!actions||!body)throw Error('Missing island actions/body');
+          const br=body.getBoundingClientRect();
+          const btns=[...actions.querySelectorAll('.dp-island-btn,.dp-island-split')];
+          if(btns.length<3)throw Error('Expected 3 action controls, got '+btns.length);
+          const tops=new Set(btns.map(b=>Math.round(b.getBoundingClientRect().top)));
+          if(tops.size!==1)throw Error('Island action buttons wrapped onto multiple lines');
+          for(const b of btns){const r=b.getBoundingClientRect();if(r.left<br.left-1||r.right>br.right+1)throw Error('Action button overflowed island body');}
+          return true;
+        })()
+        """
+        let openReplyAndCheck = """
+        (()=>{
+          const btn=document.querySelector('.dp-island-btn.reply');
+          const row=document.querySelector('.dp-island-main-row');
+          if(!btn||!row)throw Error('Missing reply button or main row');
+          window.__rowTopBefore=row.getBoundingClientRect().top;
+          window.__shellBottomBefore=document.querySelector('[data-popup-shell]').getBoundingClientRect().bottom;
+          btn.click();
+          return true;
+        })()
+        """
+        let verifyDrawerExtended = """
+        (()=>{
+          const row=document.querySelector('.dp-island-main-row');
+          const drawer=document.querySelector('.dp-island-reply-drawer');
+          const input=document.querySelector('.dp-island-reply-input');
+          const send=document.querySelector('.dp-island-reply-send');
+          const shell=document.querySelector('[data-popup-shell]');
+          if(!drawer||!input||!send||!shell)throw Error('Reply drawer controls missing');
+          const rowTopAfter=row.getBoundingClientRect().top;
+          const shellRect=shell.getBoundingClientRect();
+          const sendRect=send.getBoundingClientRect();
+          if(Math.abs(rowTopAfter-window.__rowTopBefore)>1.0)throw Error('Main row shifted vertically when extending reply drawer: '+window.__rowTopBefore+' -> '+rowTopAfter);
+          if(shellRect.bottom<=window.__shellBottomBefore+40)throw Error('Island shell did not extend downward');
+          if(shellRect.bottom>308-8)throw Error('Extended shell bottom exceeded 308px canvas: '+shellRect.bottom);
+          if(sendRect.bottom>shellRect.bottom-2)throw Error('Send button clipped by island shell');
+          return true;
+        })()
+        """
+        let typeReply = """
+        (()=>{
+          const input=document.querySelector('.dp-island-reply-input');
+          if(!input){
+            const s=document.querySelector('.dp-island-stage');
+            const b=document.querySelector('.dp-island-btn.reply');
+            throw Error('Missing reply input: '+JSON.stringify({mode:s?.dataset.mode,replyOpen:s?.dataset.replyOpen,btnDisabled:b?.disabled,expanded:b?.getAttribute('aria-expanded')}));
+          }
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'好哒，马上就去喝水！');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+          return true;
+        })()
+        """
+        let verifyReplyHeaderTruncated = """
+        (()=>{
+          const sender=document.querySelector('.dp-island-header-sender');
+          const meta=document.querySelector('.dp-island-header-meta');
+          if(!sender||!meta)throw Error('Missing header sender/meta');
+          if(!sender.textContent.startsWith('回复 '))throw Error('Expected 回复 header, got: '+sender.textContent);
+          if(sender.scrollWidth<=sender.clientWidth)throw Error('Expected long reply header to truncate with ellipsis');
+          if(sender.getBoundingClientRect().right>meta.getBoundingClientRect().left+1)throw Error('Header text overlapped timestamp');
+          return true;
+        })()
+        """
+        let verifyHistoryReplyMenu = """
+        (()=>{
+          const items=[...document.querySelectorAll('[role=menuitem]')].map(e=>e.textContent.trim());
+          if(items[0]!=='回复'||items[1]!=='删除记录')throw Error('Expected [回复, 删除记录], got '+JSON.stringify(items));
+          return true;
+        })()
+        """
+        let verifyCreateReplyBar = """
+        (()=>{
+          const pill=document.querySelector('.dp-reply-context-pill');
+          if(!pill)throw Error('Missing CreateView reply context pill');
+          if(Math.round(pill.getBoundingClientRect().height)!==32)throw Error('Reply context pill height must be 32px, got '+pill.getBoundingClientRect().height);
+          return true;
+        })()
+        """
+        let notchGeo = "&popup-inset=32&camera-width=185&camera-height=32&camera-top=0"
+        let notchTallGeo = "&popup-inset=48&camera-width=185&camera-height=38&camera-top=0"
+        let capsuleGeo = "&popup-inset=32&camera-width=112&camera-height=24&camera-top=8"
+        return [
+            Scenario(name: "reply-plain-expanded-zh", width: 520, height: 308, suffix: "/?popup-shape=plain#popup", language: "zh-CN", dark: false, actions: [checkButtonsFit]),
+            Scenario(name: "reply-plain-expanded-en", width: 520, height: 308, suffix: "/?popup-shape=plain#popup", language: "en", dark: false, actions: [checkButtonsFit]),
+            Scenario(name: "reply-plain-drawer", width: 520, height: 308, suffix: "/?popup-shape=plain#popup", language: "zh-CN", dark: false, actions: [openReplyAndCheck, typeReply, verifyDrawerExtended], actionDelay: 0.65),
+            Scenario(name: "reply-notch-drawer", width: 520, height: 308, suffix: "/?popup-shape=notch\(notchGeo)#popup", language: "zh-CN", dark: false, actions: [openReplyAndCheck, typeReply, verifyDrawerExtended], actionDelay: 0.65),
+            Scenario(name: "reply-capsule-drawer", width: 520, height: 308, suffix: "/?popup-shape=capsule\(capsuleGeo)#popup", language: "zh-CN", dark: false, actions: [openReplyAndCheck, typeReply, verifyDrawerExtended], actionDelay: 0.65),
+            Scenario(name: "reply-notch-long-drawer", width: 520, height: 308, suffix: "/?popup-shape=notch\(notchTallGeo)#popup&demo=long", language: "zh-CN", dark: false, actions: [openReplyAndCheck, verifyDrawerExtended], actionDelay: 0.65),
+            Scenario(name: "reply-received-short", width: 520, height: 308, suffix: "/?popup-shape=notch\(notchGeo)#popup&demo=reply", language: "zh-CN", dark: false, actions: [checkButtonsFit]),
+            Scenario(name: "reply-received-long", width: 520, height: 308, suffix: "/?popup-shape=capsule\(capsuleGeo)#popup&demo=reply-long", language: "zh-CN", dark: false, actions: [verifyReplyHeaderTruncated]),
+            Scenario(name: "reply-received-en", width: 520, height: 308, suffix: "/?popup-shape=plain#popup&demo=reply", language: "en", dark: false, actions: [checkButtonsFit]),
+            Scenario(name: "reply-history-menu-dark", width: 418, height: 534, suffix: "/#demo=history", language: "zh-CN", dark: true, actions: [mac, activity, click(".dp-segment-btn:nth-of-type(2)"), click(".dp-reminder-card .dp-icon-ghost-btn"), verifyHistoryReplyMenu]),
+            Scenario(name: "reply-create-bar-dark", width: 418, height: 534, suffix: "/#demo=history", language: "zh-CN", dark: true, actions: [mac, activity, click(".dp-segment-btn:nth-of-type(2)"), click(".dp-reminder-card .dp-icon-ghost-btn"), click("[role=menuitem]:first-child"), verifyCreateReplyBar]),
+            Scenario(name: "reply-create-bar-light", width: 418, height: 534, suffix: "/#demo=history", language: "zh-CN", dark: false, actions: [mac, activity, click(".dp-segment-btn:nth-of-type(2)"), click(".dp-reminder-card .dp-icon-ghost-btn"), click("[role=menuitem]:first-child"), verifyCreateReplyBar]),
+            Scenario(name: "reply-settings-dark", width: 418, height: 534, suffix: "/", language: "zh-CN", dark: true, actions: [mac, settings]),
+        ]
+    }
     if ProcessInfo.processInfo.environment["DEARPING_UI_FRIEND_NOTICES"] == "1" {
         return ["request", "accepted"].flatMap { kind in
             [false, true].map { compact in
@@ -243,7 +452,8 @@ let scenarios: [Scenario] = {
                 language: "zh-CN", dark: false, actions: [privacy, wings]))
             for side in ["left", "right"] {
                 cameras.append(Scenario(name: "camera-\(shape)-expand-\(side)", width: 520, height: 224, suffix: suffix,
-                    language: "zh-CN", dark: false, actions: [privacy, wings, recordTransition, click("[data-camera-wing='\(side)']"), expanded]))
+                    language: "zh-CN", dark: false, actions: [privacy, wings, recordTransition, click("[data-camera-wing='\(side)']"), expanded],
+                    captureDelay: 0.65))
             }
             cameras.append(Scenario(name: "camera-\(shape)-wide-fallback-compact", width: 520, height: 224,
                 suffix: suffix.replacingOccurrences(of: "camera-width=\(width)", with: "camera-width=480"),
@@ -263,13 +473,60 @@ let scenarios: [Scenario] = {
             suffix: "/?popup-shape=capsule&popup-inset=32&camera-width=112&camera-height=20&camera-top=8#popup&compact",
             language: "zh-CN", dark: false, actions: [privacy,
                 "(()=>{const e=document.querySelector('.dp-island-compact');if(!e||e.getBoundingClientRect().top<32)throw Error('Unsafe short camera fallback');return true})()"] ))
-        for shape in ["plain", "notch"] {
-            let geometry = shape == "plain" ? "" : "&popup-inset=32&camera-width=185&camera-height=32"
-            let longName = "import(performance.getEntriesByType('resource').find(e=>new URL(e.name).pathname==='/src/api.ts')?.name||'/src/api.ts').then(async({api})=>{await api.updateProfile({display_name:'ChristopherCharlotteAlexandra',avatar_id:'boy_beanie',custom_avatar_url:null});await api.previewPopup();window.longSenderReady=true;});true"
-            let ellipsis = "(()=>{const n=document.querySelector('.dp-island-compact-name');if(!window.longSenderReady||!n||n.textContent!=='ChristopherCharlotteAlexandra'||getComputedStyle(n).textOverflow!=='ellipsis')throw Error('Long English fixture or truncation style missing');return true})()"
+        let receiveLongNickname = """
+        const {labRequest} = await import('/src/dev/deviceLabApi.ts');
+        const nickname = 'Christopher Charlotte Alexandra Williams';
+        const content = 'Long sender name UI verification';
+        const receiver = await labRequest('d', 'get_app_state');
+        const peer = receiver.contacts.find(contact => contact.id === 'partner-default');
+        if (!peer?.pairing_secret) throw Error('Start device_lab with a fresh temporary data directory');
+        const previous = receiver.active_popup;
+        if (previous) {
+          if (previous.message !== content || previous.origin_contact_id !== peer.id || previous.is_preview) {
+            throw Error('Unexpected notification in the device lab');
+          }
+          await labRequest('d', 'acknowledge_popup', {expected: {id: previous.id, occurrence_key: previous.occurrence_key}});
+        }
+        await labRequest('d', 'upsert_contact', {input: {...peer, name: ''}});
+        await labRequest('d', 'patch_preferences', {patch: {language: 'en', auto_expand_popup: false}});
+        await labRequest('c', 'update_profile', {input: {display_name: nickname, avatar_id: 'boy_beanie'}});
+        const sent = await labRequest('c', 'send_instant_ping', {input: {content, target_contact_id: 'partner-default'}});
+        const id = sent.instant_pings[0].id;
+        for (let attempt = 0; attempt < 80; attempt++) {
+          const popup = await labRequest('d', 'get_active_popup');
+          if (popup?.id === id) {
+            if (popup.is_preview || popup.origin_contact_id !== peer.id || popup.sender_name !== nickname || popup.auto_expand) {
+              throw Error('Received notice did not have the long friend nickname in compact mode');
+            }
+            window.longSenderNotice = {id, nickname};
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        throw Error('Timed out waiting for the isolated friend message');
+        """
+        let ellipsis = """
+        (() => {
+          const notice = window.longSenderNotice;
+          const stage = document.querySelector('.dp-island-stage');
+          const name = stage?.querySelector('.dp-island-compact-name');
+          const controls = [...(stage?.querySelectorAll('[data-camera-wing], .dp-island-compact') ?? [])];
+          const labels = controls.map(control => control.getAttribute('aria-label'));
+          if (!notice || stage?.dataset.notificationId !== notice.id || stage?.dataset.mode !== 'compact' ||
+              name?.textContent !== notice.nickname || getComputedStyle(name).textOverflow !== 'ellipsis' ||
+              name.scrollWidth <= name.clientWidth || !labels.length ||
+              labels.some(label => label !== `New message from ${notice.nickname}, click to expand`)) {
+            throw Error('Long friend nickname was not visibly truncated with its full accessibility label');
+          }
+          window.senderNameReview = {notice, labels, visibleWidth: name.clientWidth, textWidth: name.scrollWidth};
+          return true;
+        })()
+        """
+        for (shape, geometry) in [("plain", ""), ("notch", "&popup-inset=32&camera-width=185&camera-height=32"),
+                                   ("capsule", "&popup-inset=32&camera-width=112&camera-height=24&camera-top=8")] {
             cameras.append(Scenario(name: "camera-\(shape)-english-long-compact", width: 520, height: 224,
-                suffix: "/?popup-shape=\(shape)\(geometry)#popup&compact", language: "en", dark: false,
-                actions: [longName, ellipsis], actionDelay: 0.65))
+                suffix: "/?device-lab=d&popup-shape=\(shape)\(geometry)#popup", language: "en", dark: false,
+                actions: [ellipsis], setup: receiveLongNickname))
         }
         let filter = ProcessInfo.processInfo.environment["DEARPING_UI_SCENARIO_FILTER"] ?? ""
         return cameras.filter { filter.isEmpty || $0.name.contains(filter) }
@@ -429,7 +686,15 @@ final class Verifier: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         web.load(URLRequest(url: components.url!))
     }
 
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { waitForContent(0) }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let setup = scenario.setup else { waitForContent(0); return }
+        webView.callAsyncJavaScript(setup, arguments: [:], in: nil, in: .page) { result in
+            switch result {
+            case .success: self.waitForContent(0)
+            case let .failure(error): self.fail("Fixture setup failed: \(error.localizedDescription) \((error as NSError).userInfo)")
+            }
+        }
+    }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fail(error.localizedDescription) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fail(error.localizedDescription) }
 
@@ -484,20 +749,42 @@ final class Verifier: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         if(inner){const walker=document.createTreeWalker(inner,NodeFilter.SHOW_TEXT);let node;
           while(node=walker.nextNode()){if(!node.textContent.trim())continue;const range=document.createRange();range.selectNodeContents(node);
             for(const r of range.getClientRects())if(r.width&&r.height)textRects.push({text:node.textContent,x:r.x,y:r.y,width:r.width,height:r.height});}}
-        const header=document.querySelector('.dp-island-header-row')?.getBoundingClientRect();
-        if(camera.width>0&&stage?.dataset.mode==='expanded'&&
-          (textRects.some(r=>r.y<safeBottom-.1)||!header||Math.abs(header.top-safeBottom)>.1))
-          throw Error('Expanded text or header linebox did not clear the camera safe lower edge: '+JSON.stringify({safeBottom,headerTop:header?.top,textRects,innerStyle:inner?{top:inner.style.top,padding:getComputedStyle(inner).padding,transform:getComputedStyle(inner).transform}:null}));
+        const header=document.querySelector('.dp-island-header-row,.dp-island-qs-header')?.getBoundingClientRect();
+        if(camera.width>0&&stage?.dataset.mode==='expanded') {
+          const quickSend=stage.dataset.quickSendOpen==='true';
+          const stageRect=stage.getBoundingClientRect();
+          const cameraLeft=stageRect.x+(stageRect.width-camera.width)/2;
+          const cameraRight=cameraLeft+camera.width;
+          // The quick-send title lives on the left wing, next to the camera.
+          const obscured=textRects.some(r=>quickSend
+            ? r.x<cameraRight && r.x+r.width>cameraLeft && r.y<camera.top+camera.height-.1 && r.y+r.height>camera.top+.1
+            : r.y<safeBottom-.1);
+          if(obscured||!header||(!quickSend&&Math.abs(header.top-safeBottom)>.1))
+            throw Error('Expanded text or header entered the camera safe region: '+JSON.stringify({safeBottom,cameraLeft,cameraRight,headerTop:header?.top,textRects}));
+        }
         let density=null;
         if(inner&&stage?.dataset.motionPolicy==='mac'){
-          const style=getComputedStyle(inner),avatar=inner.querySelector('.dp-island-avatar'),body=inner.querySelector('.dp-island-body');
+          const style=getComputedStyle(inner);
           const padding={top:parseFloat(style.paddingTop),right:parseFloat(style.paddingRight),bottom:parseFloat(style.paddingBottom),left:parseFloat(style.paddingLeft)};
-          const expected=Math.ceil(Math.max(avatar.offsetHeight,body.offsetHeight)+padding.top+padding.bottom),shell=document.querySelector('[data-popup-shell]').getBBox();
-          const footer=[...inner.querySelectorAll('.dp-island-actions button')].map(e=>({text:e.textContent,bottom:e.getBoundingClientRect().bottom}));
-          density={padding,avatarHeight:avatar.offsetHeight,bodyHeight:body.offsetHeight,innerHeight:inner.offsetHeight,shellBottom:shell.y+shell.height,footer};
-          if(inner.offsetHeight!==expected||padding.left!==12||padding.right!==12||padding.bottom!==12||
-            Math.abs(shell.y+shell.height-(inner.getBoundingClientRect().top+inner.offsetHeight))>.5||footer.some(b=>b.bottom>shell.y+shell.height-padding.bottom+.5))
-            throw Error('Mac full content did not fit its intrinsic density frame: '+JSON.stringify({density,expected,innerTop:inner.getBoundingClientRect().top,shell}));
+          const shell=document.querySelector('[data-popup-shell]').getBBox();
+          if(stage.dataset.quickSendOpen==='true'){
+            const qs=inner.querySelector('.dp-island-quick-send');
+            const expected=Math.max(104,Math.ceil(qs.offsetHeight+padding.top+padding.bottom));
+            density={padding,quickSendHeight:qs.offsetHeight,innerHeight:inner.offsetHeight,shellBottom:shell.y+shell.height};
+            if(inner.offsetHeight!==expected||padding.left!==12||padding.right!==12||padding.bottom!==12||
+              Math.abs(shell.y+shell.height-(inner.getBoundingClientRect().top+inner.offsetHeight))>.5)
+              throw Error('Mac Quick-Send did not fit its intrinsic density frame: '+JSON.stringify({density,expected,innerTop:inner.getBoundingClientRect().top,shell}));
+          } else {
+            const avatar=inner.querySelector('.dp-island-avatar'),body=inner.querySelector('.dp-island-body');
+            const drawer=stage.dataset.replyOpen==='true'?inner.querySelector('.dp-island-reply-drawer'):null;
+            const drawerH=drawer?Math.ceil(drawer.offsetHeight+(parseFloat(getComputedStyle(drawer).marginTop)||0)):0;
+            const expected=Math.ceil(Math.max(avatar.offsetHeight,body.offsetHeight)+padding.top+padding.bottom)+drawerH;
+            const footer=[...inner.querySelectorAll('.dp-island-actions button')].map(e=>({text:e.textContent,bottom:e.getBoundingClientRect().bottom}));
+            density={padding,avatarHeight:avatar.offsetHeight,bodyHeight:body.offsetHeight,innerHeight:inner.offsetHeight,shellBottom:shell.y+shell.height,footer};
+            if(inner.offsetHeight!==expected||padding.left!==12||padding.right!==12||padding.bottom!==12||
+              Math.abs(shell.y+shell.height-(inner.getBoundingClientRect().top+inner.offsetHeight))>.5||footer.some(b=>b.bottom>shell.y+shell.height-padding.bottom+.5))
+              throw Error('Mac full content did not fit its intrinsic density frame: '+JSON.stringify({density,expected,innerTop:inner.getBoundingClientRect().top,shell}));
+          }
         }
         const card=document.querySelector('.dp-popover-card')?.getBoundingClientRect(),layoutIssues=[];
         if(card)for(const e of document.querySelectorAll('.dp-topbar button,.dp-create-footer button,.dp-settings-footer button,.dp-sheet,.dp-select-menu')){
@@ -507,6 +794,7 @@ final class Verifier: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKS
         if(layoutIssues.length)throw Error('A fixed control escaped the visible card: '+JSON.stringify(layoutIssues));
         return JSON.stringify({friendNotice:stage?{notificationId:stage.dataset.notificationId,kind:stage.dataset.sourceKind,mode:stage.dataset.mode,header:document.querySelector('.dp-island-header-row')?.textContent,message:document.querySelector('.dp-island-message-scroll')?.textContent,actions:[...document.querySelectorAll('.dp-island-actions button')].map(e=>({text:e.textContent,title:e.title,disabled:e.disabled}))}:null,preferenceGuardChecked:window.preferenceGuardChecked??null,contactFreezeChecked:window.contactFreezeChecked??null,avatarValidation:window.avatarValidation??null,securityScriptRan:window.__uiXss??null,securityReady:window.securityReady??null,draftConfirmation:!!document.querySelector('.dp-confirm-sheet'),docLang:document.documentElement.lang,reducedMotionEmulated:!!window.__reducedMediaEmulated,layoutIssues,updateTooltip:document.querySelector('.dp-update-morph-btn')?.title,compactAvatar:(()=>{const e=document.querySelector('.dp-island-compact-avatar .dp-avatar-host,.dp-island-camera-avatar .dp-avatar-host');if(!e)return null;const b=e.getBoundingClientRect();return {x:b.x,y:b.y,width:b.width,height:b.height,avatar:e.dataset.avatarId,playing:e.dataset.animationPlaying,ready:e.dataset.animationReady,src:e.querySelector('img')?.src}})(),accentReview:window.accentReview??null,bottomReview:window.bottomReview??null,shellOpacityTrace:window.shellOpacityTrace??null,density,transitionSamples:window.cameraTransition??null,transitionErrors:window.cameraTransitionErrors??null,cameraSafeText:camera.width>0?{camera,safeBottom,headerTop:header?.top,textRects}:null,viewport:[innerWidth,innerHeight], title:document.querySelector('.dp-topbar-title')?.textContent,
           platform:document.documentElement.dataset.platform,
+          senderNameReview:window.senderNameReview??null,
           windowShadow:document.querySelector('.dp-popover-shadow-wrap')?getComputedStyle(document.querySelector('.dp-popover-shadow-wrap')).filter:null,
           shape:document.querySelector('.dp-island-stage')?.dataset.shape,
           mode:document.querySelector('.dp-island-stage')?.dataset.mode,

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { AppStateSnapshot } from "../types";
@@ -11,6 +11,8 @@ import { useFlip, usePresence, usePresenceList } from "../utils/motion";
 
 /** 停止输入多久后自动保存电脑名称 */
 const NAME_SAVE_MS = 600;
+// Save order belongs to the current device, across visits to this page.
+const nameQueue = createDeviceNameQueue(api.renameMyDevice);
 
 export const MyDevicesView: React.FC<{
   state: AppStateSnapshot;
@@ -19,7 +21,7 @@ export const MyDevicesView: React.FC<{
   const { t, localizeError } = useI18n();
   const m = t.myDevices;
   const sync = state.device_sync;
-  const [name, setName] = useState(sync.device_name);
+  const [name, setName] = useState(() => nameQueue.pendingName() ?? sync.device_name);
   const [code, setCode] = useState("");
   const [joinCode, setJoinCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -41,11 +43,10 @@ export const MyDevicesView: React.FC<{
   const composingName = useRef(false);
   const pendingName = useRef<string | null>(null);
   const savedName = useRef(sync.device_name);
-  const nameQueue = useMemo(() => createDeviceNameQueue(api.renameMyDevice), []);
   savedName.current = sync.device_name;
   // 输入中不被保存回来的值覆盖，避免吞掉保存期间新敲的字
   useEffect(() => {
-    if (document.activeElement !== nameInputRef.current) setName(sync.device_name);
+    if (document.activeElement !== nameInputRef.current && !nameQueue.isPending()) setName(sync.device_name);
   }, [sync.device_name]);
   const saveName = async (raw: string) => {
     window.clearTimeout(nameTimer.current);
@@ -119,6 +120,7 @@ export const MyDevicesView: React.FC<{
             )}
             <div className="dp-secret-actions">
               <button type="button" className="dp-mini-btn" disabled={busy || !name.trim() || sync.joining} onClick={() => void run(async () => {
+                await nameQueue.whenIdle();
                 setCode(await api.createMyDeviceCode(name)); setCopied(false); onStateUpdated(await api.getAppState());
               })}>{sync.enabled ? m.showCode : m.generate}</button>
               {code && (
@@ -134,6 +136,7 @@ export const MyDevicesView: React.FC<{
             <label htmlFor="dp-device-join">{m.joinLabel}</label>
             <input id="dp-device-join" className="dp-text-input dp-mono" value={joinCode} placeholder="DP-MY-…" disabled={busy} onChange={e => setJoinCode(e.target.value)} autoComplete="off" spellCheck={false} />
             <button type="button" className="dp-primary-btn dp-align-left" disabled={busy || !joinCode.trim() || !name.trim()} onClick={() => void run(async () => {
+              await nameQueue.whenIdle();
               onStateUpdated(await api.joinMyDevices(joinCode, name)); setJoinCode(""); setCode("");
             })}>{busy ? m.working : m.join}</button>
           </div>}

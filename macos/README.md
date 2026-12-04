@@ -1,6 +1,6 @@
 # macOS 运行与打包
 
-心念 1.1.0 提供 Apple Silicon 的 DMG，最低系统版本为 macOS 13。菜单栏、窗口和系统集成使用 AppKit，核心和界面与 Windows 共用。[下载安装包](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.0)
+心念 1.2.0 提供 Apple Silicon 的 DMG，最低系统版本为 macOS 13。菜单栏、窗口和系统集成使用 AppKit，核心和界面与 Windows 共用。[下载安装包](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.0)
 
 ## 运行开发版
 
@@ -39,7 +39,7 @@ npm ci --prefix shared/ui
 MACOSX_DEPLOYMENT_TARGET=13.0 node macos/tools/package.mjs --build
 ```
 
-安装包位于 `macos/src-tauri/target/release/bundle/dmg/`。发布配置启用 hardened runtime，并对应用和 DMG 作 ad-hoc 签名。1.1.0 未经 Apple 公证。
+安装包位于 `macos/src-tauri/target/release/bundle/dmg/`。发布配置启用 hardened runtime，并对应用和 DMG 作 ad-hoc 签名。1.2.0 未经 Apple 公证。
 
 ## 验证
 

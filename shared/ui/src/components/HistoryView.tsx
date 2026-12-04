@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import type { Contact, HistoryEntry, InstantPing } from "../types";
-import { historyResendAction } from "../utils/historyActions";
+import type { Contact, HistoryEntry, InstantPing, ReminderView } from "../types";
+import { historyReplyAction, historyResendAction } from "../utils/historyActions";
 import { createAsyncActionRunner } from "../utils/asyncAction";
 import { useFlip, usePresence, usePresenceList } from "../utils/motion";
 import { ConfirmSheet } from "./ConfirmSheet";
@@ -11,9 +11,11 @@ import { OVERLAY_ROOT_ID, OverlayPortal } from "./OverlayPortal";
 interface HistoryViewProps {
   history: HistoryEntry[];
   instantPings: InstantPing[];
+  reminders: ReminderView[];
   contacts: Contact[];
   tabSlideClass?: string;
   onResendPing: (historyId: string) => void;
+  onReplyHistory: (historyId: string) => void;
   onDeleteHistory: (id: string) => Promise<void>;
 }
 
@@ -27,7 +29,7 @@ interface CardMenuPlacement {
 const CARD_MENU_EST_HEIGHT = 120;
 
 /** History actions only affect this user's record or prepare a new send for confirmation. */
-export const HistoryView: React.FC<HistoryViewProps> = ({ history, instantPings, contacts, tabSlideClass, onResendPing, onDeleteHistory }) => {
+export const HistoryView: React.FC<HistoryViewProps> = ({ history, instantPings, reminders, contacts, tabSlideClass, onResendPing, onReplyHistory, onDeleteHistory }) => {
   const { t, formatEpochDateTime, localizeHistoryDetail, localizeHistoryTitle, localizeError } = useI18n();
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [menuPlacement, setMenuPlacement] = useState<CardMenuPlacement | null>(null);
@@ -187,6 +189,16 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ history, instantPings,
         ? t.historyMessageMissing
         : t.historyRecipientUnavailable
       : t.historyResend;
+  const activeReply = activeMenuItem
+    ? historyReplyAction(activeMenuItem, instantPings, reminders, contacts)
+    : null;
+  const activeReplyAvailable = Boolean(activeReply?.visible && "draft" in activeReply);
+  const activeReplyTitle =
+    activeReply?.visible && "reason" in activeReply
+      ? activeReply.reason === "messageMissing"
+        ? t.historyReplyMessageMissing
+        : t.historyRecipientUnavailable
+      : t.historyReply;
 
   return <>
     {error && <div className="dp-error-msg" role="alert">{error}</div>}
@@ -262,6 +274,20 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ history, instantPings,
               }}
             >
               {t.historyResend}
+            </button>
+          )}
+          {activeReply?.visible && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={!activeReplyAvailable || busy || activeMenuLeaving || menu.closing}
+              title={activeReplyTitle}
+              onClick={() => {
+                setOpenMenuId(null);
+                onReplyHistory(activeMenuItem.id);
+              }}
+            >
+              {t.historyReply}
             </button>
           )}
           <button

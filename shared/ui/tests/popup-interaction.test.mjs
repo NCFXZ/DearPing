@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { samePopupNotification, popupHoverState, popupPointerIsOver, popupClickAction, popupSpring, readPopupSpringMetrics, readPopupInteractionMetrics, transitionPopupInteraction as step } from "../src/utils/popupInteraction.ts";
+import { samePopupNotification, popupActionStillApplies, popupHoverState, popupPointerIsOver, popupClickAction, popupSpring, readPopupSpringMetrics, readPopupInteractionMetrics, transitionPopupInteraction as step } from "../src/utils/popupInteraction.ts";
 
 test("popup handoffs distinguish recurring occurrences and normalize the optional one-shot key",()=>{
   assert.ok(samePopupNotification({id:"a"},{id:"a",occurrence_key:null}));
@@ -8,6 +8,15 @@ test("popup handoffs distinguish recurring occurrences and normalize the optiona
   assert.ok(!samePopupNotification({id:"a",occurrence_key:"morning"},{id:"a",occurrence_key:"evening"}));
   assert.ok(!samePopupNotification({id:"a"},{id:"b"}));
   assert.ok(!samePopupNotification(null,{id:"a"}));
+});
+
+test("a late action cannot close or report errors on a replacement while its predecessor fades", () => {
+  const first = { id: "reminder", occurrence_key: "morning" };
+  const second = { id: "reminder", occurrence_key: "evening" };
+  assert.equal(popupActionStillApplies(first, first), true);
+  assert.equal(popupActionStillApplies(first, first, second), false);
+  assert.equal(popupActionStillApplies(first, second), false);
+  assert.equal(popupActionStillApplies(first, null, second), false);
 });
 
 const idle = () => ({ expanded: false, source: null, hovered: false });

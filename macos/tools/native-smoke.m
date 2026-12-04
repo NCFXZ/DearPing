@@ -1,6 +1,6 @@
 // Local AppKit smoke test; no app bundle, profile data, login item or network.
-// clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 -framework AppKit \
-//   -framework ServiceManagement -framework IOKit -framework WebKit macos/tools/native-smoke.m \
+// clang -fobjc-arc -fblocks -mmacosx-version-min=13.0 -framework AppKit -framework Carbon \
+//   -framework QuartzCore -framework ServiceManagement -framework IOKit -framework WebKit macos/tools/native-smoke.m \
 //   -o /tmp/dearping-native-smoke && /tmp/dearping-native-smoke
 #import <WebKit/WebKit.h>
 #import "../src-tauri/src/native.m"
@@ -35,6 +35,7 @@
 @interface SmokeApplicationDelegate : NSObject <NSApplicationDelegate>
 @property NSUInteger reopenCalls;
 @property NSUInteger terminateCalls;
+@property BOOL recordTermination;
 @end
 @implementation SmokeApplicationDelegate
 - (BOOL)applicationShouldHandleReopen:(__unused NSApplication *)sender hasVisibleWindows:(__unused BOOL)visible {
@@ -44,6 +45,9 @@
 - (NSApplicationTerminateReply)applicationShouldTerminate:(__unused NSApplication *)sender {
     self.terminateCalls++;
     return NSTerminateNow;
+}
+- (void)applicationWillTerminate:(__unused NSNotification *)notice {
+    if (self.recordTermination) puts("systemQuit originalDelegateWillTerminate=1");
 }
 @end
 static NSUInteger DisplayChangeCalls;
@@ -65,16 +69,80 @@ static int CheckSystemQuitDelegate(void) {
         || ApplicationDelegateProxy.originalDelegate != original
         || ![proxy respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)]
         || ![proxy applicationShouldHandleReopen:NSApp hasVisibleWindows:NO] || original.reopenCalls != 1
-        || [proxy applicationShouldTerminate:NSApp] != NSTerminateCancel) return 61;
-    [NSApp terminate:nil]; // Must return through the real AppKit delegate gate.
-    if (SystemQuitRequests != 2 || !SystemQuitWasOnMainThread || original.terminateCalls != 0) return 62;
+        || [proxy applicationShouldTerminate:NSApp] != NSTerminateLater
+        || [proxy applicationShouldTerminate:NSApp] != NSTerminateLater || SystemQuitRequests != 0) return 61;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, .02, false);
+    if (SystemQuitRequests != 1 || !SystemQuitWasOnMainThread || original.terminateCalls != 0) return 62;
+    // This direct delegate test has no NSApplication termination in progress.
+    SystemQuitPending = false;
     dp_set_system_quit_callback(ObserveSystemQuit);
     if (NSApp.delegate != proxy) return 63;
     dp_set_system_quit_callback(NULL);
     if (NSApp.delegate != original || ApplicationDelegateProxy != nil
         || [NSApp.delegate applicationShouldTerminate:NSApp] != NSTerminateNow || original.terminateCalls != 1) return 64;
     NSApp.delegate = saved;
-    printf("systemQuitDelegate publicProxy=1 originalStronglyRetained=1 otherSelectorForwarded=1 realTerminateCanceled=1 requests=2 mainThread=1 originalRestored=1 idempotent=1\n");
+    printf("systemQuitDelegate publicProxy=1 originalStronglyRetained=1 otherSelectorForwarded=1 requestsCoalesced=1 mainThread=1 originalRestored=1 idempotent=1\n");
+    return 0;
+}
+
+static void FinishRealSystemQuit(void) {
+    if (!NSThread.isMainThread || ![NSRunLoop.currentRunLoop.currentMode isEqualToString:NSModalPanelRunLoopMode]) exit(102);
+    puts("systemQuit requestReachedHostInModalRunLoop=1");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (!dp_complete_system_quit()) exit(103);
+    });
+}
+
+static int CheckRealSystemQuit(void) {
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    SmokeApplicationDelegate *delegate = [SmokeApplicationDelegate new];
+    delegate.recordTermination = YES;
+    NSApp.delegate = delegate;
+    if (dp_complete_system_quit()) return 104;
+    dp_set_system_quit_callback(FinishRealSystemQuit);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        exit(105);
+    });
+    ScheduleSystemQuitWork(^{
+        [NSApp terminate:nil];
+        exit(106);
+    });
+    [NSApp run];
+    return 107;
+}
+
+@interface SmokeLoginService : NSObject
+@property SMAppServiceStatus status;
+@property SMAppServiceStatus registrationStatus;
+@property NSUInteger registerCalls;
+@property NSUInteger unregisterCalls;
+@end
+@implementation SmokeLoginService
+- (BOOL)registerAndReturnError:(__unused NSError **)error {
+    self.registerCalls++;
+    self.status = self.registrationStatus;
+    return YES;
+}
+- (BOOL)unregisterAndReturnError:(__unused NSError **)error {
+    self.unregisterCalls++;
+    self.status = SMAppServiceStatusNotRegistered;
+    return YES;
+}
+@end
+
+static int CheckLoginServiceApproval(void) {
+    SmokeLoginService *fixture = [SmokeLoginService new];
+    fixture.status = SMAppServiceStatusNotRegistered;
+    fixture.registrationStatus = SMAppServiceStatusRequiresApproval;
+    SMAppService *service = (SMAppService *)(id)fixture;
+    char error[128] = {0};
+    if (SetLoginServiceEnabled(service, YES, error, sizeof(error)) || strcmp(error, "autostart_requires_approval")
+        || fixture.status != SMAppServiceStatusRequiresApproval || fixture.registerCalls != 1 || fixture.unregisterCalls) return 108;
+    if (SetLoginServiceEnabled(service, YES, error, sizeof(error)) || fixture.registerCalls != 1 || fixture.unregisterCalls) return 109;
+    if (!SetLoginServiceEnabled(service, NO, error, sizeof(error)) || fixture.unregisterCalls != 1) return 110;
+    fixture.registrationStatus = SMAppServiceStatusEnabled;
+    if (!SetLoginServiceEnabled(service, YES, error, sizeof(error)) || fixture.status != SMAppServiceStatusEnabled) return 111;
+    puts("loginServiceApproval pendingRetained=1 retryLeavesPending=1 explicitDisableUnregisters=1 enabledReported=1");
     return 0;
 }
 
@@ -161,6 +229,92 @@ static void ObserveCollapseRequest(void) {
     CollapseWasOnMainThread &= NSThread.isMainThread;
 }
 
+@interface SmokeTrackingPanel : DearPingNotificationPanel
+@property NSResponder *testFirstResponder;
+@end
+@implementation SmokeTrackingPanel
+- (BOOL)isVisible { return YES; }
+- (BOOL)isKeyWindow { return self.testFirstResponder != nil; }
+- (NSResponder *)firstResponder { return self.testFirstResponder ?: [super firstResponder]; }
+@end
+
+@interface SmokeTrackingStatusItem : NSObject
+@property NSMenu *menu;
+- (NSStatusBarButton *)button;
+@end
+@implementation SmokeTrackingStatusItem
+- (NSStatusBarButton *)button { return nil; }
+@end
+
+static int CheckTrayMenuTracking(void) {
+    // No surface is ordered onscreen and no mouse events are sent to the system.
+    PopupPanel = [[SmokeTrackingPanel alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    PopupRoot = PopupPanel.contentView;
+    SmokeTrackingStatusItem *item = [SmokeTrackingStatusItem new];
+    item.menu = [NSMenu new];
+    dp_configure_tray_icon((uintptr_t)(__bridge void *)item);
+    dp_set_popup_click_callback(ObserveClick);
+    dp_set_popup_pointer_callback(ObservePointer);
+    if (!PopupPointerTimer || PointerSamples != 1) return 112;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center postNotificationName:NSMenuDidBeginTrackingNotification object:[NSMenu new]];
+    if (TrackingTrayMenu || !PopupPointerTimer) return 113;
+    [center postNotificationName:NSMenuDidBeginTrackingNotification object:item.menu];
+    if (TrackingTrayMenu != item.menu || PopupPointerTimer) return 114;
+    NSEvent *click = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:NSMakePoint(64, 72)
+        modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:PopupPanel.windowNumber
+        context:nil eventNumber:1 clickCount:1 pressure:1];
+    HandlePopupMonitoredMouseEvent(click);
+    StartPopupPointerPolling();
+    if (ClickSamples != 0 || PointerSamples != 1 || PopupPointerTimer) return 115;
+    [center postNotificationName:NSMenuDidEndTrackingNotification object:item.menu];
+    if (TrackingTrayMenu || !PopupPointerTimer || PointerSamples != 2) return 116;
+    HandlePopupMonitoredMouseEvent(click);
+    if (ClickSamples != 1) return 117;
+    dp_set_popup_pointer_callback(NULL);
+    dp_set_popup_click_callback(NULL);
+    dp_configure_tray_icon(0);
+    puts("trayMenuTracking ignoresUnrelatedMenu=1 trackingPausesPopupInput=1 immediatePointerResample=1 nativeClickRoutingResumed=1");
+    return 0;
+}
+
+@interface SmokeMarkedWebView : SmokeWebView
+@property BOOL composing;
+@end
+@implementation SmokeMarkedWebView
+- (BOOL)hasMarkedText { return self.composing; }
+@end
+
+static int CheckMarkedTextClickRouting(void) {
+    SmokeTrackingPanel *panel = [[SmokeTrackingPanel alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    SmokeMarkedWebView *web = [[SmokeMarkedWebView alloc] initWithFrame:panel.contentView.bounds configuration:config];
+    [panel.contentView addSubview:web];
+    panel.testFirstResponder = web;
+    PopupPanel = panel;
+    PopupRoot = panel.contentView;
+    PopupAcceptsKeyboard = YES;
+    dp_set_popup_click_callback(ObserveClick);
+    const double region[] = {0, 0, 320, 240, 0, 0, 0};
+    dp_set_popup_input_region(region, 7, NULL, 0);
+    NSPoint inside = [panel convertPointToScreen:NSMakePoint(160, 120)];
+    NSPoint outside = [panel convertPointToScreen:NSMakePoint(160, -10)];
+    web.composing = YES;
+    HandlePopupOutsideMouseDownEvent(outside, YES);
+    if (ClickSamples != 0) return 118;
+    HandlePopupOutsideMouseDownEvent(inside, YES);
+    if (ClickSamples != 1 || !ClickInside) return 119;
+    web.composing = NO;
+    HandlePopupOutsideMouseDownEvent(outside, YES);
+    if (ClickSamples != 2 || ClickInside) return 120;
+    dp_set_popup_click_callback(NULL);
+    puts("markedTextClickRouting compositionOutsideIgnored=1 compositionInsideReported=1 outsideAfterCompositionReported=1");
+    return 0;
+}
+
 static void SendOutsideClick(NSWindow *window) {
     for (NSNumber *type in @[@(NSEventTypeLeftMouseDown), @(NSEventTypeLeftMouseUp)]) {
         NSEvent *event = [NSEvent mouseEventWithType:type.unsignedLongValue
@@ -189,6 +343,88 @@ static id EvaluateNativeScript(WKWebView *web, NSString *script) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3];
     while (!done && deadline.timeIntervalSinceNow > 0) PumpNativeEvents(.01);
     return done ? value : nil;
+}
+
+static int CheckPopupTextInputWindowLevel(WKWebView *web) {
+    // WebKit uses NSView's input context for editable content. Exercise that
+    // AppKit path here without activating a window or invoking an input method.
+    SEL selector = @selector(inputContext);
+    Method method = class_getInstanceMethod(NSView.class, selector);
+    NSTextInputContext *(*appKitInputContext)(NSView *, SEL) =
+        (NSTextInputContext *(*)(NSView *, SEL))method_getImplementation(method);
+    id<NSTextInputClient> client = appKitInputContext(web, selector).client;
+    if ((id)client != web || ![client respondsToSelector:@selector(windowLevel)]) return 91;
+    if ([client windowLevel] != NSStatusWindowLevel + 1 || [client windowLevel] != PopupPanel.level) return 92;
+    printf("popupTextInput clientClass=%s clientLevel=%ld panelLevel=%ld menuLevel=%ld\n",
+        object_getClassName(client), [client windowLevel], PopupPanel.level, NSMainMenuWindowLevel);
+    return 0;
+}
+
+static int CheckHiddenPopupTextInput(void) {
+    NSWindow *source = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 240)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebView *web = [[SmokeWebView alloc] initWithFrame:source.contentView.bounds configuration:config];
+    [source.contentView addSubview:web];
+    if (!dp_configure_popup((uintptr_t)(__bridge void *)source.contentView) || PopupPanel.visible || PopupPanel.keyWindow) return 93;
+    return CheckPopupTextInputWindowLevel(web);
+}
+
+static NSUInteger QuickSendActivations;
+static void CountQuickSendActivation(void) { QuickSendActivations++; }
+
+static OSStatus DeliverQuickSendFixture(UInt32 registrationID) {
+    EventRef event = NULL;
+    OSStatus result = CreateEvent(NULL, kEventClassKeyboard, kEventHotKeyPressed, GetCurrentEventTime(), 0, &event);
+    if (result != noErr) return result;
+    EventHotKeyID id = { DPQuickSendHotKeySignature, registrationID };
+    result = SetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, sizeof(id), &id);
+    if (result == noErr) result = HandleQuickSendHotKey(NULL, event, NULL);
+    ReleaseEvent(event);
+    return result;
+}
+
+static int CheckShortcutRegistration(void) {
+    const uint32_t allModifiers = 15;
+    const UInt32 carbonModifiers = controlKey | optionKey | shiftKey | cmdKey;
+    EventHotKeyID holderID = { 'DPHT', 1 };
+    EventHotKeyRef occupied = NULL;
+    if (!dp_set_quick_send_shortcut(1, allModifiers, "F11")) return 95;
+    EventHotKeyRef original = QuickSendHotKeyRef;
+    if (!dp_set_quick_send_shortcut(1, allModifiers, "F11") || QuickSendHotKeyRef != original) return 96;
+    dp_suspend_quick_send_shortcut();
+    if (QuickSendHotKeyRef) return 97;
+    if (RegisterEventHotKey(kVK_F11, carbonModifiers, holderID, GetApplicationEventTarget(),
+            kEventHotKeyExclusive, &occupied) != noErr) return 98;
+    BOOL reportedConflict = !dp_set_quick_send_shortcut(1, allModifiers, "F11");
+    UnregisterEventHotKey(occupied);
+    if (!reportedConflict || !dp_set_quick_send_shortcut(1, allModifiers, "F11")) return 99;
+    original = QuickSendHotKeyRef;
+    if (!original) return 100;
+    if (RegisterEventHotKey(kVK_F12, carbonModifiers, holderID, GetApplicationEventTarget(),
+            kEventHotKeyExclusive, &occupied) != noErr) return 121;
+    BOOL preservedPrevious = !dp_set_quick_send_shortcut(1, allModifiers, "F12") && QuickSendHotKeyRef == original;
+    UnregisterEventHotKey(occupied);
+    if (!preservedPrevious) return 122;
+
+    dp_set_quick_send_shortcut_callback(CountQuickSendActivation);
+    UInt32 retiredRegistration = QuickSendHotKeyID;
+    if (DeliverQuickSendFixture(retiredRegistration) != noErr) return 123;
+    dp_set_quick_send_shortcut(0, 0, NULL);
+    if (QuickSendHotKeyRef) return 101;
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    if (QuickSendActivations) return 124;
+    if (!dp_set_quick_send_shortcut(1, allModifiers, "F11")) return 125;
+    retiredRegistration = QuickSendHotKeyID;
+    if (DeliverQuickSendFixture(retiredRegistration) != noErr || !dp_set_quick_send_shortcut(1, allModifiers, "F12")) return 126;
+    if (DeliverQuickSendFixture(retiredRegistration) != eventNotHandledErr || DeliverQuickSendFixture(QuickSendHotKeyID) != noErr) return 127;
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
+    if (QuickSendActivations != 1) return 128;
+    dp_set_quick_send_shortcut(0, 0, NULL);
+    dp_set_quick_send_shortcut_callback(NULL);
+    puts("shortcutRegistration duplicateIsIdempotent=1 suspensionReleasesKey=1 conflictReported=1 retryRestoresKey=1 replacementConflictPreservesPrevious=1 clearedCallbackIgnored=1 retiredCallbackIgnored=1 currentCallbackDelivered=1");
+    return 0;
 }
 
 // These test objects carry only the readonly NSScreen properties used by the
@@ -305,8 +541,19 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if(inputGeometryResult)return inputGeometryResult;
     if (argc > 1 && strcmp(argv[1], "--geometry-only") == 0) return 0;
     [NSApplication sharedApplication];
+    if (argc > 1 && strcmp(argv[1], "--system-quit-only") == 0) {
+        int delegateResult = CheckSystemQuitDelegate();
+        return delegateResult ? delegateResult : CheckRealSystemQuit();
+    }
+    if (argc > 1 && strcmp(argv[1], "--tray-menu-only") == 0) return CheckTrayMenuTracking();
+    if (argc > 1 && strcmp(argv[1], "--marked-text-only") == 0) return CheckMarkedTextClickRouting();
+    if (argc > 1 && strcmp(argv[1], "--login-approval-only") == 0) return CheckLoginServiceApproval();
+    if (argc > 1 && strcmp(argv[1], "--text-input-only") == 0) return CheckHiddenPopupTextInput();
+    if (argc > 1 && strcmp(argv[1], "--shortcut-only") == 0) return CheckShortcutRegistration();
     int quitResult = CheckSystemQuitDelegate();
     if (quitResult) return quitResult;
+    int loginResult = CheckLoginServiceApproval();
+    if (loginResult) return loginResult;
     char autostartError[256] = {0};
     if (dp_autostart_supported() || dp_autostart_enabled()) return 55;
     if (dp_set_autostart(1, autostartError, sizeof(autostartError)) != 0 || strcmp(autostartError, "autostart_unavailable") != 0) return 56;
@@ -544,6 +791,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     dp_set_popup_pointer_callback(ObservePointer);
     if (!dp_configure_popup(raw) || !source.contentView || source.contentView == root) return 1;
     if (root.window != PopupPanel || ![PopupPanel isKindOfClass:NSPanel.class]) return 2;
+    int textInputResult = CheckPopupTextInputWindowLevel(webview);
+    if (textInputResult) return textInputResult;
     if (!(PopupPanel.styleMask & NSWindowStyleMaskNonactivatingPanel) || PopupPanel.canBecomeKeyWindow) return 3;
     if(PopupPanel.animationBehavior!=NSWindowAnimationBehaviorNone || source.animationBehavior!=NSWindowAnimationBehaviorNone
         || !Near(PopupPanel.alphaValue,1) || !(PopupPanel.collectionBehavior & NSWindowCollectionBehaviorStationary)

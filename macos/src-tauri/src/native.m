@@ -1,7 +1,9 @@
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -18,10 +20,17 @@ static void OnMain(void (^work)(void)) {
 }
 
 static void (*SystemQuitCallback)(void);
+static _Atomic(bool) SystemQuitPending;
 
-// NSApp terminate: otherwise defaults to immediate termination in Tao, whose
-// delegate only observes applicationWillTerminate:. Preserve that delegate and
-// all its other selectors; the final Tauri app.exit uses its event-loop exit.
+static void ScheduleSystemQuitWork(void (^work)(void)) {
+    CFRunLoopRef loop = CFRunLoopGetMain();
+    NSArray<NSRunLoopMode> *modes = @[NSDefaultRunLoopMode, NSModalPanelRunLoopMode];
+    CFRunLoopPerformBlock(loop, (__bridge CFArrayRef)modes, work);
+    CFRunLoopWakeUp(loop);
+}
+
+// Preserve Tao's delegate while AppKit waits for the notification to close.
+// The system's original quit request also covers logout and shutdown.
 @interface DearPingApplicationDelegateProxy : NSObject <NSApplicationDelegate>
 @property (strong) id<NSApplicationDelegate> originalDelegate;
 @end
@@ -37,12 +46,15 @@ static void (*SystemQuitCallback)(void);
     return [super forwardingTargetForSelector:selector];
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
-    void (*callback)(void) = SystemQuitCallback;
-    if (callback) {
-        // AppKit invokes the application delegate on its main thread. The Rust
-        // bridge copies its Arc before calling the handler, without a held lock.
-        OnMain(^{ callback(); });
-        return NSTerminateCancel;
+    if (SystemQuitCallback) {
+        if (!atomic_exchange(&SystemQuitPending, true)) {
+            // Let AppKit enter its termination wait before handling even the
+            // no-popup case, which can complete synchronously in the host.
+            ScheduleSystemQuitWork(^{
+                if (SystemQuitPending && SystemQuitCallback) SystemQuitCallback();
+            });
+        }
+        return NSTerminateLater;
     }
     if ([self.originalDelegate respondsToSelector:_cmd]) return [self.originalDelegate applicationShouldTerminate:sender];
     return NSTerminateNow;
@@ -66,18 +78,30 @@ void dp_set_system_quit_callback(void (*callback)(void)) {
     });
 }
 
+int dp_complete_system_quit(void) {
+    if (!SystemQuitPending) return 0;
+    ScheduleSystemQuitWork(^{
+        if (atomic_exchange(&SystemQuitPending, false)) [NSApp replyToApplicationShouldTerminate:YES];
+    });
+    return 1;
+}
+
 static void CopyString(NSString *value, char *out, size_t capacity) {
     if (out == NULL || capacity == 0) return;
     const char *utf8 = value.UTF8String ?: "";
     strlcpy(out, utf8, capacity);
 }
 
+static BOOL PopupAcceptsKeyboard = NO;
+static NSRunningApplication *PopupPreviousApp;
+static BOOL PopupHadKeyBeforeDisplayReconfiguration;
+
 // A real NSPanel owns the popup's existing WebView tree. Do not change a Tauri
 // NSWindow's Objective-C class or reinterpret its NSView handle as an NSWindow.
 @interface DearPingNotificationPanel : NSPanel
 @end
 @implementation DearPingNotificationPanel
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return PopupAcceptsKeyboard; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
@@ -100,6 +124,7 @@ static id PopupActiveSpaceObserver;
 static int LastUiShape;
 static double LastUiInset;
 static NSStatusItem *MenuStatusItem;
+static NSMenu *TrackingTrayMenu;
 static NSTimeInterval LastTrayLeftDownTime;
 static NSImage *MenuBaseImage;
 static NSImage *MenuBackImage;
@@ -109,6 +134,8 @@ static NSColor *MenuDndLightColor;
 static NSColor *MenuDndDarkColor;
 static id MenuMovedObserver;
 static id MenuResizedObserver;
+static id TrayMenuBeganObserver;
+static id TrayMenuEndedObserver;
 static void (*PopupCollapseCallback)(void);
 static id LocalMouseObserver;
 static id GlobalMouseObserver;
@@ -148,6 +175,30 @@ static void PrepareWebViews(NSView *view) {
         [web layoutSubtreeIfNeeded];
     }
     for (NSView *child in view.subviews) PrepareWebViews(child);
+}
+
+static WKWebView *FirstWebView(NSView *view) {
+    if ([view isKindOfClass:WKWebView.class]) return (WKWebView *)view;
+    for (NSView *child in view.subviews) {
+        WKWebView *found = FirstWebView(child);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static NSInteger WebViewTextInputWindowLevel(NSView *view, __unused SEL selector) {
+    return view.window.level;
+}
+
+static void PreparePopupTextInput(WKWebView *web) {
+    // AppKit asks high-level text clients where to order input-method candidates.
+    // Supply the optional NSTextInputClient method on Wry's WKWebView subclass.
+    SEL selector = @selector(windowLevel);
+    Class cls = web.class;
+    if (!cls || cls == WKWebView.class || [web respondsToSelector:selector]) return;
+    struct objc_method_description method = protocol_getMethodDescription(@protocol(NSTextInputClient),
+        selector, NO, YES);
+    if (method.types) class_addMethod(cls, selector, (IMP)WebViewTextInputWindowLevel, method.types);
 }
 
 static NSBezierPath *G3RoundedPath(NSSize size, double radius) {
@@ -235,7 +286,7 @@ static BOOL PopupInputContainsScreenPoint(NSPoint screenPoint) {
 }
 
 static void UpdatePopupMouseRouting(NSPoint screenPoint) {
-    if(!PopupPanel)return;
+    if (!PopupPanel || TrackingTrayMenu) return;
     BOOL externalDrag=PopupExternalMouseDrag||((NSEvent.pressedMouseButtons!=0)&&!PopupOwnsMouseDrag);
     BOOL capture=PopupPanel.visible&&(PopupOwnsMouseDrag||(!externalDrag&&PopupInputContainsScreenPoint(screenPoint)));
     if(PopupPanel.ignoresMouseEvents==capture)PopupPanel.ignoresMouseEvents=!capture;
@@ -299,6 +350,18 @@ static void ActivateAppForPopover(void) {
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
+}
+
+void dp_report_startup_error(const char *message) {
+    OnMain(^{
+        NSAlert *alert = [NSAlert new];
+        alert.alertStyle = NSAlertStyleCritical;
+        NSString *title = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+        alert.messageText = title.length ? title : @"DearPing";
+        alert.informativeText = message ? ([NSString stringWithUTF8String:message] ?: @"") : @"";
+        ActivateAppForPopover();
+        [alert runModal];
+    });
 }
 
 static void ShowMainPopoverAnimated(NSWindow *window) {
@@ -406,7 +469,7 @@ static DearPingMenuDndHeart *MenuDndHeart;
 
 static void ApplyTrayDndImage(void) {
     NSStatusBarButton *button = MenuStatusItem.button;
-    if (!button || !MenuBaseImage || !MenuBackImage || !MenuFrontImage) return;
+    if (TrackingTrayMenu || !button || !MenuBaseImage || !MenuBackImage || !MenuFrontImage) return;
     // Image dimensions determine the menu-bar item width. Keep both masks equal
     // to the untouched original image, including its transparent padding.
     MenuBackImage.size = MenuBaseImage.size;
@@ -576,7 +639,7 @@ static void ReportPopupClick(NSPoint screenPoint) {
 }
 
 static void StartPopupPointerPolling(void) {
-    if (PopupPointerTimer || !PopupPointerCallback || !PopupPanel.visible) return;
+    if (TrackingTrayMenu || PopupPointerTimer || !PopupPointerCallback || !PopupPanel.visible) return;
     PopupPointerTimer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(__unused NSTimer *timer) {
         PollPopupPointer();
     }];
@@ -639,10 +702,16 @@ static NSRect TrayItemScreenFrame(void) {
     return NSUnionRect(statusWindow.frame, buttonRect);
 }
 
+static BOOL PopupHasMarkedText(void) {
+    if (!PopupPanel.keyWindow) return NO;
+    NSResponder *responder = PopupPanel.firstResponder;
+    return [responder isKindOfClass:WKWebView.class] && [(id<NSTextInputClient>)responder hasMarkedText];
+}
+
 static void HandlePopupOutsideMouseDownEvent(NSPoint screenPoint, BOOL isLeftDown) {
     // Report input to the shared UI without hiding the notification, acknowledging
     // a message, or changing unread/snooze service state.
-    if (PopupPanel.visible) {
+    if (PopupPanel.visible && (!PopupAcceptsKeyboard || PopupInputContainsScreenPoint(screenPoint) || !PopupHasMarkedText())) {
         if (PopupClickCallback) {
             // Report every real local/global mouse-down, including coordinates
             // in the camera gap or transparent canvas. Shared UI owns exact hit
@@ -720,14 +789,19 @@ static NSPoint ScreenPointForMouseEvent(NSEvent *event) {
 }
 
 static void HandlePopupMonitoredMouseEvent(NSEvent *event) {
-    NSPoint point=ScreenPointForMouseEvent(event);
+    if (TrackingTrayMenu) return;
     BOOL down=event.type==NSEventTypeLeftMouseDown||event.type==NSEventTypeRightMouseDown||event.type==NSEventTypeOtherMouseDown;
-    BOOL up=event.type==NSEventTypeLeftMouseUp||event.type==NSEventTypeRightMouseUp||event.type==NSEventTypeOtherMouseUp;
-    if(down) {
-        PopupOwnsMouseDrag=event.window==PopupPanel&&!PopupPanel.ignoresMouseEvents&&PopupInputContainsScreenPoint(point);
-        PopupExternalMouseDrag=!PopupOwnsMouseDrag;
-    } else if(up) { PopupOwnsMouseDrag=NO;PopupExternalMouseDrag=NO; }
-    UpdatePopupMouseRouting(point);
+    BOOL popupVisible = PopupPanel.visible;
+    if (!popupVisible && (!down || !MainPopoverWindow.visible || MainPopoverHiding)) return;
+    NSPoint point = ScreenPointForMouseEvent(event);
+    if (popupVisible) {
+        BOOL up=event.type==NSEventTypeLeftMouseUp||event.type==NSEventTypeRightMouseUp||event.type==NSEventTypeOtherMouseUp;
+        if (down) {
+            PopupOwnsMouseDrag=event.window==PopupPanel&&!PopupPanel.ignoresMouseEvents&&PopupInputContainsScreenPoint(point);
+            PopupExternalMouseDrag=!PopupOwnsMouseDrag;
+        } else if (up) { PopupOwnsMouseDrag=NO;PopupExternalMouseDrag=NO; }
+        UpdatePopupMouseRouting(point);
+    }
     if(down)HandlePopupOutsideMouseDownEvent(point, event.type == NSEventTypeLeftMouseDown);
 }
 
@@ -792,11 +866,34 @@ static void RefreshPopupRendering(void) {
     StartPopupPointerPolling();
 }
 
+static void ReleasePopupFocus(void) {
+    BOOL wasKey = PopupPanel.keyWindow || (PopupHadKeyBeforeDisplayReconfiguration && !NSApp.keyWindow);
+    PopupHadKeyBeforeDisplayReconfiguration = NO;
+    if (PopupAcceptsKeyboard) [PopupPanel makeFirstResponder:nil];
+    PopupAcceptsKeyboard = NO;
+    PopupPanel.becomesKeyOnlyIfNeeded = YES;
+    NSRunningApplication *previous = PopupPreviousApp;
+    PopupPreviousApp = nil;
+    if (!wasKey || !NSApp.active) return;
+    if (MainPopoverWindow.visible && !MainPopoverHiding) {
+        [MainPopoverWindow makeKeyWindow];
+    } else if (previous && !previous.terminated) {
+        [previous activateWithOptions:0];
+    }
+}
+
+static void HidePopupPanel(void) {
+    ClearPopupInputRegion();
+    ReleasePopupFocus();
+    [PopupPanel orderOut:nil];
+    StopPopupPointerPolling(YES);
+}
+
 static void RefreshVisiblePopup(void) {
     OnMain(^{
         if (!PopupPanel || !PopupPanel.visible) return;
         PopupScreen = PrimaryPopupScreen();
-        if (!PopupScreen) { [PopupPanel orderOut:nil]; StopPopupPointerPolling(YES); return; }
+        if (!PopupScreen) { HidePopupPanel(); return; }
         NSRect screen = PopupScreen.frame;
         NSSize size = PopupPanel.frame.size;
         // Keep an already displayed card safe until the next host layout event.
@@ -812,14 +909,19 @@ static void RefreshVisiblePopup(void) {
 }
 
 static void PopupDisplayDidChange(void) {
-    if (PopupPanel.visible && (DisplaysMirrored() || (HideDuringRemote && RemoteSharingActive(NO)))) {
-        ClearPopupInputRegion();
-        [PopupPanel orderOut:nil];
-        StopPopupPointerPolling(YES);
+    if ((PopupPanel.visible || PopupHadKeyBeforeDisplayReconfiguration)
+        && (DisplaysMirrored() || (HideDuringRemote && RemoteSharingActive(NO)))) {
+        HidePopupPanel();
     }
     RefreshVisiblePopup();
     RefreshPopupRendering();
     if (PopupDisplayChangeCallback) PopupDisplayChangeCallback();
+}
+
+static void SuspendPopupForDisplayReconfiguration(void) {
+    if (!PopupPanel.visible) return;
+    PopupHadKeyBeforeDisplayReconfiguration = PopupPanel.keyWindow;
+    [PopupPanel orderOut:nil];
 }
 
 // CoreGraphics announces reconfiguration before AppKit publishes the final
@@ -832,7 +934,7 @@ static void DisplayConfigurationChanged(__unused CGDirectDisplayID display,
         DisplayReconfiguring = true;
         MirrorTopologyUnconfirmed = true;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (DisplayReconfiguring && PopupPanel.visible) [PopupPanel orderOut:nil];
+            if (DisplayReconfiguring) SuspendPopupForDisplayReconfiguration();
         });
     } else {
         unsigned generation = DisplayConfigurationGeneration;
@@ -892,6 +994,7 @@ static BOOL EnsurePopup(uintptr_t raw) {
         initWithContentRect:frame
         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
         backing:NSBackingStoreBuffered defer:NO];
+    PopupPanel.title = source.title;
     PopupPanel.releasedWhenClosed = NO;
     PopupPanel.opaque = NO;
     PopupPanel.backgroundColor = NSColor.clearColor;
@@ -919,6 +1022,7 @@ static BOOL EnsurePopup(uintptr_t raw) {
     PopupPanel.contentView = PopupRoot;
     PopupRoot.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     PopupRoot.frame = NSMakeRect(0, 0, frame.size.width, frame.size.height);
+    PreparePopupTextInput(FirstWebView(PopupRoot));
     PrepareWebViews(PopupRoot);
     dp_set_popup_display_change_callback(PopupDisplayChangeCallback);
     WakeObserver = [NSWorkspace.sharedWorkspace.notificationCenter
@@ -972,21 +1076,23 @@ int dp_show_popup(uintptr_t raw) {
     OnMain(^{
         if (!EnsurePopup(raw)) return;
         [PopupSource orderOut:nil];
-        if (DisplayReconfiguring) { [PopupPanel orderOut:nil]; ok = YES; return; }
+        if (DisplayReconfiguring) { SuspendPopupForDisplayReconfiguration(); ok = YES; return; }
         // Recheck at the actual order, including a remote viewer that arrived
         // since the background sample. An already visible surface is protected
         // by the display callback and the remote observer.
         if (DisplaysMirrored() || (HideDuringRemote && RemoteSharingActive(YES))) {
-            [PopupPanel orderOut:nil];
-            ClearPopupInputRegion();
-            StopPopupPointerPolling(YES);
+            HidePopupPanel();
             if (PopupDisplayChangeCallback) PopupDisplayChangeCallback();
             ok = YES;
             return;
         }
         // orderFrontRegardless does not activate this process or make the panel
         // key. Buttons remain clickable while the user's typing focus stays put.
-        [PopupPanel orderFrontRegardless];
+        BOOL restoreKey = PopupHadKeyBeforeDisplayReconfiguration && PopupAcceptsKeyboard
+            && NSApp.active && !NSApp.keyWindow;
+        PopupHadKeyBeforeDisplayReconfiguration = NO;
+        if (restoreKey) [PopupPanel makeKeyAndOrderFront:nil];
+        else [PopupPanel orderFrontRegardless];
         PrepareWebViews(PopupRoot);
         StartPopupPointerPolling();
         ok = YES;
@@ -994,20 +1100,39 @@ int dp_show_popup(uintptr_t raw) {
     return ok;
 }
 
+void dp_set_popup_focusable(int focusable) {
+    OnMain(^{
+        if (focusable) {
+            if (!PopupPanel || !PopupPanel.visible) return;
+            if (!PopupPreviousApp) {
+                NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+                if (front && front.processIdentifier != NSRunningApplication.currentApplication.processIdentifier) {
+                    PopupPreviousApp = front;
+                }
+            }
+            PopupAcceptsKeyboard = YES;
+            PopupPanel.becomesKeyOnlyIfNeeded = NO;
+            ActivateAppForPopover();
+            [PopupPanel makeKeyAndOrderFront:nil];
+            WKWebView *web = FirstWebView(PopupRoot);
+            if (web && PopupPanel.firstResponder != web) [PopupPanel makeFirstResponder:web];
+        } else {
+            ReleasePopupFocus();
+        }
+    });
+}
+
 int dp_hide_popup(uintptr_t raw) {
     __block BOOL ok = NO;
     OnMain(^{
-        ClearPopupInputRegion();
+        HidePopupPanel();
         // Hiding an unused popup must not detach its still-loading WebView.
         if (!PopupPanel) {
             NSWindow *source = WindowForView(raw);
             if (source) { [source orderOut:nil]; ok = YES; }
-            StopPopupPointerPolling(YES);
             return;
         }
-        [PopupPanel orderOut:nil];
         [PopupSource orderOut:nil];
-        StopPopupPointerPolling(YES);
         ok = YES;
     });
     return ok;
@@ -1100,6 +1225,9 @@ void dp_configure_tray_icon(uintptr_t raw) {
         // its window. Keep our own strong reference for later menu selections.
         NSStatusItem *item = raw ? (__bridge NSStatusItem *)(void *)raw : nil;
         if (MenuStatusItem != item) {
+            BOOL wasTracking = TrackingTrayMenu != nil;
+            TrackingTrayMenu = nil;
+            if (wasTracking) StartPopupPointerPolling();
             if (MenuStatusItem.button && MenuBaseImage) MenuStatusItem.button.image = MenuBaseImage;
             MenuBaseImage = item.button.image;
             [MenuDndHeart removeFromSuperview];
@@ -1109,6 +1237,28 @@ void dp_configure_tray_icon(uintptr_t raw) {
             MenuResizedObserver = nil;
         }
         MenuStatusItem = item;
+        if (item && !TrayMenuBeganObserver) {
+            // The tray attaches its NSMenu only while AppKit tracks it. Do not
+            // run popup hit tests, timer callbacks, or status artwork updates
+            // inside that nested tracking loop.
+            TrayMenuBeganObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSMenuDidBeginTrackingNotification object:nil
+                queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    NSMenu *menu = MenuStatusItem.menu;
+                    if (menu && note.object == menu) {
+                        TrackingTrayMenu = menu;
+                        StopPopupPointerPolling(NO);
+                    }
+                }];
+            TrayMenuEndedObserver = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSMenuDidEndTrackingNotification object:nil
+                queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                    if (!TrackingTrayMenu || note.object != TrackingTrayMenu) return;
+                    TrackingTrayMenu = nil;
+                    if (MenuDndHeart.hidden == MenuDndEnabled) ApplyTrayDndImage();
+                    StartPopupPointerPolling();
+                }];
+        }
         if (item.button.window && !MenuMovedObserver) {
             MenuMovedObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMoveNotification
                 object:item.button.window queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) { RefreshMainPopover(); }];
@@ -1230,53 +1380,216 @@ static BOOL IsApplicationBundle(void) {
         && [bundle.bundleIdentifier isEqualToString:@"com.dearping.app"];
 }
 
-int dp_autostart_supported(void) {
-    __block BOOL supported = NO;
-    OnMain(^{
-        if (@available(macOS 13.0, *)) {
-            supported = IsApplicationBundle() && SMAppService.mainAppService != nil;
+// Global Quick-Send hotkey via Carbon RegisterEventHotKey: requires zero
+// Accessibility / Input Monitoring permissions and cleanly consumes the combo.
+static EventHotKeyRef QuickSendHotKeyRef = NULL;
+static EventHandlerRef QuickSendHotKeyHandlerRef = NULL;
+static void (*QuickSendShortcutCallback)(void);
+static UInt32 QuickSendCarbonKeyCode = 0;
+static UInt32 QuickSendCarbonModifiers = 0;
+static const FourCharCode DPQuickSendHotKeySignature = 'DPQS';
+static UInt32 QuickSendHotKeyID;
+
+static BOOL CarbonKeyCodeForName(const char *name, UInt32 *outCode) {
+    if (!name || !outCode) return NO;
+    static const struct { const char *name; UInt32 code; } kKeyMap[] = {
+        {"A", kVK_ANSI_A}, {"B", kVK_ANSI_B}, {"C", kVK_ANSI_C}, {"D", kVK_ANSI_D},
+        {"E", kVK_ANSI_E}, {"F", kVK_ANSI_F}, {"G", kVK_ANSI_G}, {"H", kVK_ANSI_H},
+        {"I", kVK_ANSI_I}, {"J", kVK_ANSI_J}, {"K", kVK_ANSI_K}, {"L", kVK_ANSI_L},
+        {"M", kVK_ANSI_M}, {"N", kVK_ANSI_N}, {"O", kVK_ANSI_O}, {"P", kVK_ANSI_P},
+        {"Q", kVK_ANSI_Q}, {"R", kVK_ANSI_R}, {"S", kVK_ANSI_S}, {"T", kVK_ANSI_T},
+        {"U", kVK_ANSI_U}, {"V", kVK_ANSI_V}, {"W", kVK_ANSI_W}, {"X", kVK_ANSI_X},
+        {"Y", kVK_ANSI_Y}, {"Z", kVK_ANSI_Z},
+        {"0", kVK_ANSI_0}, {"1", kVK_ANSI_1}, {"2", kVK_ANSI_2}, {"3", kVK_ANSI_3},
+        {"4", kVK_ANSI_4}, {"5", kVK_ANSI_5}, {"6", kVK_ANSI_6}, {"7", kVK_ANSI_7},
+        {"8", kVK_ANSI_8}, {"9", kVK_ANSI_9},
+        {"F1", kVK_F1}, {"F2", kVK_F2}, {"F3", kVK_F3}, {"F4", kVK_F4},
+        {"F5", kVK_F5}, {"F6", kVK_F6}, {"F7", kVK_F7}, {"F8", kVK_F8},
+        {"F9", kVK_F9}, {"F10", kVK_F10}, {"F11", kVK_F11}, {"F12", kVK_F12},
+        {"Space", kVK_Space}, {"Tab", kVK_Tab}, {"Enter", kVK_Return},
+        {"Backspace", kVK_Delete}, {"Delete", kVK_ForwardDelete},
+        {"Up", kVK_UpArrow}, {"Down", kVK_DownArrow},
+        {"Left", kVK_LeftArrow}, {"Right", kVK_RightArrow},
+        {"Minus", kVK_ANSI_Minus}, {"Equal", kVK_ANSI_Equal},
+        {"BracketLeft", kVK_ANSI_LeftBracket}, {"BracketRight", kVK_ANSI_RightBracket},
+        {"Backslash", kVK_ANSI_Backslash}, {"Semicolon", kVK_ANSI_Semicolon},
+        {"Quote", kVK_ANSI_Quote}, {"Comma", kVK_ANSI_Comma},
+        {"Period", kVK_ANSI_Period}, {"Slash", kVK_ANSI_Slash},
+        {"Backquote", kVK_ANSI_Grave},
+    };
+    for (size_t i = 0; i < sizeof(kKeyMap) / sizeof(kKeyMap[0]); i++) {
+        if (strcmp(name, kKeyMap[i].name) == 0) {
+            *outCode = kKeyMap[i].code;
+            return YES;
         }
-    });
-    return supported;
+    }
+    return NO;
 }
 
-int dp_autostart_enabled(void) {
-    __block BOOL enabled = NO;
-    OnMain(^{
-        if (@available(macOS 13.0, *)) {
-            if (IsApplicationBundle()) enabled = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
-        }
-    });
-    return enabled;
+static UInt32 CarbonModifiersForBits(uint32_t bits) {
+    UInt32 mods = 0;
+    if (bits & 1u) mods |= controlKey;
+    if (bits & 2u) mods |= optionKey;
+    if (bits & 4u) mods |= shiftKey;
+    if (bits & 8u) mods |= cmdKey;
+    return mods;
 }
 
-int dp_set_autostart(int enabled, char *error_out, size_t capacity) {
-    __block BOOL ok = NO;
+static BOOL IsCurrentQuickSendHotKey(EventHotKeyID id) {
+    return QuickSendHotKeyRef && id.signature == DPQuickSendHotKeySignature && id.id == QuickSendHotKeyID;
+}
+
+static OSStatus HandleQuickSendHotKey(EventHandlerCallRef nextHandler, EventRef event, void *userData) {
+    (void)nextHandler;
+    (void)userData;
+    EventHotKeyID hotKeyID;
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hotKeyID), NULL, &hotKeyID) != noErr) {
+        return eventNotHandledErr;
+    }
+    if (!IsCurrentQuickSendHotKey(hotKeyID)) return eventNotHandledErr;
+    if (QuickSendShortcutCallback) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Recording, clearing or replacement may have retired this key.
+            if (IsCurrentQuickSendHotKey(hotKeyID) && QuickSendShortcutCallback) QuickSendShortcutCallback();
+        });
+    }
+    return noErr;
+}
+
+static BOOL EnsureQuickSendHotKeyHandler(void) {
+    if (QuickSendHotKeyHandlerRef) return YES;
+    EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
+    OSStatus status = InstallApplicationEventHandler(
+        NewEventHandlerUPP(HandleQuickSendHotKey),
+        1,
+        &spec,
+        NULL,
+        &QuickSendHotKeyHandlerRef
+    );
+    return status == noErr;
+}
+
+static void UnregisterQuickSendHotKeyNow(void) {
+    if (QuickSendHotKeyRef) {
+        UnregisterEventHotKey(QuickSendHotKeyRef);
+        QuickSendHotKeyRef = NULL;
+    }
+}
+
+static BOOL RegisterQuickSendHotKeyNow(UInt32 keyCode, UInt32 modifiers) {
+    if (!EnsureQuickSendHotKeyHandler()) return NO;
+    EventHotKeyID hotKeyID = { DPQuickSendHotKeySignature, QuickSendHotKeyID + 1 };
+    EventHotKeyRef nextRef = NULL;
+    OSStatus status = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), kEventHotKeyExclusive, &nextRef);
+    if (status != noErr || !nextRef) return NO;
+    UnregisterQuickSendHotKeyNow();
+    QuickSendHotKeyRef = nextRef;
+    QuickSendHotKeyID = hotKeyID.id;
+    return YES;
+}
+
+void dp_set_quick_send_shortcut_callback(void (*callback)(void)) {
     OnMain(^{
-        if (!dp_autostart_supported()) {
-            CopyString(@"autostart_unavailable", error_out, capacity);
+        QuickSendShortcutCallback = callback;
+        if (callback) EnsureQuickSendHotKeyHandler();
+    });
+}
+
+int dp_set_quick_send_shortcut(int enabled, uint32_t mod_bits, const char *key_name) {
+    __block int ok = 0;
+    OnMain(^{
+        if (!enabled) {
+            UnregisterQuickSendHotKeyNow();
+            ok = 1;
             return;
         }
-        if (@available(macOS 13.0, *)) {
-            SMAppService *service = SMAppService.mainAppService;
-            BOOL wasEnabled = service.status == SMAppServiceStatusEnabled;
-            if (wasEnabled == (enabled != 0) && service.status != SMAppServiceStatusRequiresApproval) { ok = YES; return; }
-            NSError *error = nil;
-            ok = enabled ? [service registerAndReturnError:&error] : [service unregisterAndReturnError:&error];
-            if (!ok) { CopyString(error.localizedDescription ?: @"Could not change macOS login item.", error_out, capacity); return; }
-            if ((service.status == SMAppServiceStatusEnabled) != (enabled != 0)) {
-                // Do not report a pending system approval as enabled. Restore
-                // the observed state so the host's preference transaction holds.
-                NSError *restoreError = nil;
-                BOOL restored = wasEnabled ? [service registerAndReturnError:&restoreError]
-                    : [service unregisterAndReturnError:&restoreError];
-                CopyString(restored ? @"macOS did not enable the login item; check Login Items in System Settings."
-                    : (restoreError.localizedDescription ?: @"macOS login-item state could not be restored."), error_out, capacity);
-                ok = NO;
-            }
-        } else {
-            CopyString(@"autostart_unavailable", error_out, capacity);
+        UInt32 nextKey = 0;
+        if (!CarbonKeyCodeForName(key_name, &nextKey)) {
+            ok = 0;
+            return;
+        }
+        UInt32 nextMods = CarbonModifiersForBits(mod_bits);
+        if (QuickSendHotKeyRef && nextKey == QuickSendCarbonKeyCode && nextMods == QuickSendCarbonModifiers) {
+            ok = 1;
+            return;
+        }
+        if (RegisterQuickSendHotKeyNow(nextKey, nextMods)) {
+            QuickSendCarbonKeyCode = nextKey;
+            QuickSendCarbonModifiers = nextMods;
+            ok = 1;
         }
     });
     return ok;
+}
+
+void dp_suspend_quick_send_shortcut(void) {
+    OnMain(^{ UnregisterQuickSendHotKeyNow(); });
+}
+
+// SMAppService XPC calls do not require the AppKit main thread. Running them
+// directly on the caller's background thread prevents stalls during UI toggle
+// spring animations while keeping NSBundle/SMAppService ARC lifetimes clean.
+int dp_autostart_supported(void) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            return IsApplicationBundle() && SMAppService.mainAppService != nil;
+        }
+        return 0;
+    }
+}
+
+int dp_autostart_enabled(void) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            if (IsApplicationBundle()) return SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+        }
+        return 0;
+    }
+}
+
+static int SetLoginServiceEnabled(SMAppService *service, BOOL enabled, char *errorOut, size_t capacity) {
+    SMAppServiceStatus previous = service.status;
+    BOOL wasEnabled = previous == SMAppServiceStatusEnabled;
+    if (enabled && previous == SMAppServiceStatusRequiresApproval) {
+        CopyString(@"autostart_requires_approval", errorOut, capacity);
+        return 0;
+    }
+    if (wasEnabled == enabled && previous != SMAppServiceStatusRequiresApproval) return 1;
+
+    NSError *error = nil;
+    BOOL changed = enabled ? [service registerAndReturnError:&error] : [service unregisterAndReturnError:&error];
+    SMAppServiceStatus status = service.status;
+    if (enabled && status == SMAppServiceStatusRequiresApproval) {
+        // The pending registration is what the user can authorize in System Settings.
+        CopyString(@"autostart_requires_approval", errorOut, capacity);
+        return 0;
+    }
+    if (!changed) {
+        CopyString(error.localizedDescription ?: @"Could not change macOS login item.", errorOut, capacity);
+        return 0;
+    }
+    if (((status == SMAppServiceStatusEnabled) != enabled) || status == SMAppServiceStatusRequiresApproval) {
+        NSError *restoreError = nil;
+        BOOL restored = status == previous || (wasEnabled ? [service registerAndReturnError:&restoreError]
+            : [service unregisterAndReturnError:&restoreError]);
+        CopyString(restored ? @"macOS login-item status did not change as requested."
+            : (restoreError.localizedDescription ?: @"macOS login-item state could not be restored."), errorOut, capacity);
+        return 0;
+    }
+    return 1;
+}
+
+int dp_set_autostart(int enabled, char *error_out, size_t capacity) {
+    @autoreleasepool {
+        if (!dp_autostart_supported()) {
+            CopyString(@"autostart_unavailable", error_out, capacity);
+            return 0;
+        }
+        if (@available(macOS 13.0, *)) {
+            return SetLoginServiceEnabled(SMAppService.mainAppService, enabled != 0, error_out, capacity);
+        } else {
+            CopyString(@"autostart_unavailable", error_out, capacity);
+            return 0;
+        }
+    }
 }

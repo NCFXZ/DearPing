@@ -20,13 +20,14 @@ import { I18nProvider, resolveLanguage, useI18n } from "./i18n";
 import type {
   AppStateSnapshot,
   BannerToast,
+  PatchReminderInput,
   ScheduleRule,
 } from "./types";
 import { applyThemeMode, isNativeWindowFrame } from "./utils/appearance";
 import { useScrollFades } from "./utils/useScrollFades";
 import { buildG3RoundedRectPath } from "./utils/g3Squircle";
 import { subscribeWithInitial } from "./utils/subscribeWithInitial";
-import { historyResendAction, type ResendDraft } from "./utils/historyActions";
+import { historyReplyAction, historyResendAction, type ReplyDraft, type ResendDraft } from "./utils/historyActions";
 import { isContactPaired } from "./utils/contactState";
 import { isComposingKey } from "./utils/keyboard";
 
@@ -35,7 +36,7 @@ import { isComposingKey } from "./utils/keyboard";
  * 三级页只用于编辑（对象 / 形象 / 提醒 / 加密通道），返回与 Esc 统一由顶栏逐级处理。
  */
 type Route =
-  | { name: "send"; draft?: ResendDraft }
+  | { name: "send"; draft?: ResendDraft; reply?: ReplyDraft }
   | { name: "activity" }
   | { name: "people" }
   | { name: "settings" }
@@ -43,7 +44,8 @@ type Route =
   | { name: "avatar" }
   | { name: "reminder"; reminderId: string }
   | { name: "sync" }
-  | { name: "devices" };
+  | { name: "devices" }
+  | { name: "shortcuts" };
 
 type NavDir = "none" | "push" | "pop";
 
@@ -57,9 +59,11 @@ const PINNED_ROUTES: Route["name"][] = [
   "settings",
   "sync",
   "devices",
+  "shortcuts",
 ];
 
 const TOAST_MS = 4800;
+const INITIAL_STATE_RETRY_MS = 500;
 
 const CARD_W = 366;
 const CARD_H = 482;
@@ -67,10 +71,37 @@ const CARD_R = 22;
 
 export const PopoverApp: React.FC = () => {
   const [state, setState] = useState<AppStateSnapshot | null>(null);
+  const mounted = useRef(false);
+  const observedRevision = useRef(0);
+  const refreshRequest = useRef(0);
+  const acceptSnapshot = useCallback((next: AppStateSnapshot) => {
+    observedRevision.current++;
+    setState(next);
+  }, []);
 
   useEffect(() => {
-    return subscribeWithInitial([api.onStateChanged], api.getAppState, setState);
-  }, []);
+    mounted.current = true;
+    const stop = subscribeWithInitial(
+      [api.onStateChanged], api.getAppState, acceptSnapshot, undefined, INITIAL_STATE_RETRY_MS,
+    );
+    return () => {
+      mounted.current = false;
+      refreshRequest.current++;
+      stop();
+    };
+  }, [acceptSnapshot]);
+
+  // Commands can return a state captured before a newer broadcast. Re-read the
+  // committed state and discard that read if another observation wins the race.
+  const refreshState = useCallback(() => {
+    const request = ++refreshRequest.current;
+    const revision = observedRevision.current;
+    void api.getAppState().then(next => {
+      if (mounted.current && request === refreshRequest.current && revision === observedRevision.current) {
+        acceptSnapshot(next);
+      }
+    }).catch(() => {});
+  }, [acceptSnapshot]);
 
   const resolvedLang = resolveLanguage(state?.preferences?.language);
 
@@ -81,15 +112,15 @@ export const PopoverApp: React.FC = () => {
 
   return (
     <I18nProvider language={resolvedLang}>
-      <PopoverContent state={state} setState={setState} />
+      <PopoverContent state={state} onStateUpdated={refreshState} />
     </I18nProvider>
   );
 };
 
 const PopoverContent: React.FC<{
   state: AppStateSnapshot | null;
-  setState: React.Dispatch<React.SetStateAction<AppStateSnapshot | null>>;
-}> = ({ state, setState }) => {
+  onStateUpdated: (next: AppStateSnapshot) => void;
+}> = ({ state, onStateUpdated }) => {
   const { t, localizeNextTrigger } = useI18n();
   const cardRef = useRef<HTMLDivElement>(null);
   useScrollFades(cardRef);
@@ -297,14 +328,15 @@ const PopoverContent: React.FC<{
   const handleCreateReminder = async (
     title: string,
     targetContactId: string,
-    schedule: ScheduleRule
+    schedule: ScheduleRule,
+    expectedRecipient?: string,
   ): Promise<BannerToast> => {
     const next = await api.createReminder({
       title,
       target_contact_id: targetContactId,
       schedule,
-    });
-    setState(next);
+    }, expectedRecipient);
+    onStateUpdated(next);
     setActivityTab("reminders");
 
     const created = next.reminders[0];
@@ -328,13 +360,17 @@ const PopoverContent: React.FC<{
 
   const handleSendInstant = async (
     content: string,
-    targetContactId: string
+    targetContactId: string,
+    reply?: ReplyDraft,
+    expectedRecipient?: string,
   ): Promise<BannerToast> => {
     const next = await api.sendInstantPing({
       content,
       target_contact_id: targetContactId,
-    });
-    setState(next);
+      reply_to_id: reply?.replyToId ?? null,
+      reply_to_message: reply?.replyToMessage ?? null,
+    }, expectedRecipient);
+    onStateUpdated(next);
 
     const { target, isRemote, unpaired } = unpairedTarget(next, targetContactId);
     if (unpaired && target) {
@@ -362,22 +398,27 @@ const PopoverContent: React.FC<{
     setDirty(false); setToast(null); setNavDir("pop"); setStack([{ name: "send", draft: action.draft }]);
   };
 
+  const handleReplyHistory = (historyId: string) => {
+    const item = state.history.find(entry => entry.id === historyId);
+    const action = item ? historyReplyAction(item, state.instant_pings, state.reminders, state.contacts) : null;
+    if (!action?.visible || !("draft" in action)) {
+      setToast({ title: action?.visible && "reason" in action && action.reason === "recipientUnavailable" ? t.historyRecipientUnavailable : t.historyReplyMessageMissing });
+      return;
+    }
+    setDirty(false); setToast(null); setNavDir("pop"); setStack([{ name: "send", reply: action.draft }]);
+  };
+
   const handleUpdateReminder = async (
-    id: string,
-    title: string,
-    targetContactId: string,
-    schedule: ScheduleRule
+    input: PatchReminderInput,
+    isCurrentDraft: () => boolean,
+    expectedRecipient?: string,
   ) => {
-    const next = await api.updateReminder({
-      id,
-      title,
-      target_contact_id: targetContactId,
-      schedule,
-    });
-    setState(next);
+    const next = await api.patchReminder(input, expectedRecipient);
+    onStateUpdated(next);
+    if (currentRouteRef.current !== route || !isCurrentDraft()) return;
     popNow();
     setActivityTab("reminders");
-    const updated = next.reminders.find((r) => r.id === id);
+    const updated = next.reminders.find((r) => r.id === input.id);
     const nextLabel = localizeNextTrigger(updated?.next_trigger_label);
     setToast({
       title: t.toastReminderUpdated,
@@ -386,15 +427,15 @@ const PopoverContent: React.FC<{
   };
 
   const handleToggleReminder = async (id: string, enabled: boolean) => {
-    setState(await api.toggleReminder(id, enabled));
+    onStateUpdated(await api.toggleReminder(id, enabled));
   };
 
   const handleDeleteReminder = async (id: string) => {
-    setState(await api.deleteReminder(id));
+    onStateUpdated(await api.deleteReminder(id));
   };
 
   const handleDeleteHistory = async (id: string) => {
-    setState(await api.deleteHistory(id));
+    onStateUpdated(await api.deleteHistory(id));
   };
 
   /** 三级编辑页保存后：返回上一级并在其顶部给出结果 */
@@ -403,7 +444,7 @@ const PopoverContent: React.FC<{
     // have newer state and a different unsaved draft; state events still deliver
     // the persisted result independently of this editor callback.
     if (currentRouteRef.current !== route) return;
-    setState(next);
+    onStateUpdated(next);
     setDirty(false);
     setNavDir("pop");
     // A sync event may already have returned from this deleted editor.
@@ -464,6 +505,8 @@ const PopoverContent: React.FC<{
       ? t.titleEditReminder
       : route.name === "devices"
       ? t.myDevices.title
+      : route.name === "shortcuts"
+      ? t.shortcuts.title
       : route.name === "sync"
       ? t.encryptedChannel
       : "";
@@ -602,7 +645,9 @@ const PopoverContent: React.FC<{
                 {route.name === "send" && (
                   <CreateView
                     draft={route.draft}
+                    reply={route.reply}
                     contacts={state.contacts}
+                    recipientTokens={state.recipient_tokens}
                     instantPings={state.instant_pings}
                     dndEnabled={state.preferences.dnd_enabled}
                     timezoneLabel={state.timezone_label}
@@ -621,6 +666,7 @@ const PopoverContent: React.FC<{
                     key={editingReminder.id}
                     editing={editingReminder}
                     contacts={state.contacts}
+                    recipientTokens={state.recipient_tokens}
                     instantPings={state.instant_pings}
                     dndEnabled={state.preferences.dnd_enabled}
                     timezoneLabel={state.timezone_label}
@@ -647,6 +693,7 @@ const PopoverContent: React.FC<{
                     onDeleteReminder={handleDeleteReminder}
                     onEditReminder={(id) => push({ name: "reminder", reminderId: id })}
                     onResendPing={handleResendPing}
+                    onReplyHistory={handleReplyHistory}
                     onDeleteHistory={handleDeleteHistory}
                   />
                 )}
@@ -664,7 +711,7 @@ const PopoverContent: React.FC<{
                     onToast={setToast}
                     onOpenContact={openContact}
                     onOpenAvatarEditor={() => push({ name: "avatar" })}
-                    onStateUpdated={setState}
+                    onStateUpdated={onStateUpdated}
                     onDirtyChange={setDirty}
                     active={popoverVisible}
                   />
@@ -690,16 +737,24 @@ const PopoverContent: React.FC<{
                   />
                 )}
 
-                {route.name === "devices" && <MyDevicesView state={state} onStateUpdated={setState} />}
+                {route.name === "devices" && <MyDevicesView state={state} onStateUpdated={onStateUpdated} />}
 
-                {(route.name === "settings" || route.name === "sync") && (
+                {(route.name === "settings" || route.name === "sync" || route.name === "shortcuts") && (
                   <SettingsModal
                     key={route.name}
                     state={state}
-                    page={route.name === "sync" ? "sync" : "general"}
+                    page={
+                      route.name === "sync"
+                        ? "sync"
+                        : route.name === "shortcuts"
+                        ? "shortcuts"
+                        : "general"
+                    }
+                    active={popoverVisible}
                     onOpenSync={() => push({ name: "sync" })}
                     onOpenDevices={() => push({ name: "devices" })}
-                    onStateUpdated={setState}
+                    onOpenShortcuts={() => push({ name: "shortcuts" })}
+                    onStateUpdated={onStateUpdated}
                     onDirtyChange={setDirty}
                   />
                 )}

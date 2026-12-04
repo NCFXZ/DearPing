@@ -8,6 +8,7 @@ if (process.platform !== "darwin") throw new Error("Run the native host checks o
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const executable = resolve(root, "macos/src-tauri/target/debug/DearPing");
 if (!existsSync(executable)) throw new Error("Build the macOS debug host first.");
+const { version } = JSON.parse(readFileSync(resolve(root, "macos/src-tauri/tauri.conf.json"), "utf8"));
 const output = process.env.DEARPING_HOST_OUTPUT_DIR
   ? resolve(process.env.DEARPING_HOST_OUTPUT_DIR) : resolve(root, "release-artifacts/macos-flow-review");
 const requested = process.argv.slice(2);
@@ -28,7 +29,7 @@ for (const [name, shape, camera] of [["notch", "auto"], ["plain", "plain"], ["ca
   }
   const report = JSON.parse(readFileSync(resolve(directory, "native-host.json"), "utf8"));
   if (report.layout?.shape !== name) throw new Error(`${name}: selected screen reported ${report.layout?.shape}; the automatic notch case requires a screen with a real camera safe area`);
-  if (report.state?.version !== "1.1.0") throw new Error(`${name}: stale host version`);
+  if (report.state?.version !== version) throw new Error(`${name}: expected host version ${version}, got ${report.state?.version}`);
   if (!report.mouse_leave_keeps_expanded || !report.dnd_menu_indicator?.restored) throw new Error(`${name}: incomplete input/menu verification`);
   if (!existsSync(resolve(directory, "full-flow.mp4")) || !report.full_colour_recording?.opaque_background) throw new Error(`${name}: full-colour recording missing`);
   if (name === "notch" && (!(report.local_capture_keeps_same_popup?.frames > 0)

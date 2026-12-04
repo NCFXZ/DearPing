@@ -193,9 +193,17 @@ pub trait PlatformAdapter: Send + Sync {
     fn set_popover_visibility_handler(&self, _handler: std::sync::Arc<dyn Fn(bool) + Send + Sync>) {}
     /// Match native input to the visible shell/menu, leaving other windows usable.
     fn set_popup_input_region(&self, _region: &PopupInputRegion) {}
+    /// Temporarily allow the popup window to accept keyboard focus (e.g. inline reply input).
+    fn set_popup_focusable(&self, _focusable: bool) {}
     /// System termination requests can bypass a runtime's programmatic exit event.
     /// Adapters intercept only their own application and request the shared quit flow.
     fn set_system_quit_handler(&self, _handler: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
+    /// Finish a pending native termination request, if this is a system-initiated quit.
+    fn complete_system_quit(&self) -> bool { false }
+
+    /// Show a startup error when local data cannot be opened safely.
+    fn report_startup_error(&self, _message: &str) {}
 
     /// Requests a visual collapse only. Adapters must not acknowledge or snooze a notification.
     fn set_popup_collapse_handler(&self, _handler: std::sync::Arc<dyn Fn() + Send + Sync>) {}
@@ -246,6 +254,18 @@ pub trait PlatformAdapter: Send + Sync {
 
     /// Bare development executables may lack the application identity required by the OS.
     fn supports_autostart(&self) -> bool { true }
+
+    /// Whether this platform adapter registers a system-wide quick-send hotkey.
+    fn supports_global_shortcut(&self) -> bool { false }
+
+    /// Registers (or unregisters when `None`) the global quick-send shortcut.
+    fn set_quick_send_shortcut(&self, _shortcut: Option<&crate::shortcut::ParsedShortcut>) -> Result<(), String> { Ok(()) }
+
+    /// Temporarily releases the global hotkey so the shortcut recorder can receive it.
+    fn suspend_quick_send_shortcut(&self) {}
+
+    /// Installs the callback invoked when the global quick-send hotkey is pressed.
+    fn set_quick_send_shortcut_handler(&self, _handler: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
     /// Reads whether launch-at-login is currently enabled on this OS.
     fn is_autostart_enabled(&self) -> bool;

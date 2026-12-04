@@ -23,6 +23,8 @@ impl Broker {
     #[allow(dead_code)]
     pub fn disconnect_on_next_publish(&self,topic:String) { self._state.lock().unwrap().disconnect_publications.insert(topic); }
     #[allow(dead_code)]
+    pub fn cancel_disconnect_on_publish(&self, topic: &str) { self._state.lock().unwrap().disconnect_publications.remove(topic); }
+    #[allow(dead_code)]
     pub fn pause_device(&self,device:&str) {
         let prefix=format!("dp-{}-",device.chars().take(12).collect::<String>());
         let mut state=self._state.lock().unwrap();state.blocked.insert(prefix.clone());

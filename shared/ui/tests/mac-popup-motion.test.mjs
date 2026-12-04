@@ -338,3 +338,27 @@ test("compact smooth reveal and wing shift preserve strict zero overlap and zero
   assert.equal(macPopupCompactWingShift(1, 10), 0);
   assert.equal(macPopupCompactWingShift(1.1, 10), 0);
 });
+
+test("downward reply drawer extension fits cleanly inside the 520x308 canvas across plain, notch, and capsule", () => {
+  const cases = [
+    { shape: "plain", top_inset: 0, camera_width: 0, camera_height: 0, camera_top: 0 },
+    { shape: "notch", top_inset: 48, camera_width: 185, camera_height: 38, camera_top: 0 },
+    { shape: "capsule", top_inset: 48, camera_width: 112, camera_height: 36, camera_top: 10 },
+  ];
+  for (const cfg of cases) {
+    const layout = normalizePopupLayout(cfg);
+    const wings = cameraWingLayout(layout, 520, metrics, { left: 82, right: 72 });
+    const baseContentH = 148;
+    const replyDrawerH = 75;
+    const base = macPopupFrames(layout, { w: 230, h: 32, r: cfg.shape === "capsule" ? 16 : 14 }, wings, metrics, 520, 448, baseContentH, 12, 30);
+    const extended = macPopupFrames(layout, { w: 230, h: 32, r: cfg.shape === "capsule" ? 16 : 14 }, wings, metrics, 520, 448, baseContentH + replyDrawerH, 12, 30);
+    // Top and horizontal bounds remain anchored; only height extends downward.
+    assert.equal(extended.open.top, base.open.top, `${cfg.shape}: top must remain anchored`);
+    assert.equal(extended.open.left, base.open.left, `${cfg.shape}: left must remain anchored`);
+    assert.equal(extended.open.width, 448);
+    assert.equal(extended.open.height, base.open.height + replyDrawerH);
+    assert.ok(extended.open.left >= 19, `${cfg.shape}: left margin must clear top concave ear`);
+    assert.ok(extended.open.left + extended.open.width <= 520 - 19, `${cfg.shape}: right margin must clear top concave ear`);
+    assert.ok(extended.open.top + extended.open.height <= 308 - 20, `${cfg.shape}: bottom must leave shadow margin inside 308px canvas`);
+  }
+});

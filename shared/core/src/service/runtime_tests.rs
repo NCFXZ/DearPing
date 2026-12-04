@@ -21,7 +21,7 @@ impl RuntimeFixture {
 
     fn ping(&self, content: &str) {
         self.service.send_instant_ping(SendInstantPingInput {
-            content: content.into(), target_contact_id: "self".into(),
+            content: content.into(), target_contact_id: "self".into(), ..Default::default()
         }).unwrap();
     }
 }

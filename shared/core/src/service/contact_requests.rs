@@ -108,7 +108,7 @@ fn request_notice(req: &StoredContactRequest, auto_expand: bool) -> PopupPayload
         avatar_id: req.sender_avatar_id.clone(), custom_avatar_url: req.sender_custom_avatar_url.clone(),
         sender_name: req.sender_name.clone(), created_at_ms: req.received_at_ms, is_snooze_followup: false,
         origin_contact_id: None, auto_expand, is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false,
-        relation: Some(req.relation.clone()) }
+        relation: Some(req.relation.clone()), reply_to_message: None }
 }
 
 fn close_request_notice(inner: &mut InnerState, request_id: &str, now_ms: i64) -> (bool, Option<PopupPayload>) {
@@ -225,7 +225,7 @@ impl DearPingService {
                 c.pairing_secret = req.pairing_secret.clone(); c.avatar_synced = false;
                 (c.id.clone(), true)
             } else {
-                let id = uuid::Uuid::new_v4().to_string();
+                let id = format!("friend-{}", req.id);
                 guard.persisted.contacts.push(Contact { id: id.clone(), name: req.sender_name.clone(),
                     name_is_remark: false, peer_nickname: None, relation: req.relation.clone(),
                     avatar_id: req.sender_avatar_id.clone(), custom_avatar_url: req.sender_custom_avatar_url.clone(), pairing_secret: req.pairing_secret.clone(),
@@ -359,6 +359,6 @@ pub(super) fn mark_request_accepted(inner: &mut InnerState, contact_id: &str, pe
         header_label: "好友请求".into(), message: format!("{name} 已同意你的请求"), avatar_id: avatar_id.to_string(),
         custom_avatar_url: custom_avatar_url.clone(), sender_name: name, created_at_ms: now_ms, is_snooze_followup: false,
         origin_contact_id: Some(contact_id.to_string()), auto_expand: inner.persisted.preferences.auto_expand_popup,
-        is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: Some(contact.relation.clone()) };
+        is_preview: false, is_default_preview: false, queued_remaining: 0, is_daily_reminder: false, relation: Some(contact.relation.clone()), reply_to_message: None };
     Some((notice, pending))
 }

@@ -20,6 +20,7 @@ interface SelectDropdownProps<T extends string = string> {
   align?: "left" | "right";
   minMenuWidth?: number;
   ariaLabel?: string;
+  unavailableLabel?: string;
   className?: string;
 }
 
@@ -39,6 +40,7 @@ export function SelectDropdown<T extends string = string>({
   align = "left",
   minMenuWidth,
   ariaLabel,
+  unavailableLabel,
   className = "",
 }: SelectDropdownProps<T>): React.ReactElement {
   const [open, setOpen] = useState(false);
@@ -48,7 +50,8 @@ export function SelectDropdown<T extends string = string>({
   const hasFocusedOpenRef = useRef(false);
   const menuPresence = usePresence(open);
 
-  const selected = options.find((o) => o.value === value) ?? options[0];
+  const selected: SelectOption<T> | undefined = options.find((o) => o.value === value) ??
+    (unavailableLabel ? { value, label: unavailableLabel, title: unavailableLabel } : options[0]);
 
   const computePlacement = () => {
     const trigger = triggerRef.current;

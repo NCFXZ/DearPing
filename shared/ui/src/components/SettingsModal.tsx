@@ -12,16 +12,26 @@ import { IconChevronDown, IconChevronRight, IconMoon } from "./Icons";
 import { SelectDropdown } from "./SelectDropdown";
 import { UpdateActionButton } from "./UpdateActionButton";
 import { usePresence } from "../utils/motion";
-import { createPreferenceQueue } from "../utils/preferenceQueue";
+import { createCoalescingToggleQueue, createPreferenceQueue } from "../utils/preferenceQueue";
+import {
+  captureShortcutEvent,
+  DEFAULT_QUICK_SEND_SHORTCUT,
+  formatModifierParts,
+  formatShortcutCompact,
+  formatShortcutParts,
+  isMacPlatform,
+} from "../utils/shortcut";
 
-/** 「设置」二级页（通用）与其三级页「加密通道」 */
-export type SettingsPage = "general" | "sync";
+/** 「设置」二级页（通用）与其三级页「加密通道」「快捷键」 */
+export type SettingsPage = "general" | "sync" | "shortcuts";
 
 interface SettingsModalProps {
   state: AppStateSnapshot;
   page: SettingsPage;
+  active?: boolean;
   onOpenSync: () => void;
   onOpenDevices: () => void;
+  onOpenShortcuts: () => void;
   onStateUpdated: (next: AppStateSnapshot) => void;
   /** 加密通道表单是否有未保存修改（由顶栏返回 / Esc 做二次确认） */
   onDirtyChange?: (dirty: boolean) => void;
@@ -36,26 +46,42 @@ const DEFAULT_SYNC: SyncSettings = {
   password: null,
 };
 
+// A route remount must queue its first recording change after the previous cleanup.
+let shortcutCommands = Promise.resolve();
+function enqueueShortcutCommand<T>(run: () => Promise<T>): Promise<T> {
+  const command = shortcutCommands.then(run);
+  shortcutCommands = command.then(() => {}, () => {});
+  return command;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   state,
   page,
+  active = true,
   onOpenSync,
   onOpenDevices,
+  onOpenShortcuts,
   onStateUpdated,
   onDirtyChange,
 }) => {
   const { lang, t, localizeError } = useI18n();
   const autostartUnsupported = document.documentElement.dataset.autostartSupported === "unsupported";
   const screenShareSuppressionUnsupported = document.documentElement.dataset.screenShareSuppression === "unsupported";
+  const globalShortcutUnsupported = document.documentElement.dataset.globalShortcutSupported === "unsupported";
+  const macPlatform = isMacPlatform();
   const preferenceQueue = useMemo(() => createPreferenceQueue(state.preferences, api.patchPreferences), []);
   useLayoutEffect(() => { preferenceQueue.observe(state.preferences); }, [state.preferences, preferenceQueue]);
   const [optimisticPrefs, setOptimisticPrefs] = useState<Partial<AppPreferences>>({});
   const optimisticTokensRef = useRef<Partial<Record<keyof AppPreferences, number>>>({});
   const nextOptimisticTokenRef = useRef(0);
   const [optimisticAutostart, setOptimisticAutostart] = useState<boolean | null>(null);
-  const autostartTokenRef = useRef(0);
   const prefs: AppPreferences = { ...state.preferences, ...optimisticPrefs };
   const autostartEnabled = optimisticAutostart ?? state.autostart_enabled;
+  const autostartMountedRef = useRef(true);
+  useEffect(() => {
+    autostartMountedRef.current = true;
+    return () => { autostartMountedRef.current = false; };
+  }, []);
 
   const themeOptions = useMemo<{ value: ThemeMode; label: string }[]>(
     () => [
@@ -72,8 +98,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     String(state.sync_settings.broker_port)
   );
   const [showAuthFields, setShowAuthFields] = useState(
-    Boolean(state.sync_settings.username)
+    Boolean(state.sync_settings.username || state.sync_settings.password)
   );
+  const [syncBaseline, setSyncBaseline] = useState(state.sync_settings);
+  const [syncLoaded, setSyncLoaded] = useState(false);
+  const [savingSync, setSavingSync] = useState(false);
+  const syncWritePending = useRef(false);
+  const syncEditRevision = useRef(0);
+  const editedSyncFields = useRef(new Set<keyof SyncSettings>());
+  const authToggled = useRef(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const feedbackTimerRef = useRef<number | undefined>(undefined);
   const mountedRef = useRef(false);
@@ -83,9 +116,145 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const feedbackToast = usePresence(feedback);
   const authFields = usePresence(showAuthFields);
 
+  const editSyncField = <K extends keyof SyncSettings>(key: K, value: SyncSettings[K]) => {
+    syncEditRevision.current++;
+    editedSyncFields.current.add(key);
+    setSyncForm(current => ({ ...current, [key]: value }));
+  };
+
+  // Shortcuts 3rd-level page recorder state
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
+  const [heldModifiers, setHeldModifiers] = useState<string[]>([]);
+  const [shortcutSaving, setShortcutSaving] = useState(false);
+  const [shortcutError, setShortcutError] = useState<string | null>(null);
+  const [shortcutRegistrationError, setShortcutRegistrationError] = useState<string | null>(null);
+  const shortcutPillRef = useRef<HTMLButtonElement>(null);
+  const shortcutPageActive = page === "shortcuts" && active && !globalShortcutUnsupported;
+
+  const currentShortcut = prefs.quick_send_shortcut ?? DEFAULT_QUICK_SEND_SHORTCUT;
+  const shortcutParts = useMemo(
+    () => formatShortcutParts(currentShortcut, macPlatform),
+    [currentShortcut, macPlatform]
+  );
+  const shortcutCompact = useMemo(
+    () => formatShortcutCompact(currentShortcut, macPlatform),
+    [currentShortcut, macPlatform]
+  );
+  const defaultShortcutCompact = useMemo(
+    () => formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, macPlatform),
+    [macPlatform]
+  );
+
+  const commitShortcutRef = useRef<(nextCanonical: string) => Promise<void>>(async () => {});
+  commitShortcutRef.current = async (nextCanonical: string) => {
+    setShortcutSaving(true);
+    setShortcutError(null);
+    try {
+      const next = await enqueueShortcutCommand(() => preferenceQueue.save({ quick_send_shortcut: nextCanonical }));
+      if (!autostartMountedRef.current) return;
+      onStateUpdated(next);
+      showFeedback(nextCanonical ? t.shortcuts.saved : t.shortcuts.cleared);
+    } catch (err) {
+      if (!autostartMountedRef.current) return;
+      setShortcutError(localizeError(err, t.feedbackPrefsFailed));
+    } finally {
+      if (autostartMountedRef.current) setShortcutSaving(false);
+    }
+  };
+
   useEffect(() => {
-    setPortInput(String(state.sync_settings.broker_port));
-  }, [state.sync_settings.broker_port]);
+    if (!shortcutPageActive) {
+      setRecordingShortcut(false);
+      setHeldModifiers([]);
+      setShortcutError(null);
+      setShortcutRegistrationError(null);
+    }
+  }, [shortcutPageActive]);
+
+  useEffect(() => {
+    if (!shortcutPageActive) return;
+    return () => { void enqueueShortcutCommand(() => api.setShortcutRecording(false)).catch(() => {}); };
+  }, [shortcutPageActive]);
+
+  useEffect(() => {
+    if (!shortcutPageActive || shortcutSaving) return;
+    let current = true;
+    void enqueueShortcutCommand(() => api.setShortcutRecording(recordingShortcut)).then(
+      () => { if (current) setShortcutRegistrationError(null); },
+      (err) => { if (current) setShortcutRegistrationError(localizeError(err, t.feedbackPrefsFailed)); }
+    );
+    return () => { current = false; };
+  }, [shortcutPageActive, shortcutSaving, recordingShortcut, localizeError, t.feedbackPrefsFailed]);
+
+  useEffect(() => {
+    if (!shortcutPageActive || !recordingShortcut) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const result = captureShortcutEvent(e, macPlatform);
+      if (result.kind === "cancel") {
+        setRecordingShortcut(false);
+        setHeldModifiers([]);
+        setShortcutError(null);
+        return;
+      }
+      if (result.kind === "clear") {
+        setRecordingShortcut(false);
+        setHeldModifiers([]);
+        void commitShortcutRef.current("");
+        return;
+      }
+      if (result.kind === "modifier-only") {
+        setHeldModifiers(result.parts);
+        setShortcutError(null);
+        return;
+      }
+      if (result.kind === "invalid") {
+        setShortcutError(t.shortcuts.needModifier);
+        return;
+      }
+      if (result.kind === "unsupported-keypad") {
+        setShortcutError(t.shortcuts.keypadUnsupported);
+        return;
+      }
+      setRecordingShortcut(false);
+      setHeldModifiers([]);
+      void commitShortcutRef.current(result.canonical);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      setHeldModifiers(
+        formatModifierParts(
+          { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, meta: e.metaKey },
+          macPlatform
+        )
+      );
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (shortcutPillRef.current?.contains(e.target as Node)) return;
+      setRecordingShortcut(false);
+      setHeldModifiers([]);
+      setShortcutError(null);
+    };
+
+    const onBlur = () => {
+      setRecordingShortcut(false);
+      setHeldModifiers([]);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    document.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      document.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [shortcutPageActive, recordingShortcut, macPlatform, t.shortcuts]);
 
   const showFeedback = (msg: string) => {
     window.clearTimeout(feedbackTimerRef.current);
@@ -102,16 +271,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     page === "sync" &&
     (!portValid ||
       JSON.stringify({ ...syncForm, broker_port: parsedPort }) !==
-        JSON.stringify(state.sync_settings));
+        JSON.stringify(syncBaseline));
   useEffect(() => {
     onDirtyChange?.(syncDirty);
   }, [syncDirty, onDirtyChange]);
 
+  const syncLoadFeedback = useRef({ showFeedback, localizeError, fallback: t.feedbackSaveFailed });
+  syncLoadFeedback.current = { showFeedback, localizeError, fallback: t.feedbackSaveFailed };
+  useEffect(() => {
+    if (page !== "sync") return;
+    let current = true;
+    // Broadcasts have no transport credentials. Read them from the main-only API.
+    void api.getSyncSettings().then(
+      loaded => {
+        if (!current) return;
+        const edited = editedSyncFields.current;
+        setSyncBaseline(loaded);
+        setSyncForm(draft => {
+          const retainedFields = Array.from(edited, key => [key, draft[key]]);
+          return { ...loaded, ...Object.fromEntries(retainedFields) };
+        });
+        if (!edited.has("broker_port")) setPortInput(String(loaded.broker_port));
+        if (!authToggled.current) setShowAuthFields(Boolean(loaded.username || loaded.password));
+        setSyncLoaded(true);
+      },
+      err => {
+        if (!current) return;
+        const { showFeedback, localizeError, fallback } = syncLoadFeedback.current;
+        showFeedback(localizeError(err, fallback));
+      },
+    );
+    return () => { current = false; };
+  }, [page]);
+
   const handleSaveSync = async () => {
+    if (syncWritePending.current || !syncLoaded) return;
     if (!portValid) {
       showFeedback(t.feedbackSaveFailed);
       return;
     }
+    syncWritePending.current = true;
+    setSavingSync(true);
+    const startedAt = syncEditRevision.current;
     try {
       const cleaned: SyncSettings = {
         ...syncForm,
@@ -122,35 +323,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       };
       const next = await api.updateSyncSettings(cleaned);
       onStateUpdated(next);
-      setSyncForm(next.sync_settings);
-      setPortInput(String(next.sync_settings.broker_port));
+      setSyncBaseline(next.sync_settings);
+      if (syncEditRevision.current === startedAt) {
+        setSyncForm(next.sync_settings);
+        setPortInput(String(next.sync_settings.broker_port));
+      }
       showFeedback(t.feedbackSyncSaved);
     } catch (err) {
       showFeedback(localizeError(err, t.feedbackSaveFailed));
+    } finally {
+      syncWritePending.current = false;
+      setSavingSync(false);
     }
   };
 
   const handleResetDefaultSync = () => {
+    syncEditRevision.current++;
+    editedSyncFields.current = new Set(Object.keys(DEFAULT_SYNC) as (keyof SyncSettings)[]);
+    authToggled.current = true;
     setSyncForm(DEFAULT_SYNC);
     setPortInput(String(DEFAULT_SYNC.broker_port));
     setShowAuthFields(false);
   };
 
-  const handleToggleAutostart = async () => {
+  const autostartHooksRef = useRef({
+    onStateUpdated,
+    showFeedback,
+    localizeError,
+    autostartFailedMsg: t.feedbackAutostartFailed,
+  });
+  autostartHooksRef.current = {
+    onStateUpdated,
+    showFeedback,
+    localizeError,
+    autostartFailedMsg: t.feedbackAutostartFailed,
+  };
+
+  const autostartQueue = useMemo(
+    () =>
+      createCoalescingToggleQueue(api.setAutostartEnabled, {
+        onSuccess(next, _applied, hasPending) {
+          if (!autostartMountedRef.current) return;
+          if (!hasPending) {
+            autostartHooksRef.current.onStateUpdated(next);
+            setOptimisticAutostart(null);
+          }
+        },
+        onError(err, hasPending) {
+          if (!autostartMountedRef.current) return;
+          if (!hasPending) {
+            autostartHooksRef.current.showFeedback(
+              autostartHooksRef.current.localizeError(err, autostartHooksRef.current.autostartFailedMsg)
+            );
+            setOptimisticAutostart(null);
+          }
+        },
+      }),
+    []
+  );
+
+  const handleToggleAutostart = () => {
     if (autostartUnsupported) return;
     const nextValue = !autostartEnabled;
-    const token = ++autostartTokenRef.current;
     setOptimisticAutostart(nextValue);
-    try {
-      const next = await api.setAutostartEnabled(nextValue);
-      onStateUpdated(next);
-    } catch (err) {
-      showFeedback(localizeError(err, t.feedbackAutostartFailed));
-    } finally {
-      if (autostartTokenRef.current === token) {
-        setOptimisticAutostart(null);
-      }
-    }
+    autostartQueue.toggle(nextValue);
   };
 
   const handleUpdatePreferences = async (patch: Partial<AppPreferences>) => {
@@ -207,8 +443,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const syncStatusLabel =
     state.sync_status.state === "connected"
       ? t.syncLong.connected(state.sync_status.paired_rooms)
-      : state.sync_status.state === "error"
-      ? t.syncLong.error(state.sync_status.last_error)
       : t.syncLong[state.sync_status.state];
 
   const upd = state.update_status;
@@ -235,6 +469,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button type="button" className="dp-utility-row" onClick={onOpenDevices}>
                   <span>{t.myDevices.title}</span>
                   <IconChevronRight size={14} className="dp-utility-arrow" />
+                </button>
+                <div className="dp-utility-divider" />
+                <button type="button" className="dp-utility-row" onClick={onOpenShortcuts}>
+                  <span>{t.shortcuts.title}</span>
+                  <span className="dp-utility-trailing">
+                    <IconChevronRight size={14} className="dp-utility-arrow" />
+                  </span>
                 </button>
                 <div className="dp-utility-divider" />
                 <div className="dp-setting-row-static">
@@ -496,6 +737,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
+        {page === "shortcuts" && (
+          <div className="dp-settings-section">
+            <div className="dp-settings-utility-card">
+              <div className="dp-setting-row-static">
+                <span className="dp-switch-label">{t.shortcuts.quickSendLabel}</span>
+                <button
+                  ref={shortcutPillRef}
+                  type="button"
+                  className={`dp-shortcut-pill${recordingShortcut ? " is-recording" : ""}${
+                    !recordingShortcut && shortcutParts.length === 0 ? " is-empty" : ""
+                  }`}
+                  aria-label={t.shortcuts.recordAria(shortcutCompact)}
+                  aria-pressed={recordingShortcut}
+                  disabled={shortcutSaving || globalShortcutUnsupported}
+                  onClick={() => {
+                    if (shortcutSaving || globalShortcutUnsupported) return;
+                    setShortcutError(null);
+                    setHeldModifiers([]);
+                    setRecordingShortcut((prev) => !prev);
+                  }}
+                >
+                  {recordingShortcut ? (
+                    heldModifiers.length > 0 ? (
+                      <>
+                        {heldModifiers.map((part) => (
+                          <span key={part} className="dp-shortcut-key">
+                            {part}
+                          </span>
+                        ))}
+                        <span className="dp-shortcut-key">…</span>
+                      </>
+                    ) : (
+                      <span className="dp-shortcut-prompt">{t.shortcuts.pressKeys}</span>
+                    )
+                  ) : shortcutParts.length > 0 ? (
+                    shortcutParts.map((part, idx) => (
+                      <span key={`${part}-${idx}`} className="dp-shortcut-key">
+                        {part}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="dp-shortcut-prompt">{t.shortcuts.notSet}</span>
+                  )}
+                </button>
+              </div>
+              {globalShortcutUnsupported && (
+                <div className="dp-setting-row-static dp-setting-row-note">
+                  <span className="dp-helper-text" role="note">
+                    {t.shortcuts.unsupported}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {(shortcutError || shortcutRegistrationError) && (
+              <div className="dp-error-msg" role="alert">
+                {shortcutError ?? shortcutRegistrationError}
+              </div>
+            )}
+
+            <p className="dp-shortcut-hint">{t.shortcuts.quickSendHint}</p>
+
+            {!globalShortcutUnsupported && (
+              <div className="dp-shortcut-actions">
+                {currentShortcut && (
+                  <button
+                    type="button"
+                    className="dp-text-btn"
+                    disabled={shortcutSaving}
+                    onClick={() => {
+                      setRecordingShortcut(false);
+                      void commitShortcutRef.current("");
+                    }}
+                  >
+                    {t.shortcuts.clearShortcut}
+                  </button>
+                )}
+                {currentShortcut !== DEFAULT_QUICK_SEND_SHORTCUT && (
+                  <button
+                    type="button"
+                    className="dp-text-btn dp-text-btn-trailing"
+                    disabled={shortcutSaving}
+                    onClick={() => {
+                      setRecordingShortcut(false);
+                      void commitShortcutRef.current(DEFAULT_QUICK_SEND_SHORTCUT);
+                    }}
+                    title={defaultShortcutCompact}
+                  >
+                    {t.shortcuts.resetDefault}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {page === "sync" && (
           <div className="dp-settings-section">
             <div className={`dp-sync-pill state-${state.sync_status.state}`}>
@@ -505,9 +842,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div
               className="dp-switch-row"
-              onClick={() =>
-                setSyncForm((prev) => ({ ...prev, enabled: !prev.enabled }))
-              }
+              onClick={() => editSyncField("enabled", !syncForm.enabled)}
             >
               <span>{t.enableE2eeSync}</span>
               <button
@@ -518,7 +853,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className={`dp-ios-switch ${syncForm.enabled ? "on" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setSyncForm((prev) => ({ ...prev, enabled: !prev.enabled }));
+                  editSyncField("enabled", !syncForm.enabled);
                 }}
               >
                 <span className="dp-ios-switch-thumb" />
@@ -541,12 +876,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   id="dp-sync-host"
                   className="dp-text-input dp-mono"
                   value={syncForm.broker_host}
-                  onChange={(e) =>
-                    setSyncForm((prev) => ({
-                      ...prev,
-                      broker_host: e.target.value,
-                    }))
-                  }
+                  onChange={(e) => editSyncField("broker_host", e.target.value)}
                   placeholder="broker.emqx.io"
                 />
                 <label className="dp-sr-only" htmlFor="dp-sync-port">
@@ -561,18 +891,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   placeholder="8883"
                   aria-invalid={!portValid || undefined}
                   value={portInput}
-                  onChange={(e) =>
-                    setPortInput(e.target.value.replace(/\D/g, "").slice(0, 5))
-                  }
+                  onChange={(e) => {
+                    syncEditRevision.current++;
+                    editedSyncFields.current.add("broker_port");
+                    setPortInput(e.target.value.replace(/\D/g, "").slice(0, 5));
+                  }}
                 />
               </div>
             </div>
 
             <div
               className="dp-switch-row"
-              onClick={() =>
-                setSyncForm((prev) => ({ ...prev, use_tls: !prev.use_tls }))
-              }
+              onClick={() => editSyncField("use_tls", !syncForm.use_tls)}
             >
               <span>{t.useTlsLabel}</span>
               <button
@@ -583,7 +913,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className={`dp-ios-switch ${syncForm.use_tls ? "on" : ""}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setSyncForm((prev) => ({ ...prev, use_tls: !prev.use_tls }));
+                  editSyncField("use_tls", !syncForm.use_tls);
                 }}
               >
                 <span className="dp-ios-switch-thumb" />
@@ -593,7 +923,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <button
               type="button"
               className="dp-text-btn dp-text-btn-leading dp-align-left"
-              onClick={() => setShowAuthFields((v) => !v)}
+              onClick={() => {
+                authToggled.current = true;
+                setShowAuthFields((v) => !v);
+              }}
               aria-expanded={showAuthFields}
             >
               <span>{showAuthFields ? t.collapseAuth : t.expandAuth}</span>
@@ -618,12 +951,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="dp-text-input dp-mono"
                     placeholder={t.usernamePlaceholder}
                     value={syncForm.username ?? ""}
-                    onChange={(e) =>
-                      setSyncForm((prev) => ({
-                        ...prev,
-                        username: e.target.value || null,
-                      }))
-                    }
+                    onChange={(e) => editSyncField("username", e.target.value || null)}
                   />
                   <label className="dp-sr-only" htmlFor="dp-sync-password">
                     {t.passwordPlaceholder}
@@ -634,12 +962,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="password"
                     placeholder={t.passwordPlaceholder}
                     value={syncForm.password ?? ""}
-                    onChange={(e) =>
-                      setSyncForm((prev) => ({
-                        ...prev,
-                        password: e.target.value || null,
-                      }))
-                    }
+                    onChange={(e) => editSyncField("password", e.target.value || null)}
                   />
                 </div>
               </Collapse>
@@ -653,7 +976,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             className="dp-primary-btn"
-            disabled={!portValid}
+            disabled={!portValid || !syncLoaded || savingSync}
             onClick={() => void handleSaveSync()}
           >
             {t.saveAndReconnect}

@@ -2,7 +2,7 @@ use dearping_core::platform::{
     PlatformAdapter, PopupInputRegion, PopupLayout, PopupPrivacyState, PopupShape, SystemAppearance, TrayRect, WindowBackdrop,
     WindowPosition,
 };
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::fmt;
 use std::io;
@@ -23,6 +23,8 @@ type SystemQuitHandler = Arc<dyn Fn() + Send + Sync>;
 static SYSTEM_QUIT_HANDLER: OnceLock<Mutex<Option<SystemQuitHandler>>> = OnceLock::new();
 type PopoverVisibilityHandler = Arc<dyn Fn(bool) + Send + Sync>;
 static POPOVER_VISIBILITY_HANDLER: OnceLock<Mutex<Option<PopoverVisibilityHandler>>> = OnceLock::new();
+type QuickSendShortcutHandler = Arc<dyn Fn() + Send + Sync>;
+static QUICK_SEND_SHORTCUT_HANDLER: OnceLock<Mutex<Option<QuickSendShortcutHandler>>> = OnceLock::new();
 
 extern "C" fn system_quit_callback() {
     let callback = SYSTEM_QUIT_HANDLER.get()
@@ -82,6 +84,16 @@ extern "C" fn popover_visibility_callback(visible: c_int) {
     if let Some(callback) = callback {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(visible != 0))).is_err() {
             eprintln!("DearPing popover visibility callback panicked");
+        }
+    }
+}
+
+extern "C" fn quick_send_shortcut_callback() {
+    let callback = QUICK_SEND_SHORTCUT_HANDLER.get()
+        .and_then(|slot| slot.lock().ok().and_then(|handler| handler.clone()));
+    if let Some(callback) = callback {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback())).is_err() {
+            eprintln!("DearPing quick send shortcut callback panicked");
         }
     }
 }
@@ -154,7 +166,10 @@ const DND_DARK_RGB: u32 = css_rgb(UI_STYLES, b":root[data-theme=\"dark\"] {", b"
 
 extern "C" {
     fn dp_set_system_quit_callback(callback: Option<extern "C" fn()>);
+    fn dp_complete_system_quit() -> c_int;
+    fn dp_report_startup_error(message: *const c_char);
     fn dp_set_popup_input_region(frame: *const f64, frame_count: usize, menu: *const f64, menu_count: usize);
+    fn dp_set_popup_focusable(focusable: i32);
     fn dp_configure_popup(raw: usize) -> i32;
     fn dp_position_popup(raw: usize, requested_shape: i32) -> i32;
     fn dp_show_popup(raw: usize) -> i32;
@@ -184,22 +199,28 @@ extern "C" {
     fn dp_autostart_enabled() -> i32;
     fn dp_autostart_supported() -> i32;
     fn dp_set_autostart(enabled: i32, error_out: *mut c_char, capacity: usize) -> i32;
+    fn dp_set_quick_send_shortcut_callback(callback: Option<extern "C" fn()>);
+    fn dp_set_quick_send_shortcut(enabled: i32, mod_bits: u32, key_name: *const c_char) -> i32;
+    fn dp_suspend_quick_send_shortcut();
 }
 
 pub struct MacosPlatformAdapter {
     data_dir: PathBuf,
+    // Service Management is keyed to the app bundle, independent of its profile.
+    allows_system_autostart: bool,
     shape_override: Option<PopupShape>,
     test_camera: Option<NativeCameraGeometry>,
 }
 
 impl MacosPlatformAdapter {
     pub fn new() -> Self {
-        let data_dir = if let Some(path) = std::env::var_os("DEARPING_DATA_DIR") {
+        let (data_dir, allows_system_autostart) = if let Some(path) = std::env::var_os("DEARPING_DATA_DIR") {
             let path = PathBuf::from(path);
             assert!(path.is_absolute(), "DEARPING_DATA_DIR must be an absolute path; refusing to use real user data as a fallback");
-            path
+            let is_default = same_profile_path(&path, &default_app_data_dir());
+            (path, is_default)
         } else {
-            default_app_data_dir()
+            (default_app_data_dir(), true)
         };
         let shape_override = display_shape_override(std::env::var("DEARPING_DISPLAY_SHAPE").ok().as_deref());
         let fixture_value = match std::env::var("DEARPING_TEST_CAMERA") {
@@ -208,7 +229,7 @@ impl MacosPlatformAdapter {
             Err(std::env::VarError::NotUnicode(_)) => panic!("Invalid DEARPING_TEST_CAMERA: width,height,top must be UTF-8 text"),
         };
         #[cfg(debug_assertions)]
-        let isolated_profile = fixture_value.is_some() && !same_profile_path(&data_dir, &default_app_data_dir());
+        let isolated_profile = !allows_system_autostart;
         #[cfg(not(debug_assertions))]
         let isolated_profile = false;
         let test_camera = resolve_test_camera(
@@ -216,6 +237,7 @@ impl MacosPlatformAdapter {
         ).unwrap_or_else(|error| panic!("{error}"));
         Self {
             data_dir,
+            allows_system_autostart,
             shape_override,
             test_camera,
         }
@@ -275,7 +297,6 @@ fn default_app_data_dir() -> PathBuf {
     PathBuf::from(path)
 }
 
-#[cfg(any(debug_assertions, test))]
 fn same_profile_path(left: &Path, right: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     if let (Ok(left), Ok(right)) = (left.metadata(), right.metadata()) {
@@ -383,6 +404,11 @@ fn native_string(buffer: &[c_char]) -> String {
 impl PlatformAdapter for MacosPlatformAdapter {
     fn platform_name(&self) -> &'static str { "macos" }
     fn app_data_dir(&self) -> PathBuf { self.data_dir.clone() }
+    fn report_startup_error(&self, message: &str) {
+        if let Ok(message) = CString::new(message) {
+            unsafe { dp_report_startup_error(message.as_ptr()) };
+        }
+    }
 
     fn compute_popover_position(
         &self, tray: Option<TrayRect>, width: u32, height: u32,
@@ -421,11 +447,15 @@ impl PlatformAdapter for MacosPlatformAdapter {
         unsafe { dp_set_popup_input_region(frame.as_ref().map_or(std::ptr::null(),|v|v.as_ptr()),frame.as_ref().map_or(0,|v|v.len()),
             menu.as_ref().map_or(std::ptr::null(),|v|v.as_ptr()),menu.as_ref().map_or(0,|v|v.len())); }
     }
+    fn set_popup_focusable(&self, focusable: bool) {
+        unsafe { dp_set_popup_focusable(i32::from(focusable)); }
+    }
     fn set_system_quit_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
         let slot = SYSTEM_QUIT_HANDLER.get_or_init(|| Mutex::new(None));
         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
         unsafe { dp_set_system_quit_callback(Some(system_quit_callback)) };
     }
+    fn complete_system_quit(&self) -> bool { unsafe { dp_complete_system_quit() != 0 } }
     fn set_popup_display_change_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
         let slot = POPUP_DISPLAY_CHANGE_HANDLER.get_or_init(|| Mutex::new(None));
         *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
@@ -508,8 +538,40 @@ impl PlatformAdapter for MacosPlatformAdapter {
         true
     }
 
-    fn is_autostart_enabled(&self) -> bool { unsafe { dp_autostart_enabled() != 0 } }
-    fn supports_autostart(&self) -> bool { unsafe { dp_autostart_supported() != 0 } }
+    fn is_autostart_enabled(&self) -> bool {
+        self.allows_system_autostart && unsafe { dp_autostart_enabled() != 0 }
+    }
+    fn supports_autostart(&self) -> bool {
+        self.allows_system_autostart && unsafe { dp_autostart_supported() != 0 }
+    }
+    fn supports_global_shortcut(&self) -> bool { true }
+
+    fn set_quick_send_shortcut(&self, shortcut: Option<&dearping_core::shortcut::ParsedShortcut>) -> Result<(), String> {
+        match shortcut {
+            None => {
+                unsafe { dp_set_quick_send_shortcut(0, 0, std::ptr::null()) };
+                Ok(())
+            }
+            Some(parsed) => {
+                let key_name = CString::new(parsed.key.canonical_name()).map_err(|_| "invalid_shortcut".to_string())?;
+                if unsafe { dp_set_quick_send_shortcut(1, parsed.modifier_bits(), key_name.as_ptr()) } != 0 {
+                    Ok(())
+                } else {
+                    Err("shortcut_registration_failed".into())
+                }
+            }
+        }
+    }
+
+    fn suspend_quick_send_shortcut(&self) {
+        unsafe { dp_suspend_quick_send_shortcut() };
+    }
+
+    fn set_quick_send_shortcut_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        let slot = QUICK_SEND_SHORTCUT_HANDLER.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+        unsafe { dp_set_quick_send_shortcut_callback(Some(quick_send_shortcut_callback)) };
+    }
 
     fn set_autostart_enabled(&self, enabled: bool) -> Result<(), String> {
         if !self.supports_autostart() { return Err("autostart_unavailable".into()); }
@@ -583,6 +645,20 @@ mod tests {
         assert_eq!(DND_DARK_RGB, 0x7d7aff);
         let fixture = ":root { --color: #A102fE; }";
         assert_eq!(css_rgb(fixture, b":root {", b"--color:"), 0xa102fe);
+    }
+
+    #[test]
+    fn isolated_profile_cannot_read_or_change_system_autostart() {
+        let adapter = MacosPlatformAdapter {
+            data_dir: std::env::temp_dir().join("dearping-autostart-isolated-test"),
+            allows_system_autostart: false,
+            shape_override: None,
+            test_camera: None,
+        };
+        assert!(!adapter.supports_autostart());
+        assert!(!adapter.is_autostart_enabled());
+        assert_eq!(adapter.set_autostart_enabled(true).unwrap_err(), "autostart_unavailable");
+        assert_eq!(adapter.set_autostart_enabled(false).unwrap_err(), "autostart_unavailable");
     }
 
     #[test]

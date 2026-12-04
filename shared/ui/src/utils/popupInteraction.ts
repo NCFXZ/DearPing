@@ -4,6 +4,11 @@ export function samePopupNotification(a: NotificationRef | null, b: Notification
   return !!a && !!b && a.id === b.id && (a.occurrence_key ?? null) === (b.occurrence_key ?? null);
 }
 
+/** The selected replacement takes precedence while the old card is fading. */
+export function popupActionStillApplies(expected: NotificationRef, visible: NotificationRef | null, replacement?: NotificationRef): boolean {
+  return samePopupNotification(expected, replacement ?? visible);
+}
+
 export type PopupExpansionSource = "auto" | "click" | "hover" | null;
 export interface PopupInteraction {
   expanded: boolean;

@@ -24,11 +24,15 @@ pub struct WireReminder {
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireInstantPing {
     pub id: String,
     pub content: String,
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +61,13 @@ pub struct WireStateSnapshot {
     pub reminders: Vec<WireReminder>,
     pub recent_pings: Vec<WireInstantPing>,
     pub updated_at_ms: i64,
+    /// The MQTT adapter publishes overflow on separate retained topics. Legacy
+    /// contact-state JSON keeps the original fields and newest message window.
+    #[serde(skip)]
+    pub backlog_pages: Vec<Vec<WireInstantPing>>,
+    /// Set by the receiving adapter based on the authenticated MQTT topic.
+    #[serde(skip)]
+    pub backlog_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

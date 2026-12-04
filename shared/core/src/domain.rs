@@ -58,6 +58,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_quick_send_shortcut() -> String {
+    crate::shortcut::DEFAULT_QUICK_SEND_SHORTCUT.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppPreferences {
     #[serde(default)]
@@ -72,6 +76,8 @@ pub struct AppPreferences {
     pub hide_popup_when_screen_sharing: bool,
     #[serde(default = "default_true")]
     pub auto_download_updates: bool,
+    #[serde(default = "default_quick_send_shortcut")]
+    pub quick_send_shortcut: String,
 }
 
 impl Default for AppPreferences {
@@ -83,6 +89,7 @@ impl Default for AppPreferences {
             auto_expand_popup: true,
             hide_popup_when_screen_sharing: true,
             auto_download_updates: true,
+            quick_send_shortcut: default_quick_send_shortcut(),
         }
     }
 }
@@ -98,6 +105,7 @@ pub struct PreferencesPatch {
     pub auto_expand_popup: Option<bool>,
     pub hide_popup_when_screen_sharing: Option<bool>,
     pub auto_download_updates: Option<bool>,
+    pub quick_send_shortcut: Option<String>,
 }
 
 impl From<AppPreferences> for PreferencesPatch {
@@ -107,6 +115,7 @@ impl From<AppPreferences> for PreferencesPatch {
             dnd_enabled: Some(value.dnd_enabled), auto_expand_popup: Some(value.auto_expand_popup),
             hide_popup_when_screen_sharing: Some(value.hide_popup_when_screen_sharing),
             auto_download_updates: Some(value.auto_download_updates),
+            quick_send_shortcut: Some(value.quick_send_shortcut),
         }
     }
 }
@@ -119,6 +128,7 @@ impl PreferencesPatch {
         if let Some(value) = self.auto_expand_popup { target.auto_expand_popup = value; }
         if let Some(value) = self.hide_popup_when_screen_sharing { target.hide_popup_when_screen_sharing = value; }
         if let Some(value) = self.auto_download_updates { target.auto_download_updates = value; }
+        if let Some(value) = self.quick_send_shortcut { target.quick_send_shortcut = value; }
     }
 }
 
@@ -361,6 +371,10 @@ pub struct InstantPing {
     pub acknowledged_at_ms: Option<i64>,
     #[serde(default)]
     pub snoozed_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -448,6 +462,9 @@ pub struct PopupPayload {
     /// Friend-request notices: the relationship the request proposes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<RelationKind>,
+    /// When this notification is a reply to an earlier message, holds the quoted original message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,6 +552,9 @@ pub struct PersistedState {
     /// FIFO backlog of unread popups deferred during DND, screen-sharing, offline sync, or while another popup is active.
     #[serde(default)]
     pub pending_popups: Vec<PopupPayload>,
+    /// Unread pings beyond the visible queue. The message itself remains in instant_pings.
+    #[serde(default)]
+    pub deferred_overflow_pings: std::collections::BTreeSet<String>,
     /// Local display recovery only; never shared as another computer's delivery state.
     #[serde(default)]
     pub open_notification: Option<PopupPayload>,
@@ -546,6 +566,9 @@ pub struct PersistedState {
     pub delivered_snoozes: std::collections::BTreeMap<String, i64>,
     #[serde(default)]
     pub peer_reminder_versions: std::collections::BTreeMap<String, crate::device_sync::RecordVersion>,
+    /// Cancellations left in an earlier recipient's room when a reminder moves.
+    #[serde(default)]
+    pub reminder_scope_tombstones: crate::device_sync::ReminderScopeTombstones,
     /// Permanently invalidated contact rooms and their control-publication credentials.
     #[serde(default)]
     pub revoked_pairings: std::collections::BTreeMap<String, String>,
@@ -615,11 +638,13 @@ impl PersistedState {
             preferences: AppPreferences::default(),
             seen_remote_ping_ids: Vec::new(),
             pending_popups: Vec::new(),
+            deferred_overflow_pings: Default::default(),
             open_notification: None,
             device_sync: crate::device_sync::DeviceSyncState::default(),
             notification_receipts: Vec::new(),
             delivered_snoozes: std::collections::BTreeMap::new(),
             peer_reminder_versions: std::collections::BTreeMap::new(),
+            reminder_scope_tombstones: Default::default(),
             revoked_pairings: std::collections::BTreeMap::new(),
             contact_requests: Vec::new(),
             handled_contact_requests: Vec::new(),
@@ -642,6 +667,8 @@ pub struct AppStateSnapshot {
     pub device_sync: crate::device_sync::DeviceSyncView,
     pub profile: UserProfile,
     pub contacts: Vec<Contact>,
+    #[serde(default)]
+    pub recipient_tokens: std::collections::BTreeMap<String, String>,
     pub reminders: Vec<ReminderView>,
     pub instant_pings: Vec<InstantPing>,
     pub history: Vec<HistoryEntry>,
@@ -674,9 +701,22 @@ pub struct UpdateReminderInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchReminderInput {
+    pub id: String,
+    pub title: Option<String>,
+    pub target_contact_id: Option<String>,
+    pub schedule: Option<ScheduleRule>,
+    pub expected_target_contact_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SendInstantPingInput {
     pub content: String,
     pub target_contact_id: String,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -690,6 +730,13 @@ pub struct UpsertContactInput {
     pub custom_avatar_url: Option<String>,
     #[serde(default)]
     pub pairing_secret: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchContactInput {
+    pub id: String,
+    pub name: Option<String>,
+    pub relation: Option<RelationKind>,
 }
 
 /// Sends a friend request to the person who owns `friend_code`. `contact_id` reuses an unpaired contact.

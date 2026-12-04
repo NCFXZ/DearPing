@@ -5,6 +5,7 @@ pub mod device_sync;
 pub mod platform;
 pub mod scheduler;
 pub mod service;
+pub mod shortcut;
 pub mod storage;
 pub mod sync;
 pub mod updater;

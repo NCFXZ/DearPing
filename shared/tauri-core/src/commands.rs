@@ -1,12 +1,12 @@
 use dearping_core::domain::{
-    AppLanguage, AppPreferences, AppStateSnapshot, CreateReminderInput, PopupPayload,
+    AppLanguage, AppPreferences, AppStateSnapshot, CreateReminderInput, PatchContactInput,
+    PatchReminderInput, PopupPayload,
     PreferencesPatch, SendInstantPingInput, SyncSettings, UpdateProfileInput, UpdateReminderInput,
-    UpdateState, UpsertContactInput,
+    UpdateState, UpdateStatusInfo, UpsertContactInput,
 };
 use dearping_core::platform::{PlatformAdapter, PopupInputRegion, PopupLayout, SystemAppearance, WindowBackdrop};
 use dearping_core::service::DearPingService;
 use dearping_core::updater::GITHUB_RELEASES_PAGE;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
@@ -19,16 +19,52 @@ pub struct SharedAppState {
     pub popover_backdrop: Mutex<WindowBackdrop>,
     /// Keep OS mutation, persistence and any rollback in one ordered operation.
     pub autostart_change: Arc<Mutex<()>>,
+    /// Keep global hotkey registration, persistence and rollback serialized.
+    pub shortcut_change: Arc<Mutex<()>>,
     /// Last `(language, dnd_enabled)` applied to the native tray so preference
     /// commands and state-change listeners never rebuild the menu twice.
     pub applied_tray_prefs: Mutex<Option<(AppLanguage, bool)>>,
 }
 
+#[derive(serde::Serialize)]
+pub struct ClientSnapshot {
+    #[serde(flatten)]
+    snapshot: AppStateSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paired_contact_ids: Option<Vec<String>>,
+}
+
+impl ClientSnapshot {
+    pub(crate) fn redacted(mut snapshot: AppStateSnapshot) -> Self {
+        let mut paired_contact_ids = Vec::new();
+        for contact in &mut snapshot.contacts {
+            if !contact.pairing_secret.trim().is_empty() && contact.pending_request.is_none() {
+                paired_contact_ids.push(contact.id.clone());
+            }
+            contact.pairing_secret.clear();
+        }
+        snapshot.sync_settings.username = None;
+        snapshot.sync_settings.password = None;
+        Self { snapshot, paired_contact_ids: Some(paired_contact_ids) }
+    }
+
+    fn for_window(snapshot: AppStateSnapshot, window: &tauri::WebviewWindow) -> Self {
+        if window.label() == "main" {
+            Self { snapshot, paired_contact_ids: None }
+        } else {
+            Self::redacted(snapshot)
+        }
+    }
+}
+
 #[tauri::command]
-pub fn get_app_state(state: State<'_, SharedAppState>) -> AppStateSnapshot {
-    let mut snap = state.service.get_snapshot();
-    snap.autostart_enabled = state.adapter.is_autostart_enabled();
-    snap
+pub fn get_app_state(window: tauri::WebviewWindow, state: State<'_, SharedAppState>) -> ClientSnapshot {
+    ClientSnapshot::for_window(state.service.get_snapshot(), &window)
+}
+
+#[tauri::command]
+pub fn get_sync_settings(state: State<'_, SharedAppState>) -> SyncSettings {
+    state.service.get_snapshot().sync_settings
 }
 
 /// System accent colour, transparency preference and the effective popover window material.
@@ -39,6 +75,7 @@ pub struct SystemAppearanceResponse {
     popup_capture_supported: bool,
     screen_share_suppression_supported: bool,
     autostart_supported: bool,
+    global_shortcut_supported: bool,
     platform: &'static str,
 }
 
@@ -55,6 +92,7 @@ pub fn get_system_appearance(state: State<'_, SharedAppState>) -> SystemAppearan
         popup_capture_supported: state.adapter.supports_popup_capture(),
         screen_share_suppression_supported: state.adapter.supports_screen_share_suppression(),
         autostart_supported: state.adapter.supports_autostart(),
+        global_shortcut_supported: state.adapter.supports_global_shortcut(),
         platform: state.adapter.platform_name(),
     }
 }
@@ -85,6 +123,65 @@ pub fn set_popup_input_region(
 }
 
 #[tauri::command]
+pub fn set_popup_focusable(
+    window: tauri::WebviewWindow,
+    state: State<'_, SharedAppState>,
+    focusable: bool,
+) -> Result<(), String> {
+    if window.label() != "popup" {
+        return Err("Popup focus belongs to the popup window".into());
+    }
+    state.adapter.set_popup_focusable(focusable);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_quick_send_open() -> crate::QuickSendState {
+    crate::quick_send_state()
+}
+
+#[tauri::command]
+pub fn close_quick_send(window: tauri::WebviewWindow, revision: u64) -> Result<(), String> {
+    if window.label() != "popup" {
+        return Err("Quick send belongs to the popup window".into());
+    }
+    crate::mark_quick_send_closed(revision);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_quick_send(app: AppHandle) {
+    crate::toggle_quick_send_on_ui(&app);
+}
+
+#[tauri::command]
+pub async fn set_shortcut_recording(state: State<'_, SharedAppState>, recording: bool) -> Result<(), String> {
+    let service = state.service.clone();
+    let adapter = state.adapter.clone();
+    let shortcut_change = state.shortcut_change.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = shortcut_change.lock().map_err(|_| "shortcut_registration_failed".to_string())?;
+        if recording {
+            adapter.suspend_quick_send_shortcut();
+            Ok(())
+        } else {
+            restore_quick_send_shortcut(&service, &*adapter)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+pub(crate) fn restore_quick_send_shortcut(service: &DearPingService, adapter: &dyn PlatformAdapter) -> Result<(), String> {
+    if !adapter.supports_global_shortcut() {
+        return Ok(());
+    }
+    let preferences = service.get_snapshot().preferences;
+    let shortcut = dearping_core::shortcut::parse_shortcut(&preferences.quick_send_shortcut)?;
+    adapter.set_quick_send_shortcut(shortcut.as_ref())
+}
+
+#[tauri::command]
 pub fn present_next_pending_popup(
     state: State<'_, SharedAppState>,
     expected: dearping_core::domain::NotificationRef,
@@ -102,8 +199,9 @@ pub fn popup_layout(state: State<'_, SharedAppState>) -> PopupLayout {
 pub fn create_reminder(
     state: State<'_, SharedAppState>,
     input: CreateReminderInput,
+    expected_recipient: Option<String>,
 ) -> Result<AppStateSnapshot, String> {
-    state.service.create_reminder(input)
+    state.service.create_reminder_for_recipient(input, expected_recipient.as_deref())
 }
 
 #[tauri::command]
@@ -124,6 +222,15 @@ pub fn update_reminder(
 }
 
 #[tauri::command]
+pub fn patch_reminder(
+    state: State<'_, SharedAppState>,
+    input: PatchReminderInput,
+    expected_recipient: Option<String>,
+) -> Result<AppStateSnapshot, String> {
+    state.service.patch_reminder_for_recipient(input, expected_recipient.as_deref())
+}
+
+#[tauri::command]
 pub fn delete_reminder(
     state: State<'_, SharedAppState>,
     reminder_id: String,
@@ -140,8 +247,23 @@ pub fn delete_history(state: State<'_, SharedAppState>, id: String) -> Result<Ap
 pub fn send_instant_ping(
     state: State<'_, SharedAppState>,
     input: SendInstantPingInput,
+    expected_recipient: Option<String>,
 ) -> Result<AppStateSnapshot, String> {
-    state.service.send_instant_ping(input)
+    state.service.send_instant_ping_for_recipient(input, expected_recipient.as_deref())
+}
+
+#[tauri::command]
+pub fn send_quick_ping(
+    window: tauri::WebviewWindow,
+    state: State<'_, SharedAppState>,
+    input: SendInstantPingInput,
+    revision: u64,
+    expected_recipient: Option<String>,
+) -> Result<ClientSnapshot, String> {
+    if window.label() != "popup" || !crate::quick_send_state().is_open_at(revision) {
+        return Err("Quick send session is no longer open".into());
+    }
+    state.service.send_quick_ping_for_recipient(input, expected_recipient.as_deref()).map(ClientSnapshot::redacted)
 }
 
 #[tauri::command]
@@ -158,6 +280,11 @@ pub fn upsert_contact(
     input: UpsertContactInput,
 ) -> Result<AppStateSnapshot, String> {
     state.service.upsert_contact(input)
+}
+
+#[tauri::command]
+pub fn patch_contact(state: State<'_, SharedAppState>, input: PatchContactInput) -> Result<AppStateSnapshot, String> {
+    state.service.patch_contact(input)
 }
 
 #[tauri::command]
@@ -178,11 +305,13 @@ pub fn send_contact_request(
 
 #[tauri::command]
 pub fn accept_contact_request(
+    window: tauri::WebviewWindow,
     state: State<'_, SharedAppState>,
     request_id: String,
     name: Option<String>,
-) -> Result<AppStateSnapshot, String> {
+) -> Result<ClientSnapshot, String> {
     state.service.accept_contact_request_as(&request_id, name.as_deref())
+        .map(|snapshot| ClientSnapshot::for_window(snapshot, &window))
 }
 
 #[tauri::command]
@@ -235,7 +364,7 @@ pub(crate) fn set_autostart_transaction(
     let previous = adapter.is_autostart_enabled();
     adapter.set_autostart_enabled(enabled).map_err(|error| {
         tracing::warn!(%error, "Could not change launch at startup");
-        "autostart_change_failed".to_string()
+        if error == "autostart_requires_approval" { error } else { "autostart_change_failed".to_string() }
     })?;
     match service.set_autostart_flag(enabled) {
         Ok(snapshot) => Ok(snapshot),
@@ -256,16 +385,7 @@ pub async fn update_preferences(
     state: State<'_, SharedAppState>,
     preferences: AppPreferences,
 ) -> Result<AppStateSnapshot, String> {
-    let service = state.service.clone();
-    let (prev, snap) = tokio::task::spawn_blocking(move || {
-        let prev = service.get_snapshot().preferences;
-        let snap = service.update_preferences(preferences)?;
-        Ok::<_, String>((prev, snap))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    apply_preference_side_effects(&app, &state, &prev, &snap);
-    Ok(snap)
+    apply_preferences_patch_command(&app, &state, preferences.into()).await
 }
 
 #[tauri::command]
@@ -274,16 +394,55 @@ pub async fn patch_preferences(
     state: State<'_, SharedAppState>,
     patch: PreferencesPatch,
 ) -> Result<AppStateSnapshot, String> {
+    apply_preferences_patch_command(&app, &state, patch).await
+}
+
+async fn apply_preferences_patch_command(
+    app: &AppHandle,
+    state: &State<'_, SharedAppState>,
+    patch: PreferencesPatch,
+) -> Result<AppStateSnapshot, String> {
     let service = state.service.clone();
+    let adapter = state.adapter.clone();
+    let shortcut_change = state.shortcut_change.clone();
     let (prev, snap) = tokio::task::spawn_blocking(move || {
-        let prev = service.get_snapshot().preferences;
-        let snap = service.patch_preferences(patch)?;
-        Ok::<_, String>((prev, snap))
+        let _shortcut_guard = if patch.quick_send_shortcut.is_some() {
+            Some(shortcut_change.lock().map_err(|_| "shortcut_registration_failed".to_string())?)
+        } else {
+            None
+        };
+        patch_preferences_transaction(&service, &*adapter, patch)
     })
     .await
     .map_err(|e| e.to_string())??;
-    apply_preference_side_effects(&app, &state, &prev, &snap);
+    apply_preference_side_effects(app, state, &prev, &snap);
     Ok(snap)
+}
+
+pub(crate) fn patch_preferences_transaction(
+    service: &DearPingService,
+    adapter: &dyn PlatformAdapter,
+    mut patch: PreferencesPatch,
+) -> Result<(AppPreferences, AppStateSnapshot), String> {
+    let prev = service.get_snapshot().preferences;
+    let mut applied_shortcut_change = false;
+    let prev_parsed = dearping_core::shortcut::parse_shortcut(&prev.quick_send_shortcut).ok().flatten();
+    if let Some(raw_shortcut) = patch.quick_send_shortcut.take() {
+        let parsed = dearping_core::shortcut::parse_shortcut(&raw_shortcut)?;
+        let normalized = parsed.map(|p| p.canonical_string()).unwrap_or_default();
+        adapter.set_quick_send_shortcut(parsed.as_ref())?;
+        applied_shortcut_change = true;
+        patch.quick_send_shortcut = Some(normalized);
+    }
+    match service.patch_preferences(patch) {
+        Ok(snap) => Ok((prev, snap)),
+        Err(error) => {
+            if applied_shortcut_change {
+                let _ = adapter.set_quick_send_shortcut(prev_parsed.as_ref());
+            }
+            Err(error)
+        }
+    }
 }
 
 fn apply_preference_side_effects(
@@ -336,24 +495,36 @@ pub fn download_update(state: State<'_, SharedAppState>) -> AppStateSnapshot {
 }
 
 #[tauri::command]
-pub fn install_update(app: AppHandle, state: State<'_, SharedAppState>) -> Result<(), String> {
+pub async fn install_update(app: AppHandle, state: State<'_, SharedAppState>) -> Result<(), String> {
+    let operation = crate::UpdateOperation::begin().ok_or("Update is already in progress")?;
     let status = state.service.get_update_status();
     if status.state == UpdateState::ReadyToInstall {
-      if let Some(ref path_str) = status.downloaded_path {
-        let path = Path::new(path_str);
-        let expected_dir = state.adapter.app_data_dir().join("updates").canonicalize().map_err(|_| "Update directory no longer exists")?;
-        let canonical = path.canonicalize().map_err(|_| "Update file no longer exists")?;
-        if canonical.parent() != Some(expected_dir.as_path()) || canonical.file_name().and_then(|n| n.to_str()) != status.asset_name.as_deref() || !canonical.is_file() {
-            return Err("Update path is outside the verified download directory".into());
-        }
-        {
-            let should_exit = state.adapter.install_update_file(&canonical)?;
-            if should_exit {
-                app.exit(0);
+        let verified = crate::VERIFIED_UPDATE.lock().unwrap().clone();
+        let adapter = state.adapter.clone();
+        let service = state.service.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _operation = operation;
+            let result = (|| {
+                let update = verified.ok_or("Update must be downloaded again")?;
+                if status.downloaded_path.as_deref() != update.path().to_str() {
+                    return Err("Update must be downloaded again".into());
+                }
+                let (_verified_handle, path) = update.open_for_install(&adapter.app_data_dir().join("updates"))?;
+                adapter.install_update_file(&path)
+            })();
+            if let Err(error) = &result {
+                *crate::VERIFIED_UPDATE.lock().unwrap() = None;
+                service.set_update_status(UpdateStatusInfo {
+                    state: UpdateState::Error,
+                    downloaded_path: None,
+                    error: Some(error.clone()),
+                    ..status
+                });
             }
-            return Ok(());
-        }
-      }
+            result
+        }).await.map_err(|error| error.to_string())?;
+        if result? { app.exit(0); }
+        return Ok(());
     }
     let url = status
         .release_url
@@ -372,17 +543,28 @@ pub fn preview_popup(
 }
 
 #[tauri::command]
-pub fn acknowledge_popup(state: State<'_, SharedAppState>, expected: Option<dearping_core::domain::NotificationRef>) -> Result<AppStateSnapshot, String> {
-    state.service.acknowledge_popup_for(expected)
+pub fn acknowledge_popup(window: tauri::WebviewWindow, state: State<'_, SharedAppState>, expected: Option<dearping_core::domain::NotificationRef>) -> Result<ClientSnapshot, String> {
+    state.service.acknowledge_popup_for(expected).map(|snapshot| ClientSnapshot::for_window(snapshot, &window))
 }
 
 #[tauri::command]
 pub fn snooze_popup(
+    window: tauri::WebviewWindow,
     state: State<'_, SharedAppState>,
     minutes: Option<i64>,
     expected: Option<dearping_core::domain::NotificationRef>,
-) -> Result<AppStateSnapshot, String> {
-    state.service.snooze_popup_for(minutes, expected)
+) -> Result<ClientSnapshot, String> {
+    state.service.snooze_popup_for(minutes, expected).map(|snapshot| ClientSnapshot::for_window(snapshot, &window))
+}
+
+#[tauri::command]
+pub fn reply_popup(
+    window: tauri::WebviewWindow,
+    state: State<'_, SharedAppState>,
+    content: String,
+    expected: Option<dearping_core::domain::NotificationRef>,
+) -> Result<ClientSnapshot, String> {
+    state.service.reply_popup_for(content, expected).map(|snapshot| ClientSnapshot::for_window(snapshot, &window))
 }
 
 #[tauri::command]
@@ -433,6 +615,20 @@ mod autostart_tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn state_events_keep_pairing_status_without_exposing_credentials() {
+        let (service, _) = fixture(false);
+        let mut snapshot = service.get_snapshot();
+        snapshot.sync_settings.username = Some("broker-account".into());
+        snapshot.sync_settings.password = Some("broker-password".into());
+        snapshot.contacts[1].pairing_secret = "contact-key".into();
+        let serialized = serde_json::to_value(ClientSnapshot::redacted(snapshot)).unwrap();
+        assert_eq!(serialized["paired_contact_ids"], serde_json::json!(["partner-default"]));
+        assert_eq!(serialized["contacts"][1]["pairing_secret"], "");
+        assert!(serialized["sync_settings"]["username"].is_null());
+        assert!(serialized["sync_settings"]["password"].is_null());
+    }
+
     struct TestStore {
         saved: Mutex<PersistedState>,
         fail: AtomicBool,
@@ -455,11 +651,19 @@ mod autostart_tests {
         enabled: AtomicBool,
         calls: Mutex<Vec<bool>>,
         fail_on_call: Option<usize>,
+        shortcuts: Mutex<Vec<Option<String>>>,
+        fail_shortcut: AtomicBool,
     }
 
     impl TestAdapter {
         fn new(enabled: bool, fail_on_call: Option<usize>) -> Self {
-            Self { enabled: AtomicBool::new(enabled), calls: Mutex::new(Vec::new()), fail_on_call }
+            Self {
+                enabled: AtomicBool::new(enabled),
+                calls: Mutex::new(Vec::new()),
+                fail_on_call,
+                shortcuts: Mutex::new(Vec::new()),
+                fail_shortcut: AtomicBool::new(false),
+            }
         }
     }
 
@@ -476,6 +680,15 @@ mod autostart_tests {
             calls.push(enabled);
             if self.fail_on_call == Some(calls.len()) { return Err("test OS denied startup change".into()); }
             self.enabled.store(enabled, Ordering::SeqCst);
+            Ok(())
+        }
+        fn supports_global_shortcut(&self) -> bool { true }
+        fn set_quick_send_shortcut(&self, shortcut: Option<&dearping_core::shortcut::ParsedShortcut>) -> Result<(), String> {
+            let canonical = shortcut.map(|s| s.canonical_string());
+            self.shortcuts.lock().unwrap().push(canonical);
+            if self.fail_shortcut.load(Ordering::SeqCst) {
+                return Err("shortcut_registration_failed".into());
+            }
             Ok(())
         }
     }
@@ -549,5 +762,62 @@ mod autostart_tests {
         assert!(!adapter.is_autostart_enabled());
         assert!(service.get_snapshot().autostart_enabled);
         assert_eq!(*adapter.calls.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn shortcut_restore_reports_registration_failure_and_can_retry() {
+        let (service, store) = fixture(false);
+        let adapter = TestAdapter::new(false, None);
+        let saved_shortcut = store.saved.lock().unwrap().preferences.quick_send_shortcut.clone();
+        let initial_writes = store.writes.load(Ordering::SeqCst);
+
+        adapter.fail_shortcut.store(true, Ordering::SeqCst);
+        assert_eq!(restore_quick_send_shortcut(&service, &adapter).unwrap_err(), "shortcut_registration_failed");
+        assert_eq!(service.get_snapshot().preferences.quick_send_shortcut, saved_shortcut);
+
+        adapter.fail_shortcut.store(false, Ordering::SeqCst);
+        restore_quick_send_shortcut(&service, &adapter).unwrap();
+        assert_eq!(*adapter.shortcuts.lock().unwrap(), vec![Some(saved_shortcut.clone()), Some(saved_shortcut)]);
+        assert_eq!(store.writes.load(Ordering::SeqCst), initial_writes);
+    }
+
+    #[test]
+    fn shortcut_transaction_validates_registers_and_rolls_back_on_save_failure() {
+        let (service, store) = fixture(false);
+        let adapter = TestAdapter::new(false, None);
+
+        // 1. OS conflict does not mutate persisted preferences.
+        adapter.fail_shortcut.store(true, Ordering::SeqCst);
+        let err = patch_preferences_transaction(
+            &service,
+            &adapter,
+            PreferencesPatch { quick_send_shortcut: Some("Cmd+Shift+R".into()), ..Default::default() },
+        ).unwrap_err();
+        assert_eq!(err, "shortcut_registration_failed");
+        assert_eq!(service.get_snapshot().preferences.quick_send_shortcut, "Control+Shift+Space");
+
+        // 2. Successful registration normalizes and saves.
+        adapter.fail_shortcut.store(false, Ordering::SeqCst);
+        let (_, snap) = patch_preferences_transaction(
+            &service,
+            &adapter,
+            PreferencesPatch { quick_send_shortcut: Some("Cmd+Shift+R".into()), ..Default::default() },
+        ).unwrap();
+        assert_eq!(snap.preferences.quick_send_shortcut, "Shift+Meta+R");
+        assert_eq!(store.saved.lock().unwrap().preferences.quick_send_shortcut, "Shift+Meta+R");
+
+        // 3. Storage failure rolls the OS hotkey back to the previous shortcut.
+        adapter.shortcuts.lock().unwrap().clear();
+        store.fail.store(true, Ordering::SeqCst);
+        assert!(patch_preferences_transaction(
+            &service,
+            &adapter,
+            PreferencesPatch { quick_send_shortcut: Some("Control+Alt+K".into()), ..Default::default() },
+        ).is_err());
+        assert_eq!(
+            *adapter.shortcuts.lock().unwrap(),
+            vec![Some("Control+Alt+K".to_string()), Some("Shift+Meta+R".to_string())]
+        );
+        assert_eq!(service.get_snapshot().preferences.quick_send_shortcut, "Shift+Meta+R");
     }
 }
