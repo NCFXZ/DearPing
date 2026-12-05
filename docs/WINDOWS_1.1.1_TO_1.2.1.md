@@ -161,3 +161,5 @@ macOS 的两条隔离覆盖升级路径均已通过，一条使用公开 1.1.0 D
 - 锁定依赖的离线净构建因缺少缓存中断，使用官方源补齐后与工作区产物逐文件一致。Mac 严格 Clippy 对新增桥接的 Option 写法提出警告，简化后复测通过。外部测试工具与发行版的包标识、资料和签名隔离。
 
 Windows 发行完成前，按第 3、5 和 7 节复验原生待办，另补齐第 9 节的更新提醒连接。公开 GitHub 发行中的 Mac 校验记录仍可独立复核。 [1.2.1 GitHub 发行](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1)
+
+Windows 的实施与验收结果见 [Windows 1.2.1 功能对齐与验收](PROGRESS.md#2026-12-04--windows-121-功能对齐与验收)。

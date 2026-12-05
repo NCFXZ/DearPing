@@ -2916,6 +2916,10 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: var(--sp-8) var(--card-pad-x);
 }
 
+:root:not([data-platform="windows"][data-screen-share-suppression="supported"][data-capture-protection="unsupported"]) .dp-capture-protection-note {
+  display: none;
+}
+
 .dp-settings-group {
   display: flex;
   flex-direction: column;
@@ -3648,7 +3652,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .dp-ios-switch.on {
   background: var(--accent-fill);
 }
-.dp-ios-switch.on .dp-ios-switch-thumb {
+:root:not([data-platform="windows"]) .dp-ios-switch.on .dp-ios-switch-thumb {
   background-color: var(--text-on-accent);
 }
 /* 滑块铺满轨道高度，2px 间隙用透明边框实现（边框宽度取整到整设备像素 → 上下留白恒等）；
@@ -4751,6 +4755,14 @@ input[type="number"]::-webkit-outer-spin-button {
 /* ============================================
    设置 › 快捷键三级页与快捷键录制药丸
    ============================================ */
+.dp-setting-row-static.dp-shortcut-row {
+  flex-wrap: wrap;
+  row-gap: var(--sp-4);
+  padding-block: var(--sp-4);
+}
+.dp-shortcut-row .dp-shortcut-pill {
+  margin-inline-start: auto;
+}
 .dp-shortcut-pill {
   display: inline-flex;
   align-items: center;

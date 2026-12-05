@@ -174,7 +174,7 @@ export const UpdateActionButton: React.FC<UpdateActionButtonProps> = ({
         return <span>{t.updateNowBtn}</span>;
 
       case "error":
-        return <span>{t.updateFailedLabel}</span>;
+        return <span>{t.updateRetryBtn}</span>;
 
       case "idle":
       default:

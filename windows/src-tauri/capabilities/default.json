@@ -1,14 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "identifier": "default",
-  "description": "Default capabilities for DearPing main popover and top notification popup",
+  "description": "Receive native DearPing events in the main popover and notification popup",
   "windows": ["main", "popup"],
   "permissions": [
-    "core:default",
-    "core:event:default",
-    "core:window:allow-start-dragging",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }

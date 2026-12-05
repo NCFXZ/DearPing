@@ -8,12 +8,15 @@ import {
   parseShortcutString,
 } from "../src/utils/shortcut.ts";
 
-test("default shortcut formats in Apple HIG order on macOS and Ctrl+Shift+Space on Windows", () => {
+test("default shortcut uses macOS symbols and separated Windows key names", () => {
   assert.equal(DEFAULT_QUICK_SEND_SHORTCUT, "Control+Shift+Space");
   assert.deepEqual(formatShortcutParts(DEFAULT_QUICK_SEND_SHORTCUT, true), ["⌃", "⇧", "Space"]);
   assert.equal(formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, true), "⌃ ⇧ Space");
   assert.deepEqual(formatShortcutParts(DEFAULT_QUICK_SEND_SHORTCUT, false), ["Ctrl", "Shift", "Space"]);
-  assert.equal(formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, false), "Ctrl+Shift+Space");
+  assert.equal(formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, false), "Ctrl + Shift + Space");
+  assert.equal(formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, false, "空格"), "Ctrl + Shift + 空格");
+  assert.equal(formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, true, "空格"), "⌃ ⇧ Space");
+  assert.equal(formatShortcutCompact("Control+Alt+Shift+Meta+F8", false), "Ctrl + Alt + Shift + Win + F8");
 });
 
 test("Shift+Meta+R renders in exact macOS ⇧ ⌘ R style", () => {

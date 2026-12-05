@@ -284,6 +284,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   return (
     <div className="dp-reminders-view">
       <SegmentedPill
+        ariaLabel={t.navActivity}
         className="dp-segment-2"
         value={activeTab}
         onChange={handleSwitchTab}

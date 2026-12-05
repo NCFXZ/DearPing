@@ -182,10 +182,10 @@ export function serializeShortcut(parsed: ParsedShortcut): string {
   return parts.join("+");
 }
 
-function displayKeyLabel(key: string, mac: boolean): string {
+function displayKeyLabel(key: string, mac: boolean, windowsSpaceLabel: string): string {
   switch (key) {
     case "Space":
-      return "Space";
+      return mac ? "Space" : windowsSpaceLabel;
     case "Tab":
       return mac ? "⇥" : "Tab";
     case "Enter":
@@ -251,20 +251,20 @@ export function formatModifierParts(
 
 export function formatShortcutParts(
   raw: string | null | undefined,
-  mac: boolean = isMacPlatform()
+  mac: boolean = isMacPlatform(),
+  windowsSpaceLabel = "Space"
 ): string[] {
   const parsed = parseShortcutString(raw);
   if (!parsed) return [];
-  return [...formatModifierParts(parsed, mac), displayKeyLabel(parsed.key, mac)];
+  return [...formatModifierParts(parsed, mac), displayKeyLabel(parsed.key, mac, windowsSpaceLabel)];
 }
 
 export function formatShortcutCompact(
   raw: string | null | undefined,
-  mac: boolean = isMacPlatform()
+  mac: boolean = isMacPlatform(),
+  windowsSpaceLabel = "Space"
 ): string {
-  const parts = formatShortcutParts(raw, mac);
-  if (parts.length === 0) return "";
-  return mac ? parts.join(" ") : parts.join("+");
+  return formatShortcutParts(raw, mac, windowsSpaceLabel).join(mac ? " " : " + ");
 }
 
 export type ShortcutCaptureResult =

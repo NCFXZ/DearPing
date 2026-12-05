@@ -3,10 +3,10 @@ use dearping_core::platform::{
     PlatformAdapter, PopupInputRegion, PopupLayout, PopupPrivacyState, PopupShape, SystemAppearance,
     TrayArtwork, TrayRect, WindowBackdrop, WindowPosition,
 };
-use std::sync::Arc;
+use dearping_core::shortcut::ParsedShortcut;
+use std::sync::{Arc, Mutex};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HANDLE, HWND, S_OK};
@@ -24,10 +24,11 @@ use windows_sys::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsWindowVisible, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+    GetSystemMetrics, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowPlacement, IsIconic,
+    IsWindowVisible, MessageBoxW, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MB_ICONERROR, MB_OK,
     SM_REMOTESESSION, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPLACEMENT,
+    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WINDOWPLACEMENT,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MINIMIZE,
 };
 
@@ -40,8 +41,20 @@ const PERSONALIZE_SUBKEY: &str =
 const NT_VERSION_SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 /// Windows 10 1809 — first build where Acrylic blur-behind is available.
 const ACRYLIC_MIN_BUILD: u32 = 17763;
+/// Windows 10 2004 added window exclusion (older builds can blank the captured window).
+const CAPTURE_EXCLUSION_MIN_BUILD: u32 = 19041;
 
-pub struct WindowsPlatformAdapter;
+pub struct WindowsPlatformAdapter {
+    quick_send_hotkey: crate::quick_send_hotkey::QuickSendHotkey,
+    build_number: u32,
+    capture_result: Mutex<Option<CaptureAffinity>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CaptureAffinity {
+    requested: u32,
+    result: Result<(), String>,
+}
 
 /// Keep the named handle alive until the UI event loop exits. Separate test/data profiles
 /// can run independently; the same profile is exclusive across Windows login sessions.
@@ -70,8 +83,13 @@ pub fn acquire_profile_instance(profile_dir: &Path) -> Option<ProfileInstance> {
 
 impl WindowsPlatformAdapter {
     pub fn new() -> Self {
-        Self
+        Self {
+            quick_send_hotkey: crate::quick_send_hotkey::QuickSendHotkey::default(),
+            build_number: windows_build_number(),
+            capture_result: Mutex::new(None),
+        }
     }
+
 }
 
 impl PlatformAdapter for WindowsPlatformAdapter {
@@ -146,25 +164,30 @@ impl PlatformAdapter for WindowsPlatformAdapter {
         WindowPosition { x: x.max(0), y: 0 }
     }
 
+    fn position_popup_window_raw(&self, raw: usize) -> bool {
+        raw != 0 && popup_native::position_on_primary_work_area(raw as HWND)
+    }
+
     fn configure_popup_window_raw(&self, raw_window_handle: usize) {
         if raw_window_handle == 0 {
             return;
         }
         let hwnd = raw_window_handle as HWND;
+        let can_route_input = popup_native::configure_input_routing(hwnd);
         // Keep the current routing of an already-layered surface; a new one starts click-through
         // until the sampler sees the cursor over the visible shell.
-        let click_through = if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
+        let click_through = can_route_input && (if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
             & windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED != 0
         {
             popup_native::is_click_through(hwnd)
         } else {
             popup_input().default_click_through()
-        };
+        });
         unsafe {
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let next_style = (ex_style & !(WS_EX_APPWINDOW as isize))
+            let next_style = (ex_style & !((WS_EX_APPWINDOW | WS_EX_NOACTIVATE) as isize))
                 | (WS_EX_TOOLWINDOW as isize)
-                | (WS_EX_NOACTIVATE as isize)
+                | (if popup_input().is_focusable(hwnd) { 0 } else { WS_EX_NOACTIVATE as isize })
                 | (WS_EX_TOPMOST as isize);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
             popup_native::set_click_through(hwnd, click_through);
@@ -192,7 +215,7 @@ impl PlatformAdapter for WindowsPlatformAdapter {
         if raw == 0 { return false; }
         let hwnd = raw as HWND;
         unsafe {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 { ShowWindow(hwnd, SW_SHOWNOACTIVATE); }
             SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         popup_input().shown(hwnd);
@@ -201,9 +224,20 @@ impl PlatformAdapter for WindowsPlatformAdapter {
 
     fn hide_popup_window_raw(&self, raw: usize) -> bool {
         if raw == 0 { return false; }
-        unsafe { ShowWindow(raw as HWND, SW_HIDE); }
+        popup_input().set_focusable(false);
         popup_input().hidden();
+        unsafe { ShowWindow(raw as HWND, SW_HIDE); }
         true
+    }
+
+    fn set_popup_focusable(&self, focusable: bool) {
+        popup_input().set_focusable(focusable);
+    }
+
+    fn report_startup_error(&self, message: &str) {
+        let title = to_wide_null(APP_VALUE_NAME);
+        let message = to_wide_null(message);
+        unsafe { MessageBoxW(std::ptr::null_mut(), message.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_OK); }
     }
 
     fn set_popup_input_region(&self, region: &PopupInputRegion) {
@@ -260,6 +294,22 @@ impl PlatformAdapter for WindowsPlatformAdapter {
             leave_system_minimize(raw as HWND);
         }
         false
+    }
+
+    fn supports_global_shortcut(&self) -> bool {
+        self.quick_send_hotkey.supports()
+    }
+
+    fn set_quick_send_shortcut_handler(&self, handler: Arc<dyn Fn() + Send + Sync>) {
+        self.quick_send_hotkey.set_handler(handler);
+    }
+
+    fn set_quick_send_shortcut(&self, shortcut: Option<&ParsedShortcut>) -> Result<(), String> {
+        self.quick_send_hotkey.set(shortcut)
+    }
+
+    fn suspend_quick_send_shortcut(&self) {
+        self.quick_send_hotkey.suspend();
     }
 
     fn is_autostart_enabled(&self) -> bool {
@@ -341,7 +391,7 @@ impl PlatformAdapter for WindowsPlatformAdapter {
         let (accent_color, accent_color_light, accent_color_dark) = self.read_accent();
         let reduce_transparency =
             read_reg_dword(HKEY_CURRENT_USER, PERSONALIZE_SUBKEY, "EnableTransparency") == Some(0);
-        let window_backdrop = if windows_build_number() >= ACRYLIC_MIN_BUILD {
+        let window_backdrop = if self.build_number >= ACRYLIC_MIN_BUILD {
             WindowBackdrop::Acrylic
         } else {
             WindowBackdrop::None
@@ -379,74 +429,50 @@ impl PlatformAdapter for WindowsPlatformAdapter {
         }
     }
 
+    fn supports_popup_capture(&self) -> bool {
+        self.build_number >= CAPTURE_EXCLUSION_MIN_BUILD && self.capture_result.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref().is_none_or(|attempt| attempt.result.is_ok())
+    }
+
     fn set_popup_capture_excluded(&self, raw_window_handle: usize, excluded: bool) {
         if raw_window_handle == 0 {
             return;
         }
         let hwnd = raw_window_handle as HWND;
-        let affinity = if excluded {
-            WDA_EXCLUDEFROMCAPTURE
+        let requested = if excluded {
+            if self.build_number >= CAPTURE_EXCLUSION_MIN_BUILD { WDA_EXCLUDEFROMCAPTURE } else { WDA_MONITOR }
         } else {
             WDA_NONE
         };
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, affinity);
+        let attempt = CaptureAffinity { requested, result: set_capture_affinity(hwnd, requested) };
+        let mut status = self.capture_result.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.as_ref() != Some(&attempt) {
+            if let Err(error) = &attempt.result {
+                eprintln!("DearPing could not set popup capture affinity to {requested:#x}: {error}");
+            }
+            *status = Some(attempt);
         }
     }
 
+    fn can_install_update_asset(&self, asset_name: &str) -> bool {
+        dearping_core::updater::is_windows_setup_asset(asset_name)
+    }
+
     fn install_update_file(&self, file_path: &Path) -> Result<bool, String> {
-        if !file_path.exists() {
-            return Err("Update file no longer exists".to_string());
-        }
-        let lower = file_path
+        let can_install = file_path
             .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let path_str = file_path.to_string_lossy().to_string();
-
-        if lower.ends_with(".msi") {
-            Command::new("msiexec")
-                .args(["/i", &path_str])
-                .spawn()
-                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
-            return Ok(true);
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| self.can_install_update_asset(name));
+        if !can_install {
+            return Err("Only the Windows setup installer can be launched in app".to_string());
         }
 
-        if lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer")) {
-            Command::new(file_path)
-                .spawn()
-                .map_err(|e| format!("Failed to launch update installer: {e}"))?;
-            return Ok(true);
-        }
-
-        if lower.ends_with(".exe") {
-            // Portable DearPing.exe update: wait briefly for exit, replace executable, relaunch.
-            let current_exe = std::env::current_exe()
-                .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
-            // Paths are data, never interpolated into shell code (notably '%' in Windows usernames).
-            // Retry replacement until this process has exited and released the executable.
-            const UPDATE_SCRIPT: &str = "$ErrorActionPreference='Stop'; $copied=$false; for($i=0;$i -lt 30;$i++){ Start-Sleep -Milliseconds 500; try { Copy-Item -LiteralPath $env:DEARPING_UPDATE_SOURCE -Destination $env:DEARPING_UPDATE_TARGET -Force; $copied=$true; break } catch {} }; if($copied){ Start-Process -FilePath $env:DEARPING_UPDATE_TARGET }";
-            let powershell = std::env::var_os("SystemRoot").map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
-                .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            Command::new(powershell)
-                .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", UPDATE_SCRIPT])
-                .env("DEARPING_UPDATE_SOURCE", file_path)
-                .env("DEARPING_UPDATE_TARGET", &current_exe)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| format!("Failed to start update script: {e}"))?;
-            return Ok(true);
-        }
-
-        // Archive (.zip) or other format: reveal downloaded file in Explorer
-        Command::new("explorer.exe")
-            .arg(format!("/select,{path_str}"))
+        Command::new(file_path)
+            .arg("/UPDATE")
             .spawn()
-            .map_err(|e| format!("Failed to open downloaded update in Explorer: {e}"))?;
-        Ok(false)
+            .map_err(|e| format!("Failed to launch update installer: {e}"))?;
+        Ok(true)
     }
 
     fn open_external_url(&self, url: &str) -> Result<(), String> {
@@ -459,6 +485,22 @@ impl PlatformAdapter for WindowsPlatformAdapter {
             .map_err(|e| format!("Failed to open browser: {e}"))?;
         Ok(())
     }
+}
+
+fn set_capture_affinity(hwnd: HWND, requested: u32) -> Result<(), String> {
+    unsafe {
+        if SetWindowDisplayAffinity(hwnd, requested) == 0 {
+            return Err(format!("SetWindowDisplayAffinity failed (Win32 {})", GetLastError()));
+        }
+        let mut actual = WDA_NONE;
+        if GetWindowDisplayAffinity(hwnd, &mut actual) == 0 {
+            return Err(format!("GetWindowDisplayAffinity failed (Win32 {})", GetLastError()));
+        }
+        if actual != requested {
+            return Err(format!("Windows reported affinity {actual:#x}"));
+        }
+    }
+    Ok(())
 }
 
 fn notification_suppressed(remote_session: bool, state: Option<QUERY_USER_NOTIFICATION_STATE>, foreground_full_screen: bool) -> bool {
@@ -573,7 +615,7 @@ fn rgb_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
-/// Windows build number (e.g. 22631), used to decide whether Acrylic is available.
+/// Windows build number used for Acrylic and capture exclusion capability.
 fn windows_build_number() -> u32 {
     read_reg_string(HKEY_LOCAL_MACHINE, NT_VERSION_SUBKEY, "CurrentBuildNumber")
         .and_then(|s| s.trim().parse().ok())
@@ -612,6 +654,19 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_installs_only_setup_executables_in_app() {
+        let adapter = WindowsPlatformAdapter::new();
+        assert!(adapter.can_install_update_asset("DearPing_1.2.1_x64-setup.exe"));
+        for name in ["DearPing.msi", "DearPing.zip", "DearPing.exe"] {
+            assert!(!adapter.can_install_update_asset(name));
+            assert_eq!(
+                adapter.install_update_file(Path::new(name)).unwrap_err(),
+                "Only the Windows setup installer can be launched in app"
+            );
+        }
+    }
 
     #[test]
     fn global_profile_lock_blocks_duplicates_but_allows_isolated_profiles() {

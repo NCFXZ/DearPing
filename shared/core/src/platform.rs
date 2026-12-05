@@ -246,6 +246,9 @@ pub trait PlatformAdapter: Send + Sync {
     /// Whether the shared updater can download and pass an asset to the native installer.
     fn supports_in_app_updates(&self) -> bool { true }
 
+    /// Whether this release asset can be installed directly by the shared updater.
+    fn can_install_update_asset(&self, _asset_name: &str) -> bool { self.supports_in_app_updates() }
+
     /// Starts a platform-managed updater on the UI thread. False selects the shared updater.
     /// The callback persists changes from its own UI and returns the saved preference.
     fn start_native_updater(

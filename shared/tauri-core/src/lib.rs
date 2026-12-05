@@ -2,17 +2,16 @@ pub mod commands;
 mod updates;
 
 use commands::{ClientSnapshot, SharedAppState};
-use dearping_core::domain::{AppLanguage, AppStateSnapshot, PopupPayload, PreferencesPatch, ThemeMode, UpdateState, UpdateStatusInfo};
+use dearping_core::domain::{AppLanguage, AppStateSnapshot, PopupPayload, PreferencesPatch, ThemeMode, UpdateStatusInfo};
 use dearping_core::platform::{PlatformAdapter, TrayRect, WindowBackdrop, WindowPosition};
 use dearping_core::service::{DearPingService, ServiceEvent};
 use dearping_core::storage::{JsonFileStore, StateStore};
 use dearping_core::sync::SyncTransport;
 use dearping_core::sync::mqtt::MqttSyncTransport;
-use dearping_core::updater::{check_github_latest_release, download_verified_release_asset, VerifiedUpdate};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::{Effect, EffectState, EffectsBuilder};
@@ -34,21 +33,6 @@ pub const EVENT_POPUP_QUICK_SEND: &str = "dearping://popup-quick-send";
 static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
 static POPUP_PRESENTATION: AtomicU64 = AtomicU64::new(0);
 static POPUP_WARMED: AtomicBool = AtomicBool::new(false);
-static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static VERIFIED_UPDATE: Mutex<Option<VerifiedUpdate>> = Mutex::new(None);
-
-struct UpdateOperation;
-
-impl UpdateOperation {
-    fn begin() -> Option<Self> {
-        UPDATE_IN_FLIGHT.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).ok()?;
-        Some(Self)
-    }
-}
-
-impl Drop for UpdateOperation {
-    fn drop(&mut self) { UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst); }
-}
 
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct QuickSendState {
@@ -156,34 +140,36 @@ pub(crate) fn mark_quick_send_closed(revision: u64) {
 
 pub(crate) fn toggle_quick_send_on_ui(app: &AppHandle) {
     let app_clone = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if app_clone.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
-        let state = app_clone.state::<SharedAppState>();
-        let closed = {
-            let mut quick_send = QUICK_SEND.lock().unwrap();
-            if quick_send.open { Some(quick_send.set_open(false)) } else { None }
-        };
-        if let Some(closed) = closed {
-            if let Some(win) = app_clone.get_webview_window("popup") {
-                let _ = win.emit(EVENT_POPUP_QUICK_SEND, closed);
-            }
-            return;
+    let _ = app.run_on_main_thread(move || toggle_quick_send(&app_clone));
+}
+
+fn toggle_quick_send(app: &AppHandle) {
+    if app.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
+    let state = app.state::<SharedAppState>();
+    let closed = {
+        let mut quick_send = QUICK_SEND.lock().unwrap();
+        if quick_send.open { Some(quick_send.set_open(false)) } else { None }
+    };
+    if let Some(closed) = closed {
+        if let Some(win) = app.get_webview_window("popup") {
+            let _ = win.emit(EVENT_POPUP_QUICK_SEND, closed);
         }
-        if sharing_suppresses_popup(&state.service, &*state.adapter) {
-            return;
+        return;
+    }
+    if sharing_suppresses_popup(&state.service, &*state.adapter) {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("popup") {
+        position_popup_window(&win, &*state.adapter);
+        if let Some(raw) = extract_raw_window_handle(&win) {
+            state.adapter.configure_popup_window_raw(raw);
+            state.adapter.set_popup_capture_excluded(raw, state.service.hide_popup_when_screen_sharing());
         }
-        if let Some(win) = app_clone.get_webview_window("popup") {
-            position_popup_window(&win, &*state.adapter);
-            if let Some(raw) = extract_raw_window_handle(&win) {
-                state.adapter.configure_popup_window_raw(raw);
-                state.adapter.set_popup_capture_excluded(raw, state.service.hide_popup_when_screen_sharing());
-            }
-            let _ = win.emit(EVENT_POPUP_LAYOUT, state.adapter.popup_layout());
-            let opened = QUICK_SEND.lock().unwrap().set_open(true);
-            show_popup_surface(&win, &*state.adapter);
-            let _ = win.emit(EVENT_POPUP_QUICK_SEND, opened);
-        }
-    });
+        let _ = win.emit(EVENT_POPUP_LAYOUT, state.adapter.popup_layout());
+        let opened = QUICK_SEND.lock().unwrap().set_open(true);
+        show_popup_surface(&win, &*state.adapter);
+        let _ = win.emit(EVENT_POPUP_QUICK_SEND, opened);
+    }
 }
 
 /// Coordinates focus-loss auto-hide with tray/menu-bar click toggling so clicking the
@@ -381,7 +367,15 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             adapter.set_system_quit_handler(Arc::new(move || request_quit(&system_quit_app)));
 
             let quick_send_app = app.handle().clone();
-            adapter.set_quick_send_shortcut_handler(Arc::new(move || toggle_quick_send_on_ui(&quick_send_app)));
+            adapter.set_quick_send_shortcut_handler(Arc::new(move || {
+                if cfg!(windows) {
+                    // WM_HOTKEY already runs on the UI thread. Keep the action
+                    // in that dispatch so a later registration cannot overtake it.
+                    toggle_quick_send(&quick_send_app);
+                } else {
+                    toggle_quick_send_on_ui(&quick_send_app);
+                }
+            }));
             if let Err(error) = commands::restore_quick_send_shortcut(&service, &*adapter) {
                 tracing::warn!(%error, "Could not register initial quick-send shortcut");
             }
@@ -549,13 +543,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             });
 
             if !native_updater_started {
-                // Platforms without a native updater still check GitHub shortly after startup.
-                let svc_update = service.clone();
-                let adapter_update = adapter.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    spawn_update_check(svc_update, adapter_update, true);
-                });
+                updates::start_release_checks(service.clone(), adapter.clone());
             }
 
             // Forward service events to Tauri windows and show/hide top popup
@@ -668,6 +656,9 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
         .build(context)
         .expect("error while building DearPing");
     app.run(move |app, event| {
+        if cfg!(windows) && matches!(event, tauri::RunEvent::Exit) {
+            app.state::<SharedAppState>().adapter.suspend_quick_send_shortcut();
+        }
         if graceful_quit {
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 if !app.state::<QuitState>().ready.load(Ordering::SeqCst) {
@@ -780,7 +771,7 @@ mod navigation_tests {
 
     #[test]
     fn startup_buffers_friend_request_and_setup_events_before_native_forwarding_starts() {
-        use super::{service_with_events, now_epoch_ms, Arc, Mutex, StateStore, ServiceEvent};
+        use super::{service_with_events, updates::now_ms, Arc, Mutex, StateStore, ServiceEvent};
         use dearping_core::domain::{PersistedState, PopupSourceKind, RelationKind};
         use dearping_core::storage::StorageError;
         use dearping_core::sync::{NoopSyncTransport, SyncInbound, WireContactRequest};
@@ -795,7 +786,7 @@ mod navigation_tests {
         service.set_autostart_flag(false).unwrap();
         let metadata = serde_json::to_vec(&serde_json::json!({
             "sender_user_id": "another-user", "sender_name": "Friend", "sender_avatar_id": "boy_beanie",
-            "sender_custom_avatar_url": null, "relation": RelationKind::Friend, "sent_at_ms": now_epoch_ms(),
+            "sender_custom_avatar_url": null, "relation": RelationKind::Friend, "sent_at_ms": now_ms(),
         })).unwrap();
         let (_, sealed) = dearping_core::friend_crypto::create_request(
             &service.get_snapshot().profile.friend_code, "startup-friend-request", &metadata,
@@ -1318,171 +1309,6 @@ pub(crate) fn apply_popup_capture_exclusion(app: &AppHandle) {
         }
         sync_popup_privacy_on_ui(&app_clone, false);
     });
-}
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-pub(crate) fn spawn_update_check(
-    service: Arc<DearPingService>,
-    adapter: Arc<dyn PlatformAdapter>,
-    allow_auto_download: bool,
-) {
-    let Some(operation) = UpdateOperation::begin() else { return; };
-
-    let prev = service.get_update_status();
-    let current_version = prev.current_version.clone();
-    service.set_update_status(UpdateStatusInfo {
-        state: UpdateState::Checking,
-        error: None,
-        ..prev
-    });
-
-    tauri::async_runtime::spawn(async move {
-        let _operation = operation;
-        let check_res =
-            check_github_latest_release(&current_version, adapter.platform_name()).await;
-        let checked_at = now_epoch_ms();
-
-        let should_download = match check_res {
-            Ok(mut info) if info.has_update => {
-                if !adapter.supports_in_app_updates() {
-                    info.asset_name = None;
-                    info.asset_download_url = None;
-                    info.asset_size = None;
-                }
-                let auto_dl = allow_auto_download
-                    && service.get_snapshot().preferences.auto_download_updates
-                    && info.asset_download_url.is_some();
-                service.set_update_status(UpdateStatusInfo {
-                    state: UpdateState::Available,
-                    current_version: current_version.clone(),
-                    latest_version: Some(info.latest_version),
-                    release_notes: info.release_notes,
-                    release_url: Some(info.release_url),
-                    asset_name: info.asset_name,
-                    asset_download_url: info.asset_download_url,
-                    downloaded_path: None,
-                    downloaded_bytes: 0,
-                    total_bytes: info.asset_size,
-                    last_checked_ms: Some(checked_at),
-                    error: None,
-                });
-                auto_dl
-            }
-            Ok(info) => {
-                service.set_update_status(UpdateStatusInfo {
-                    state: UpdateState::UpToDate,
-                    current_version: current_version.clone(),
-                    latest_version: Some(info.latest_version),
-                    release_notes: None,
-                    release_url: Some(info.release_url),
-                    asset_name: None,
-                    asset_download_url: None,
-                    downloaded_path: None,
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    last_checked_ms: Some(checked_at),
-                    error: None,
-                });
-                false
-            }
-            Err(err) => {
-                let cur = service.get_update_status();
-                service.set_update_status(UpdateStatusInfo {
-                    state: UpdateState::Error,
-                    last_checked_ms: Some(checked_at),
-                    error: Some(err),
-                    ..cur
-                });
-                false
-            }
-        };
-
-        if should_download {
-            run_update_download_inner(service, adapter).await;
-        }
-    });
-}
-
-pub(crate) fn spawn_update_download(
-    service: Arc<DearPingService>,
-    adapter: Arc<dyn PlatformAdapter>,
-) {
-    let Some(operation) = UpdateOperation::begin() else { return; };
-
-    tauri::async_runtime::spawn(async move {
-        let _operation = operation;
-        run_update_download_inner(service, adapter).await;
-    });
-}
-
-async fn run_update_download_inner(
-    service: Arc<DearPingService>,
-    adapter: Arc<dyn PlatformAdapter>,
-) {
-    let status = service.get_update_status();
-    let (Some(url), Some(asset_name)) = (
-        status.asset_download_url.clone(),
-        status.asset_name.clone(),
-    ) else {
-        return;
-    };
-
-    let dest_dir = adapter.app_data_dir().join("updates");
-    let current_ver = status.current_version.clone();
-    *VERIFIED_UPDATE.lock().unwrap() = None;
-    service.set_update_status(UpdateStatusInfo {
-        state: UpdateState::Downloading,
-        downloaded_bytes: 0,
-        error: None,
-        ..status.clone()
-    });
-
-    let svc_for_prog = service.clone();
-    let base_status = status.clone();
-    let download_res = download_verified_release_asset(
-        &url,
-        &dest_dir,
-        &asset_name,
-        &current_ver,
-        move |downloaded, total| {
-            svc_for_prog.set_update_status(UpdateStatusInfo {
-                state: UpdateState::Downloading,
-                downloaded_bytes: downloaded,
-                total_bytes: total.or(base_status.total_bytes),
-                error: None,
-                ..base_status.clone()
-            });
-        },
-    )
-    .await;
-
-    match download_res {
-        Ok(update) => {
-            let path = update.path().to_string_lossy().into_owned();
-            *VERIFIED_UPDATE.lock().unwrap() = Some(update);
-            let cur = service.get_update_status();
-            service.set_update_status(UpdateStatusInfo {
-                state: UpdateState::ReadyToInstall,
-                downloaded_path: Some(path),
-                error: None,
-                ..cur
-            });
-        }
-        Err(err) => {
-            let cur = service.get_update_status();
-            service.set_update_status(UpdateStatusInfo {
-                state: UpdateState::Error,
-                error: Some(err),
-                ..cur
-            });
-        }
-    }
 }
 
 /// Serialize the active-state check and UI delivery with all popup shows. An

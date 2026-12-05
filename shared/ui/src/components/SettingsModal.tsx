@@ -132,18 +132,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const shortcutPageActive = page === "shortcuts" && active && !globalShortcutUnsupported;
 
   const currentShortcut = prefs.quick_send_shortcut ?? DEFAULT_QUICK_SEND_SHORTCUT;
+  const { windowsSpaceLabel } = t.shortcuts;
   const shortcutParts = useMemo(
-    () => formatShortcutParts(currentShortcut, macPlatform),
-    [currentShortcut, macPlatform]
+    () => formatShortcutParts(currentShortcut, macPlatform, windowsSpaceLabel),
+    [currentShortcut, macPlatform, windowsSpaceLabel]
   );
   const shortcutCompact = useMemo(
-    () => formatShortcutCompact(currentShortcut, macPlatform),
-    [currentShortcut, macPlatform]
+    () => formatShortcutCompact(currentShortcut, macPlatform, windowsSpaceLabel),
+    [currentShortcut, macPlatform, windowsSpaceLabel]
   );
   const defaultShortcutCompact = useMemo(
-    () => formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, macPlatform),
-    [macPlatform]
+    () => formatShortcutCompact(DEFAULT_QUICK_SEND_SHORTCUT, macPlatform, windowsSpaceLabel),
+    [macPlatform, windowsSpaceLabel]
   );
+  const displayedShortcutParts = recordingShortcut
+    ? (heldModifiers.length > 0 ? [...heldModifiers, "…"] : [])
+    : shortcutParts;
 
   const commitShortcutRef = useRef<(nextCanonical: string) => Promise<void>>(async () => {});
   commitShortcutRef.current = async (nextCanonical: string) => {
@@ -211,7 +215,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         return;
       }
       if (result.kind === "invalid") {
-        setShortcutError(t.shortcuts.needModifier);
+        setShortcutError(macPlatform ? t.shortcuts.needModifier : t.shortcuts.needWindowsModifier);
         return;
       }
       if (result.kind === "unsupported-keypad") {
@@ -647,6 +651,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                 )}
+                <div className="dp-setting-row-static dp-setting-row-note dp-capture-protection-note">
+                  <span className="dp-helper-text" role="note">{t.captureProtectionLimited}</span>
+                </div>
               </div>
             </div>
 
@@ -740,7 +747,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {page === "shortcuts" && (
           <div className="dp-settings-section">
             <div className="dp-settings-utility-card">
-              <div className="dp-setting-row-static">
+              <div className={`dp-setting-row-static${macPlatform ? "" : " dp-shortcut-row"}`}>
                 <span className="dp-switch-label">{t.shortcuts.quickSendLabel}</span>
                 <button
                   ref={shortcutPillRef}
@@ -758,27 +765,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     setRecordingShortcut((prev) => !prev);
                   }}
                 >
-                  {recordingShortcut ? (
-                    heldModifiers.length > 0 ? (
-                      <>
-                        {heldModifiers.map((part) => (
-                          <span key={part} className="dp-shortcut-key">
-                            {part}
-                          </span>
-                        ))}
-                        <span className="dp-shortcut-key">…</span>
-                      </>
+                  {displayedShortcutParts.length > 0 ? (
+                    macPlatform ? (
+                      displayedShortcutParts.map((part, idx) => (
+                        <span key={`${part}-${idx}`} className="dp-shortcut-key">
+                          {part}
+                        </span>
+                      ))
                     ) : (
-                      <span className="dp-shortcut-prompt">{t.shortcuts.pressKeys}</span>
-                    )
-                  ) : shortcutParts.length > 0 ? (
-                    shortcutParts.map((part, idx) => (
-                      <span key={`${part}-${idx}`} className="dp-shortcut-key">
-                        {part}
+                      <span className="dp-shortcut-key">
+                        {recordingShortcut ? displayedShortcutParts.join(" + ") : shortcutCompact}
                       </span>
-                    ))
+                    )
                   ) : (
-                    <span className="dp-shortcut-prompt">{t.shortcuts.notSet}</span>
+                    <span className="dp-shortcut-prompt">
+                      {recordingShortcut ? t.shortcuts.pressKeys : t.shortcuts.notSet}
+                    </span>
                   )}
                 </button>
               </div>

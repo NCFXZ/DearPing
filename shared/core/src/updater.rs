@@ -59,6 +59,7 @@ pub struct ReleaseCheckResult {
     pub asset_name: Option<String>,
     pub asset_download_url: Option<String>,
     pub asset_size: Option<u64>,
+    asset_digest: Option<String>,
 }
 
 impl ReleaseCheckResult {
@@ -71,7 +72,19 @@ impl ReleaseCheckResult {
             asset_name: None,
             asset_download_url: None,
             asset_size: None,
+            asset_digest: None,
         }
+    }
+
+    /// A staging file can survive restart. Verify it against the current
+    /// release metadata before offering installation again.
+    pub fn cached_update(&self, directory: &Path) -> Option<VerifiedUpdate> {
+        let name = self.asset_name.as_deref().filter(|name| valid_asset_name(name))?;
+        let size = self.asset_size.filter(|size| (1..=MAX_ASSET_BYTES).contains(size))?;
+        let digest = self.asset_digest.clone()?;
+        let update = VerifiedUpdate { path: directory.join(name), size, digest };
+        update.open_for_install(directory).ok()?;
+        Some(update)
     }
 }
 
@@ -141,6 +154,24 @@ fn verify_download_integrity(downloaded: u64, expected_size: u64, digest: &[u8],
     Ok(())
 }
 
+fn windows_asset_arch(name: &str) -> Option<&'static str> {
+    if name.contains("x86_64") {
+        return Some("x86_64");
+    }
+    name.split(['_', '-', '.']).find_map(|token| match token {
+        "x64" | "amd64" => Some("x86_64"),
+        "arm64" | "aarch64" => Some("aarch64"),
+        "x86" | "i386" | "i686" => Some("x86"),
+        _ => None,
+    })
+}
+
+/// Windows installs a setup executable directly while the verified handle is held.
+pub fn is_windows_setup_asset(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe") && (lower.contains("setup") || lower.contains("installer"))
+}
+
 /// Selects the best GitHub Release asset for the target platform (`"windows"` or `"macos"`).
 pub fn select_platform_asset<'a>(
     assets: &'a [GitHubReleaseAsset],
@@ -162,20 +193,27 @@ pub fn select_platform_asset<'a>(
 
         let score = match platform {
             "windows" => {
-                if lower.ends_with(".exe")
-                    && (lower.contains("setup") || lower.contains("installer"))
-                {
-                    100
+                if lower.split(['_', '-', '.']).any(|token| matches!(token, "mac" | "macos" | "darwin" | "osx")) {
+                    continue;
+                }
+                let target_arch = if cfg!(windows) { std::env::consts::ARCH } else { "x86_64" };
+                let asset_arch = windows_asset_arch(&lower);
+                if asset_arch.is_some_and(|arch| arch != target_arch) {
+                    continue;
+                }
+                let exact_arch = u32::from(asset_arch.is_some());
+                if is_windows_setup_asset(&lower) {
+                    100 + exact_arch
                 } else if lower.ends_with(".msi") {
-                    90
+                    90 + exact_arch
                 } else if lower.ends_with(".exe")
                     && (lower.contains("dearping") || lower.contains("win"))
                 {
-                    80
+                    80 + exact_arch
                 } else if lower.ends_with(".exe") {
-                    70
+                    70 + exact_arch
                 } else if lower.ends_with(".zip") && lower.contains("win") {
-                    50
+                    50 + exact_arch
                 } else {
                     0
                 }
@@ -238,6 +276,13 @@ fn select_platform_release(releases: Vec<GitHubRelease>, current_version: &str, 
         // Filter before ranking so a mislabeled link cannot hide a valid installer.
         release.assets.retain(|asset| valid_asset_name(&asset.name)
             && release_asset_tag(&asset.browser_download_url, &asset.name).ok().as_ref() == Some(&release.tag_name));
+        if platform == "windows" {
+            // A setup without complete metadata cannot be downloaded safely.
+            // Leave browser-only Windows assets eligible for manual updates.
+            release.assets.retain(|asset| !is_windows_setup_asset(&asset.name)
+                || ((1..=MAX_ASSET_BYTES).contains(&asset.size)
+                    && asset.digest.as_deref().and_then(parse_sha256).is_some()));
+        }
         let asset = select_platform_asset(&release.assets, platform)?;
         let result = ReleaseCheckResult {
             latest_version: version.to_string(),
@@ -247,6 +292,7 @@ fn select_platform_release(releases: Vec<GitHubRelease>, current_version: &str, 
             asset_name: Some(asset.name.clone()),
             asset_download_url: Some(asset.browser_download_url.clone()),
             asset_size: (asset.size > 0).then_some(asset.size),
+            asset_digest: asset.digest.as_deref().and_then(parse_sha256),
         };
         Some((version, result))
     });
@@ -279,10 +325,19 @@ impl VerifiedUpdate {
         {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_SHARE_READ: u32 = 1;
-            options.share_mode(FILE_SHARE_READ);
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut file = options.open(&canonical).map_err(|e| format!("Could not open verified update: {e}"))?;
         let metadata = file.metadata().map_err(|e| format!("Could not inspect verified update: {e}"))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("The verified update must be a regular file".into());
+            }
+        }
         if !metadata.is_file() || metadata.len() != self.size { return Err("Update integrity check failed".into()); }
 
         let mut hasher = Sha256::new();
@@ -599,7 +654,7 @@ mod tests {
             name: name.into(),
             browser_download_url: format!("https://github.com/NCFXZ/DearPing/releases/download/{tag}/{name}"),
             size: 100,
-            digest: None,
+            digest: Some(format!("sha256:{}", "ab".repeat(32))),
         }
     }
 
@@ -611,6 +666,7 @@ mod tests {
     #[test]
     fn release_check_requires_the_exact_tag_and_ranks_only_matching_installers() {
         let mut release = release("v1.1.0", "DearPing.msi");
+        release.assets[0].digest = None;
         release.assets.insert(0, release_asset("v1.0.0", "old-setup.exe"));
         let result = select_platform_release(vec![release.clone()], "1.0.0", "windows");
         assert!(result.has_update);
@@ -652,11 +708,32 @@ mod tests {
     }
 
     #[test]
+    fn windows_selects_a_complete_setup_when_a_higher_ranked_candidate_cannot_be_verified() {
+        let tag = "v1.3.0";
+        let mut newest = release(tag, "Unfinished-setup.exe");
+        newest.assets[0].size = 0;
+        let mut missing_digest = release_asset(tag, "MissingDigest-setup.exe");
+        missing_digest.digest = None;
+        let mut malformed_digest = release_asset(tag, "MalformedDigest-setup.exe");
+        malformed_digest.digest = Some("sha256:incomplete".into());
+        let mut oversized = release_asset(tag, "Oversized-setup.exe");
+        oversized.size = MAX_ASSET_BYTES + 1;
+        newest.assets.extend([missing_digest, malformed_digest, oversized]);
+        let older = release("v1.2.0", "DearPing_1.2.0-setup.exe");
+        let result = select_platform_release(vec![newest.clone(), older], "1.1.1", "windows");
+        assert_eq!(result.latest_version, "1.2.0");
+        newest.assets.push(release_asset(tag, "DearPing_1.3.0-setup.exe"));
+        let result = select_platform_release(vec![newest], "1.1.1", "windows");
+        assert_eq!(result.asset_name.as_deref(), Some("DearPing_1.3.0-setup.exe"));
+    }
+
+    #[test]
     fn shared_release_keeps_mac_feed_and_deltas_out_of_windows_updates() {
         let tag = "v1.2.0";
         let mut release = release(tag, "DearPing_1.2.0_aarch64.dmg");
         release.assets.push(release_asset(tag, "appcast.xml"));
         release.assets.push(release_asset(tag, "DearPing_1.2.0_from_1.1.0_aarch64.delta"));
+        release.assets.push(release_asset(tag, "DearPing_1.2.0_darwin.zip"));
         assert!(!select_platform_release(vec![release.clone()], "1.1.1", "windows").has_update);
 
         release.assets.push(release_asset(tag, "DearPing_1.2.0_x64-setup.exe"));
@@ -664,6 +741,58 @@ mod tests {
         assert_eq!(mac.asset_name.as_deref(), Some("DearPing_1.2.0_aarch64.dmg"));
         let windows = select_platform_release(vec![release], "1.1.1", "windows");
         assert_eq!(windows.asset_name.as_deref(), Some("DearPing_1.2.0_x64-setup.exe"));
+    }
+
+    #[test]
+    #[cfg(any(not(windows), target_arch = "x86_64"))]
+    fn windows_update_ignores_installers_for_other_architectures() {
+        let tag = "v1.2.1";
+        let mut candidate = release(tag, "DearPing_1.2.1_arm64-setup.exe");
+        candidate.assets.push(release_asset(tag, "DearPing_1.2.1_x86-setup.exe"));
+        assert!(!select_platform_release(vec![candidate.clone()], "1.1.1", "windows").has_update);
+        candidate.assets.push(release_asset(tag, "DearPing-setup.exe"));
+        candidate.assets.push(release_asset(tag, "DearPing_1.2.1_x86_64-setup.exe"));
+        let selected = select_platform_release(vec![candidate], "1.1.1", "windows");
+        assert_eq!(selected.asset_name.as_deref(), Some("DearPing_1.2.1_x86_64-setup.exe"));
+    }
+
+    #[test]
+    fn a_staged_update_from_an_earlier_run_must_match_the_current_release() {
+        let dir = std::env::temp_dir().join(format!("dearping-cached-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let name = "DearPing-setup.exe";
+        let bytes = b"downloaded before restart";
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let mut candidate = release("v1.2.1", name);
+        candidate.assets[0].size = bytes.len() as u64;
+        candidate.assets[0].digest = Some(format!("sha256:{}", hex::encode(Sha256::digest(bytes))));
+        let selected = select_platform_release(vec![candidate], "1.1.1", "windows");
+        assert_eq!(selected.cached_update(&dir).unwrap().path(), path);
+        std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+        assert!(selected.cached_update(&dir).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_verified_setup_rejects_changes_until_the_launcher_releases_it() {
+        let dir = std::env::temp_dir().join(format!("dearping-update-handle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("DearPing-setup.exe");
+        let renamed = dir.join("renamed-setup.exe");
+        let bytes = b"verified installer fixture";
+        std::fs::write(&path, bytes).unwrap();
+        let update = VerifiedUpdate { path: path.clone(), size: bytes.len() as u64, digest: hex::encode(Sha256::digest(bytes)) };
+
+        let (handle, canonical) = update.open_for_install(&dir).unwrap();
+        assert_eq!(std::fs::read(&canonical).unwrap(), bytes);
+        assert!(std::fs::write(&path, b"changed fixture").is_err());
+        assert!(std::fs::rename(&path, &renamed).is_err());
+        drop(handle);
+        std::fs::rename(&path, &renamed).unwrap();
+        assert_eq!(std::fs::read(&renamed).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

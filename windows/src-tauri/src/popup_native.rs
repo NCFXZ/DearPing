@@ -1,6 +1,6 @@
 //! Win32 input for the plain-screen notification shell.
 //!
-//! The shared UI draws the notification inside a transparent canvas (520×224 logical px). As on
+//! The shared UI draws the notification inside a transparent canvas (520×308 logical px). As on
 //! macOS, only the visible shell and an open snooze menu take mouse input; the rest of the canvas
 //! passes clicks and drags to the windows below. A background sampler reports the cursor and every
 //! mouse-down in canvas coordinates, so hover, click-to-expand and outside-click collapse keep
@@ -24,13 +24,20 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, SetActiveWindow, SetFocus, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, PeekMessageW,
-    PostThreadMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowsHookExW, UnhookWindowsHookEx,
-    GWL_EXSTYLE, HC_ACTION, HHOOK, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CMONITORS, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    CallNextHookEx, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic, IsWindowVisible,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, GWL_EXSTYLE, HC_ACTION,
+    HHOOK, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CMONITORS, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WH_MOUSE_LL, WM_APP, WM_ENDSESSION, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_NCDESTROY, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT, ShowWindow,
 };
 
 type PointerHandler = Arc<dyn Fn(f64, f64, bool) + Send + Sync>;
@@ -44,13 +51,19 @@ const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x1;
 /// Thread messages for the press watcher: install / remove the low-level mouse hook.
 const WATCH_PRESSES: u32 = WM_APP + 1;
 const UNWATCH_PRESSES: u32 = WM_APP + 2;
+/// Window messages consumed by our own popup subclass on the Tauri UI thread.
+const ROUTE_POINTER: u32 = WM_APP + 3;
+const SET_FOCUSABLE: u32 = WM_APP + 4;
+const INPUT_SUBCLASS: usize = 1;
 
 #[derive(Default)]
 struct State {
     hwnd: usize,
     visible: bool,
     /// Bumped whenever the notification surface is shown from hidden.
-    session: u64,
+    session: usize,
+    focusable: bool,
+    previous_foreground: Option<PreviousForeground>,
     region: Option<PopupInputRegion>,
     pointer: Option<PointerHandler>,
     click: Option<PointerHandler>,
@@ -59,7 +72,7 @@ struct State {
 
 struct Snapshot {
     hwnd: HWND,
-    session: u64,
+    session: usize,
     /// Presses counted by the hook (meaningful only while `hooked`) and where the latest one landed.
     presses: u64,
     press_point: POINT,
@@ -120,9 +133,80 @@ impl PopupInput {
         let mut state = self.lock();
         state.visible = false;
         state.region = None;
+        state.focusable = false;
+        state.previous_foreground = None;
         drop(state);
         self.post_to_watcher(UNWATCH_PRESSES);
         self.wake.notify_all();
+    }
+
+    pub fn is_focusable(&self, hwnd: HWND) -> bool {
+        let state = self.lock();
+        state.hwnd == hwnd as usize && state.focusable
+    }
+
+    pub fn set_focusable(&self, focusable: bool) {
+        let (hwnd, session) = {
+            let state = self.lock();
+            if !state.visible { return; }
+            (state.hwnd as HWND, state.session)
+        };
+        unsafe {
+            if GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId() {
+                self.apply_focusable(hwnd, session, focusable);
+            } else {
+                PostMessageW(hwnd, SET_FOCUSABLE, usize::from(focusable), session as LPARAM);
+            }
+        }
+    }
+
+    fn apply_focusable(&self, hwnd: HWND, session: usize, focusable: bool) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let previous = {
+            let mut state = self.lock();
+            if !state.visible || state.hwnd != hwnd as usize || state.session != session || state.focusable == focusable {
+                return;
+            }
+            state.focusable = focusable;
+            if focusable {
+                state.previous_foreground = (foreground != hwnd).then(|| PreviousForeground::of(foreground)).flatten();
+                None
+            } else {
+                state.previous_foreground.take()
+            }
+        };
+
+        // Apply on the owning thread, preserving the layered pointer-routing style.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = if focusable { style & !(WS_EX_NOACTIVATE as isize) } else { style | WS_EX_NOACTIVATE as isize };
+            if style != next {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+
+            if focusable {
+                if foreground != hwnd { SetForegroundWindow(hwnd); }
+                if GetForegroundWindow() == hwnd && IsChild(hwnd, GetFocus()) == 0 {
+                    // Wry's WM_SETFOCUS handler moves focus into the WebView2 controller.
+                    SetFocus(hwnd);
+                }
+            } else if GetForegroundWindow() == hwnd {
+                if let Some(target) = previous.and_then(PreviousForeground::available) {
+                    SetForegroundWindow(target);
+                }
+                if GetForegroundWindow() == hwnd {
+                    SetFocus(std::ptr::null_mut());
+                    SetActiveWindow(std::ptr::null_mut());
+                }
+            }
+        }
+    }
+
+    fn current_session(&self, hwnd: HWND, session: usize) -> bool {
+        let state = self.lock();
+        state.visible && state.hwnd == hwnd as usize && state.session == session
     }
 
     /// Geometry is meaningful only for the surface currently on screen.
@@ -207,6 +291,62 @@ impl PopupInput {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PreviousForeground {
+    hwnd: usize,
+    process: u32,
+    thread: u32,
+}
+
+impl PreviousForeground {
+    fn of(hwnd: HWND) -> Option<Self> {
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+        (thread != 0).then_some(Self { hwnd: hwnd as usize, process, thread })
+    }
+
+    fn available(self) -> Option<HWND> {
+        let hwnd = self.hwnd as HWND;
+        (Self::of(hwnd) == Some(self) && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 })
+            .then_some(hwnd)
+    }
+}
+
+pub fn configure_input_routing(hwnd: HWND) -> bool {
+    // The configure hook is already on the UI thread and may run again on an existing popup.
+    unsafe { SetWindowSubclass(hwnd, Some(popup_subclass), INPUT_SUBCLASS, 0) != 0 }
+}
+
+unsafe extern "system" fn popup_subclass(
+    hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _data: usize,
+) -> LRESULT {
+    match message {
+        ROUTE_POINTER => {
+            if popup_input().current_session(hwnd, lparam as usize) {
+                set_click_through(hwnd, wparam != 0);
+            }
+            return 0;
+        }
+        SET_FOCUSABLE => {
+            popup_input().apply_focusable(hwnd, lparam as usize, wparam != 0);
+            return 0;
+        }
+        // A canceled shutdown leaves the draft and notification where they were. The runtime
+        // also handles committed session endings on its own event-loop window.
+        WM_QUERYENDSESSION => return 1,
+        WM_ENDSESSION if wparam != 0 => {
+            popup_input().hidden();
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        WM_NCDESTROY => {
+            popup_input().hidden();
+            RemoveWindowSubclass(hwnd, Some(popup_subclass), id);
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}
+
 /// Runs for every mouse event system-wide while the notification is visible: count and return.
 unsafe extern "system" fn count_press(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam != 0
@@ -218,7 +358,7 @@ unsafe extern "system" fn count_press(code: i32, wparam: WPARAM, lparam: LPARAM)
 
 #[derive(Default)]
 struct Sampler {
-    session: Option<u64>,
+    session: Option<usize>,
     buttons_down: bool,
     seen_presses: u64,
     /// A press that started on the visible shell keeps input until release.
@@ -268,7 +408,9 @@ impl Sampler {
         self.buttons_down = buttons;
 
         let capture = self.owns_drag || (!self.external_drag && over_shell);
-        if capture == click_through { set_click_through(s.hwnd, !capture); }
+        if capture == click_through {
+            unsafe { PostMessageW(s.hwnd, ROUTE_POINTER, usize::from(!capture), s.session as LPARAM); }
+        }
 
         let sample = (x, y, inside_window);
         if self.last_pointer != Some(sample) {
@@ -278,7 +420,7 @@ impl Sampler {
 
         if self.display_checked.is_none_or(|at| at.elapsed() >= DISPLAY_CHECK_INTERVAL) {
             self.display_checked = Some(Instant::now());
-            let signature = display_signature();
+            let signature = display_signature(s.hwnd);
             if self.display_signature.is_some_and(|previous| previous != signature) {
                 if let Some(display) = &s.display { display(); }
             }
@@ -370,19 +512,51 @@ fn frame_contains(frame: &PopupInputFrame, x: f64, y: f64) -> bool {
 struct DisplaySignature {
     monitors: i32,
     primary: (i32, i32, i32, i32),
+    work_area: (i32, i32, i32, i32),
+    dpi: u32,
     virtual_screen: (i32, i32, i32, i32),
     mirrored: bool,
 }
 
-fn display_signature() -> DisplaySignature {
+fn primary_monitor_info() -> Option<MONITORINFO> {
     unsafe {
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         let primary = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let rect = if GetMonitorInfoW(primary, &mut info) != 0 { info.rcMonitor } else { RECT { left: 0, top: 0, right: 0, bottom: 0 } };
+        (GetMonitorInfoW(primary, &mut info) != 0).then_some(info)
+    }
+}
+
+pub fn position_on_primary_work_area(hwnd: HWND) -> bool {
+    let Some(info) = primary_monitor_info() else { return false; };
+    let mut bounds = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        if GetWindowRect(hwnd, &mut bounds) == 0 { return false; }
+        let center = |bounds: RECT| -> bool {
+            let (x, y) = position_at_top(info.rcWork, bounds.right - bounds.left);
+            if (bounds.left, bounds.top) == (x, y) { return true; }
+            SetWindowPos(hwnd, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != 0
+        };
+        if !center(bounds) { return false; }
+        // Moving across monitors can synchronously resize the window via WM_DPICHANGED.
+        GetWindowRect(hwnd, &mut bounds) != 0 && center(bounds)
+    }
+}
+
+fn position_at_top(work_area: RECT, width: i32) -> (i32, i32) {
+    let space = (work_area.right - work_area.left - width) / 2;
+    (work_area.left + space.max(0), work_area.top)
+}
+
+fn display_signature(hwnd: HWND) -> DisplaySignature {
+    let monitor = primary_monitor_info();
+    let edges = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+    unsafe {
         DisplaySignature {
             monitors: GetSystemMetrics(SM_CMONITORS),
-            primary: (rect.left, rect.top, rect.right, rect.bottom),
+            primary: monitor.as_ref().map_or((0, 0, 0, 0), |info| edges(info.rcMonitor)),
+            work_area: monitor.as_ref().map_or((0, 0, 0, 0), |info| edges(info.rcWork)),
+            dpi: GetDpiForWindow(hwnd),
             virtual_screen: (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
                 GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)),
             mirrored: displays_mirrored(),
@@ -431,7 +605,7 @@ mod tests {
 
     #[test]
     fn only_the_visible_shell_and_open_menu_take_input() {
-        // Compact plain shell: 200×38 centered in the 520×224 canvas.
+        // Compact plain shell: 200×38 centered in the 520×308 canvas.
         let compact = notch(160.0, 200.0, 38.0);
         assert!(region_contains(&compact, 260.0, 20.0));
         assert!(region_contains(&compact, 161.0, 1.0), "top corners stay attached to the screen edge");
@@ -469,8 +643,19 @@ mod tests {
 
     #[test]
     fn current_display_topology_can_be_queried() {
-        let signature = display_signature();
+        let signature = display_signature(std::ptr::null_mut());
         assert!(signature.monitors >= 1);
         assert_eq!(signature.mirrored, displays_mirrored());
+    }
+
+    #[test]
+    fn popup_placement_uses_work_area_and_signed_physical_coordinates() {
+        let area = RECT { left: -1920, top: -1030, right: 0, bottom: 0 };
+        for (scale, expected_x) in [(100, -1220), (125, -1285), (150, -1350), (175, -1415), (200, -1480)] {
+            assert_eq!(position_at_top(area, 520 * scale / 100), (expected_x, -1030));
+        }
+        let top_taskbar = RECT { left: 0, top: 52, right: 1920, bottom: 1080 };
+        assert_eq!(position_at_top(top_taskbar, 1040), (440, 52));
+        assert_eq!(position_at_top(top_taskbar, 2000), (0, 52));
     }
 }

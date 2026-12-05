@@ -267,6 +267,7 @@ export interface Messages {
   autoExpandLabel: string;
   hideOnShareLabel: string;
   captureProtectionUnavailable: string;
+  captureProtectionLimited: string;
   versionLabel: string;
   autoDownloadUpdatesLabel: string;
   checkUpdatesBtn: string;
@@ -279,6 +280,7 @@ export interface Messages {
   installUpdateBtn: string;
   openReleasePageBtn: string;
   updateFailedLabel: string;
+  updateRetryBtn: string;
   quitApp: string;
 
   // Sync sub-page
@@ -349,6 +351,8 @@ export interface Messages {
     resetDefault: string;
     clearShortcut: string;
     needModifier: string;
+    needWindowsModifier: string;
+    windowsSpaceLabel: string;
     keypadUnsupported: string;
     saved: string;
     cleared: string;
@@ -378,6 +382,10 @@ const ZH_CN: Messages = {
     autostart_requires_approval: "请在系统设置的登录项中允许心念开机启动",
     autostart_save_failed: "设置未保存，系统自启已恢复原状，请重试",
     autostart_restore_failed: "设置未保存，请检查系统的启动应用设置",
+    update_in_progress: "正在处理更新，请稍后再试",
+    update_check_failed: "无法检查更新，请重试",
+    update_download_failed: "更新下载失败，请重试",
+    update_install_failed: "无法启动安装，请重新检查更新",
     "当前没有可回复的提醒": "当前没有可回复的提醒",
     "该提醒已关闭或已切换": "该提醒已关闭或已切换",
     "好友请求无法直接回复": "好友请求无法直接回复",
@@ -624,6 +632,7 @@ const ZH_CN: Messages = {
   autoExpandLabel: "自动展开通知",
   hideOnShareLabel: "共享屏幕时不显示弹窗",
   captureProtectionUnavailable: "当前系统无法检测远程屏幕共享。",
+  captureProtectionLimited: "检测到共享时可隐藏通知。本机录屏可能显示通知。",
   versionLabel: "软件版本",
   autoDownloadUpdatesLabel: "自动下载更新",
   checkUpdatesBtn: "检查更新",
@@ -635,7 +644,8 @@ const ZH_CN: Messages = {
   readyToInstallLabel: (ver) => `v${ver} 已就绪`,
   installUpdateBtn: "安装更新",
   openReleasePageBtn: "前往下载",
-  updateFailedLabel: "检查失败",
+  updateFailedLabel: "更新失败",
+  updateRetryBtn: "重试",
   quitApp: "退出心念",
 
   enableE2eeSync: "启用跨设备加密同步（AES-256-GCM）",
@@ -701,6 +711,8 @@ const ZH_CN: Messages = {
     resetDefault: "恢复默认",
     clearShortcut: "清除",
     needModifier: "请包含 Control、Option 或 Command 键",
+    needWindowsModifier: "请包含 Ctrl、Alt 或 Win 键",
+    windowsSpaceLabel: "空格",
     keypadUnsupported: "请使用主键盘上的按键",
     saved: "快捷键已更新",
     cleared: "快捷键已清除",
@@ -762,6 +774,10 @@ const ZH_TW: Messages = {
     autostart_requires_approval: "請在系統設定的登入項目中允許心念自動啟動",
     autostart_save_failed: "設定未儲存，系統自動啟動已恢復原狀，請重試",
     autostart_restore_failed: "設定未儲存，請檢查系統的啟動應用程式設定",
+    update_in_progress: "正在處理更新，請稍後再試",
+    update_check_failed: "無法檢查更新，請重試",
+    update_download_failed: "更新下載失敗，請重試",
+    update_install_failed: "無法啟動安裝，請重新檢查更新",
     "当前没有可回复的提醒": "目前沒有可回覆的提醒",
     "该提醒已关闭或已切换": "此提醒已關閉或已切換",
     "好友请求无法直接回复": "好友請求無法直接回覆",
@@ -1008,6 +1024,7 @@ const ZH_TW: Messages = {
   autoExpandLabel: "自動展開通知",
   hideOnShareLabel: "共享螢幕時不顯示彈窗",
   captureProtectionUnavailable: "目前的系統無法偵測遠端螢幕共享。",
+  captureProtectionLimited: "偵測到共享時可隱藏通知。本機錄影可能顯示通知。",
   versionLabel: "軟體版本",
   autoDownloadUpdatesLabel: "自動下載更新",
   checkUpdatesBtn: "檢查更新",
@@ -1019,7 +1036,8 @@ const ZH_TW: Messages = {
   readyToInstallLabel: (ver) => `v${ver} 已就緒`,
   installUpdateBtn: "安裝更新",
   openReleasePageBtn: "前往下載",
-  updateFailedLabel: "檢查失敗",
+  updateFailedLabel: "更新失敗",
+  updateRetryBtn: "重試",
   quitApp: "結束心念",
 
   enableE2eeSync: "啟用跨裝置加密同步（AES-256-GCM）",
@@ -1085,6 +1103,8 @@ const ZH_TW: Messages = {
     resetDefault: "恢復預設",
     clearShortcut: "清除",
     needModifier: "請包含 Control、Option 或 Command 鍵",
+    needWindowsModifier: "請包含 Ctrl、Alt 或 Win 鍵",
+    windowsSpaceLabel: "空格",
     keypadUnsupported: "請使用主鍵盤上的按鍵",
     saved: "快捷鍵已更新",
     cleared: "快捷鍵已清除",
@@ -1146,6 +1166,10 @@ const EN: Messages = {
     autostart_requires_approval: "Allow DearPing in System Settings under Login Items.",
     autostart_save_failed: "Settings were not saved. Startup was restored. Please try again.",
     autostart_restore_failed: "Settings were not saved. Check this app in your system's startup settings.",
+    update_in_progress: "An update is in progress. Try again in a moment.",
+    update_check_failed: "Could not check for updates. Try again.",
+    update_download_failed: "Could not download the update. Try again.",
+    update_install_failed: "Could not start the installer. Check for updates again.",
     "当前没有可回复的提醒": "There is no active notification to reply to",
     "该提醒已关闭或已切换": "This notification has closed or changed",
     "好友请求无法直接回复": "Friend requests cannot be replied to directly",
@@ -1393,6 +1417,7 @@ const EN: Messages = {
   autoExpandLabel: "Auto-expand notifications",
   hideOnShareLabel: "Hide while screen sharing",
   captureProtectionUnavailable: "This system can’t detect remote screen sharing.",
+  captureProtectionLimited: "Screen sharing can hide notifications. Local recordings may still show them.",
   versionLabel: "Version",
   autoDownloadUpdatesLabel: "Auto-download updates",
   checkUpdatesBtn: "Check",
@@ -1405,7 +1430,8 @@ const EN: Messages = {
   readyToInstallLabel: (ver) => `v${ver} ready`,
   installUpdateBtn: "Install",
   openReleasePageBtn: "Open Release",
-  updateFailedLabel: "Check failed",
+  updateFailedLabel: "Update failed",
+  updateRetryBtn: "Retry",
   quitApp: "Quit DearPing",
 
   enableE2eeSync: "Enable E2EE sync (AES-256-GCM)",
@@ -1471,6 +1497,8 @@ const EN: Messages = {
     resetDefault: "Reset Default",
     clearShortcut: "Clear",
     needModifier: "Include Control, Option, or Command",
+    needWindowsModifier: "Include Ctrl, Alt, or Win",
+    windowsSpaceLabel: "Space",
     keypadUnsupported: "Use a key on the main keyboard.",
     saved: "Shortcut updated",
     cleared: "Shortcut cleared",

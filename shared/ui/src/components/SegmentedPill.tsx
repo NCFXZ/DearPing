@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { isComposingKey } from "../utils/keyboard";
 
 export interface SegmentedOption<T extends string = string> {
   value: T;
@@ -15,6 +16,7 @@ interface SegmentedPillProps<T extends string = string> {
   options: SegmentedOption<T>[];
   value: T;
   onChange: (value: T) => void;
+  ariaLabel: string;
   size?: "md" | "lg";
   className?: string;
   disabled?: boolean;
@@ -24,6 +26,7 @@ export function SegmentedPill<T extends string = string>({
   options,
   value,
   onChange,
+  ariaLabel,
   size = "md",
   className = "",
   disabled = false,
@@ -74,11 +77,30 @@ export function SegmentedPill<T extends string = string>({
     return () => ro.disconnect();
   }, []);
 
+  const tabStop = options.find((option) => option.value === value)?.value ?? options[0]?.value;
+
+  function navigate(event: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey || isComposingKey(event.nativeEvent)) return;
+    let nextIndex: number;
+    switch (event.key) {
+      case "ArrowLeft": nextIndex = (index + options.length - 1) % options.length; break;
+      case "ArrowRight": nextIndex = (index + 1) % options.length; break;
+      case "Home": nextIndex = 0; break;
+      case "End": nextIndex = options.length - 1; break;
+      default: return;
+    }
+    const next = options[nextIndex].value;
+    event.preventDefault();
+    btnRefs.current.get(next)?.focus();
+    if (next !== value) onChange(next);
+  }
+
   return (
     <div
       ref={trackRef}
       className={`dp-segment dp-segment-${size} ${className}`}
       role="tablist"
+      aria-label={ariaLabel}
     >
       {thumb.ready && (
         <div
@@ -91,7 +113,7 @@ export function SegmentedPill<T extends string = string>({
         />
       )}
 
-      {options.map((opt) => {
+      {options.map((opt, index) => {
         const isActive = opt.value === value;
         return (
           <button
@@ -104,9 +126,11 @@ export function SegmentedPill<T extends string = string>({
             disabled={disabled}
             role="tab"
             aria-selected={isActive}
+            tabIndex={opt.value === tabStop ? 0 : -1}
             title={opt.title}
             className={`dp-segment-btn ${isActive ? "active" : ""}`}
             onClick={() => onChange(opt.value)}
+            onKeyDown={(event) => navigate(event, index)}
           >
             <span>{opt.label}</span>
             {opt.trailing}

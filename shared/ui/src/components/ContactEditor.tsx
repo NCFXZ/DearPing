@@ -153,6 +153,7 @@ export const ContactEditor: React.FC<ContactEditorProps> = ({
           <div className="dp-field-group">
             <label>{t.relationLabel}</label>
             <SegmentedPill
+              ariaLabel={t.relationLabel}
               className="dp-segment-3"
               value={relation}
               onChange={(value) => setRelationDraft(value === initialRelation ? null : value)}

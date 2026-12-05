@@ -11,12 +11,12 @@
 
 | 平台 | 下载 |
 | --- | --- |
-| macOS 13 及以上，Apple Silicon | [心念 1.2.0 · DMG](https://github.com/NCFXZ/DearPing/releases/download/v1.2.0/DearPing_1.2.0_aarch64.dmg) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.0) |
-| Windows x64 | [心念 1.1.1 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.1.1/DearPing_1.1.1_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.1.1) |
+| macOS 13 及以上，Apple Silicon | [心念 1.2.1 · DMG](https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_aarch64.dmg) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1) |
+| Windows x64 | [心念 1.2.1 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1) |
 
 Mac 上打开 DMG，将心念拖到「应用程序」，启动后点击菜单栏的双心图标。此版本采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
 
-验收记录见 [macOS 1.2.0](PROGRESS.md) 和 [Windows 1.1.1](RELEASE_VALIDATION_1.1.1.md)。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](../macos/KNOWN_ISSUES.md)。Windows 后续适配和验收见 [1.1.1 → 1.2.0 交接](WINDOWS_1.1.1_TO_1.2.0.md)。
+验收记录见 [macOS 1.2.1](PROGRESS.md#2026-12-04--121-发布验收) 和 [Windows 1.2.1](PROGRESS.md#2026-12-05--windows-121-发布验收)。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](../macos/KNOWN_ISSUES.md)。
 
 ## 本地构建
 

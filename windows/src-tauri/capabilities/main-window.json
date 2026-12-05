@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/windows-schema.json",
+  "identifier": "main-window",
+  "description": "Native title-bar interactions for the Windows main popover",
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

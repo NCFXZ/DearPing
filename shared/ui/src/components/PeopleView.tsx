@@ -146,6 +146,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   return (
     <div className="dp-settings-view">
       <SegmentedPill
+        ariaLabel={t.navPeople}
         className="dp-segment-2"
         value={tab}
         onChange={(next) => { if (next !== tab) onTabChange(next); }}

@@ -216,6 +216,11 @@ const PopupCardInner: React.FC = () => {
   const [quickSendText, setQuickSendText] = useState("");
   const [quickSendSending, setQuickSendSending] = useState(false);
   const quickSendSendingRef = useRef(false);
+  // WebView2 can deliver the notice created by a send before the command's response.
+  // Hold it outside the shown-notice refs so the response hands off with the same
+  // arrival motion as when the response comes first (macOS).
+  // undefined means no event during the send; null means the host withdrew it.
+  const sendArrivalRef = useRef<PopupPayload | null | undefined>(undefined);
   const [quickSendSent, setQuickSendSent] = useState(false);
   const [quickSendError, setQuickSendError] = useState<string | null>(null);
   const [quickSendMenu, setQuickSendMenu] = useState<{
@@ -681,6 +686,7 @@ const PopupCardInner: React.FC = () => {
     clearPopupInput();
     activeIdRef.current = null;
     activePayloadRef.current = null;
+    sendArrivalRef.current = undefined;
     setSnoozeMenu(null);
     setQuickSendMenu(null);
     quickSendSessionRef.current = null;
@@ -707,6 +713,10 @@ const PopupCardInner: React.FC = () => {
     const motion = macMotionRef.current;
     if (motion.swap && nextActive && samePopupNotification(motion.swap.next, nextActive)) {
       motion.swap.next = nextActive;
+    }
+    const heldArrival = sendArrivalRef.current;
+    if (nextActive && heldArrival && samePopupNotification(heldArrival, nextActive)) {
+      sendArrivalRef.current = nextActive;
     }
     if (nextActive && samePopupNotification(activePayloadRef.current, nextActive)) {
       const prevCount = prev && samePopupNotification(prev, nextActive)
@@ -895,12 +905,14 @@ const PopupCardInner: React.FC = () => {
     setQuickSendOpen(false);
     if (notifyHost) void api.closeQuickSend(revision).catch(() => {});
 
-    const pending = handoffToPayload ?? activePayloadRef.current;
+    const handoff = handoffToPayload ?? sendArrivalRef.current;
+    sendArrivalRef.current = undefined;
+    const pending = handoff ?? activePayloadRef.current;
     if (pending) {
       quickSendMountedRef.current = false;
       setQuickSendMounted(false);
-      if (handoffToPayload) {
-        showReplacementRef.current(handoffToPayload);
+      if (handoff) {
+        showReplacementRef.current(handoff);
       } else {
         const nextMode: IslandMode = pending.auto_expand ? "expanded" : "compact";
         setMacExpandedMounted(pending.auto_expand);
@@ -956,6 +968,8 @@ const PopupCardInner: React.FC = () => {
 
   // Measure message line height to choose 1-line (124px), 2-line (136px), or >2-line 2.5-line soft-fade scroll (150px)
   useLayoutEffect(() => {
+    // A notice can arrive before the quick-send composer gives up its DOM.
+    if (quickSendMounted) return;
     const measure = msgMeasureRef.current;
     const scroller = msgScrollRef.current;
     if (!payload || !measure) {
@@ -997,7 +1011,7 @@ const PopupCardInner: React.FC = () => {
       scroller.scrollTop = 0;
     }
     setScrollFade(overflow ? "bottom" : "none");
-  }, [payload?.id, messageText, islandMode, macExpandedMounted, replyOpen, stageHeight]);
+  }, [payload?.id, messageText, islandMode, macExpandedMounted, quickSendMounted, replyOpen, stageHeight]);
 
   useLayoutEffect(() => {
     if (!quickSendMounted) return;
@@ -1048,7 +1062,7 @@ const PopupCardInner: React.FC = () => {
     if (bodyRef.current) observer.observe(bodyRef.current);
     if (replyOpen && replyDrawerRef.current) observer.observe(replyDrawerRef.current);
     return () => observer.disconnect();
-  }, [mac, macExpandedMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout, replyOpen, replyPresence.item]);
+  }, [mac, macExpandedMounted, quickSendMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout, replyOpen, replyPresence.item]);
 
   const updateScrollMask = () => {
     const el = msgScrollRef.current;
@@ -1302,7 +1316,7 @@ const PopupCardInner: React.FC = () => {
   }, []);
 
   useLayoutEffect(() => {
-    if (!payload || !wingMetrics) return;
+    if (!payload || !wingMetrics || quickSendMounted) return;
     if (!senderLabelRef.current || !noticeLabelRef.current) return;
     // Measure unscaled intrinsic widths even if a compact transform was active.
     const compactEl = compactRef.current;
@@ -1320,7 +1334,7 @@ const PopupCardInner: React.FC = () => {
     if (compactEl && savedTransform && savedTransform !== "none") compactEl.style.transform = savedTransform;
     setCompactContent(previous => previous?.left === next.left && previous.right === next.right ? previous : next);
     setCompactMeasuredId(popupIdentityKey(payload));
-  }, [payload, queuedRemaining, wingMetrics, layout, t]);
+  }, [payload, queuedRemaining, wingMetrics, layout, quickSendMounted, t]);
 
   useEffect(() => {
     const state = interactionRef.current;
@@ -1439,12 +1453,22 @@ const PopupCardInner: React.FC = () => {
     const triggerPopup = (next: PopupPayload) => {
       if (quitTokenRef.current !== null) return;
       if (quickSendOpenRef.current) {
+        if (quickSendSendingRef.current) {
+          sendArrivalRef.current = next;
+          return;
+        }
         // Keep Quick-Send undisturbed while the user is composing; hand off seamlessly on close.
+        sendArrivalRef.current = undefined;
         activeIdRef.current = next.id;
         activePayloadRef.current = next;
         setLiveQueuedRemaining(next.queued_remaining ?? 0);
         setPayload(next);
         return;
+      }
+      if (quickSendMountedRef.current) {
+        // The arriving notice interrupts the close, so departure can no longer unmount the composer.
+        quickSendMountedRef.current = false;
+        setQuickSendMounted(false);
       }
       setActionFailed(false);
       const reference = isMacPopup(layoutRef.current);
@@ -1639,6 +1663,7 @@ const PopupCardInner: React.FC = () => {
       else {
         pendingReplacementRef.current = null;
         activePayloadRef.current = null;
+        sendArrivalRef.current = quickSendSendingRef.current ? null : undefined;
         setLiveQueuedRemaining(null);
         setSnoozeMenu(null);
         activeIdRef.current = null;
@@ -2114,6 +2139,7 @@ const PopupCardInner: React.FC = () => {
       return;
     }
     quickSendSendingRef.current = true;
+    sendArrivalRef.current = undefined;
     setQuickSendSending(true);
     setQuickSendError(null);
     setQuickSendMenu(null);
@@ -2125,8 +2151,9 @@ const PopupCardInner: React.FC = () => {
       if (quickSendSessionRef.current !== revision) return;
       writeStoredLastTarget(quickSendTargetId);
       setQuickSendText("");
-      if (next.active_popup && (!activePayloadRef.current || !samePopupNotification(activePayloadRef.current, next.active_popup))) {
-        closeQuickSend({ handoffToPayload: next.active_popup });
+      const handoff = sendArrivalRef.current === undefined ? next.active_popup : sendArrivalRef.current;
+      if (handoff && !samePopupNotification(activePayloadRef.current, handoff)) {
+        closeQuickSend({ handoffToPayload: handoff });
         return;
       }
       setQuickSendSent(true);
@@ -2144,6 +2171,9 @@ const PopupCardInner: React.FC = () => {
       if (quickSendSessionRef.current === revision) {
         quickSendSendingRef.current = false;
         setQuickSendSending(false);
+        // A notice this send did not hand off waits under the composer like any other.
+        const arrival = sendArrivalRef.current;
+        if (arrival) showReplacementRef.current(arrival);
       }
     }
   };

@@ -610,7 +610,7 @@ export const CreateView: React.FC<CreateViewProps> = ({
 
           <div className="dp-form-row" data-flip="when-row">
             <span className="dp-row-label">{t.labelWhen}</span>
-            <SegmentedPill value={when} onChange={handleWhenChange} options={whenOptions} />
+            <SegmentedPill ariaLabel={t.labelWhen} value={when} onChange={handleWhenChange} options={whenOptions} />
           </div>
         </div>
 

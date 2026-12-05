@@ -2,11 +2,10 @@ use dearping_core::domain::{
     AppLanguage, AppPreferences, AppStateSnapshot, CreateReminderInput, PatchContactInput,
     PatchReminderInput, PopupPayload,
     PreferencesPatch, SendInstantPingInput, SyncSettings, UpdateProfileInput, UpdateReminderInput,
-    UpdateState, UpdateStatusInfo, UpsertContactInput,
+    UpsertContactInput,
 };
 use dearping_core::platform::{PlatformAdapter, PopupInputRegion, PopupLayout, SystemAppearance, WindowBackdrop};
 use dearping_core::service::DearPingService;
-use dearping_core::updater::GITHUB_RELEASES_PAGE;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
@@ -487,9 +486,8 @@ fn apply_preference_side_effects(
     } else if !state.native_updater_started
         && !prev.auto_download_updates
         && preferences.auto_download_updates
-        && snap.update_status.state == UpdateState::Available
     {
-        crate::spawn_update_download(state.service.clone(), state.adapter.clone());
+        crate::updates::spawn_release_download(state.service.clone(), state.adapter.clone(), false);
     }
 }
 
@@ -498,7 +496,7 @@ pub fn check_for_updates(state: State<'_, SharedAppState>) -> AppStateSnapshot {
     if state.native_updater_started {
         state.adapter.check_native_updates();
     } else {
-        crate::spawn_update_check(state.service.clone(), state.adapter.clone(), true);
+        crate::updates::spawn_release_check(state.service.clone(), state.adapter.clone(), true);
     }
     state.service.get_snapshot()
 }
@@ -510,7 +508,7 @@ pub fn download_update(state: State<'_, SharedAppState>) -> AppStateSnapshot {
         state.service.clear_update_notice();
         state.adapter.answer_native_update(true);
     } else {
-        crate::spawn_update_download(state.service.clone(), state.adapter.clone());
+        crate::updates::spawn_release_download(state.service.clone(), state.adapter.clone(), true);
     }
     state.service.get_snapshot()
 }
@@ -547,19 +545,11 @@ pub async fn resolve_update_notice(
         return completed.await.map_err(|error| error.to_string())?;
     }
 
-    let Some((kind, _)) = state.service.resolve_update_notice(&expected, remind_days)? else {
-        return Ok(ClientSnapshot::for_window(state.service.get_snapshot(), &window));
-    };
+    let should_exit = crate::updates::resolve_release_notice(
+        state.service.clone(), state.adapter.clone(), &expected, remind_days,
+    ).await?;
     let snapshot = ClientSnapshot::for_window(state.service.get_snapshot(), &window);
-    if accept {
-        match kind {
-            UpdateNoticeKind::Available if state.adapter.supports_in_app_updates() => {
-                crate::spawn_update_download(state.service.clone(), state.adapter.clone());
-            }
-            // Without an in-app installer both stages continue on the release page.
-            _ => install_update(app, state).await?,
-        }
-    }
+    if should_exit { app.exit(0); }
     Ok(snapshot)
 }
 
@@ -570,42 +560,10 @@ pub async fn install_update(app: AppHandle, state: State<'_, SharedAppState>) ->
         state.adapter.answer_native_update(true);
         return Ok(());
     }
-    let operation = crate::UpdateOperation::begin().ok_or("Update is already in progress")?;
-    let status = state.service.get_update_status();
-    if status.state == UpdateState::ReadyToInstall {
-        let verified = crate::VERIFIED_UPDATE.lock().unwrap().clone();
-        let adapter = state.adapter.clone();
-        let service = state.service.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let _operation = operation;
-            let result = (|| {
-                let update = verified.ok_or("Update must be downloaded again")?;
-                if status.downloaded_path.as_deref() != update.path().to_str() {
-                    return Err("Update must be downloaded again".into());
-                }
-                let (_verified_handle, path) = update.open_for_install(&adapter.app_data_dir().join("updates"))?;
-                adapter.install_update_file(&path)
-            })();
-            if let Err(error) = &result {
-                *crate::VERIFIED_UPDATE.lock().unwrap() = None;
-                service.set_update_status(UpdateStatusInfo {
-                    state: UpdateState::Error,
-                    downloaded_path: None,
-                    error: Some(error.clone()),
-                    ..status
-                });
-            }
-            result
-        }).await.map_err(|error| error.to_string())?;
-        if result? { app.exit(0); }
-        return Ok(());
+    if crate::updates::install_release(state.service.clone(), state.adapter.clone()).await? {
+        app.exit(0);
     }
-    let url = status
-        .release_url
-        .as_deref()
-        .unwrap_or(GITHUB_RELEASES_PAGE);
-    if !dearping_core::updater::is_trusted_release_page(url) { return Err("Untrusted release page".into()); }
-    state.adapter.open_external_url(url)
+    Ok(())
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@
 
 mod platform_windows;
 mod popup_native;
+mod quick_send_hotkey;
 mod tray_artwork;
 
 use std::sync::Arc;

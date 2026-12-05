@@ -985,3 +985,30 @@
 - **安装包（macos）**　1.2.1（1202）Apple Silicon 安装包为 14,013,283 字节，SHA-256 为 `f763588ad5c906a8429a4cb8d51a04f3d1c867efaaa448b1f7d011583050dc0f`。支持 macOS 13 及以上，保留 hardened runtime 与 ad-hoc 签名，Apple 公证待 Developer ID 凭据。Mac 继续使用独立的签名清单和更新资产。 [Mac 更新清单](https://raw.githubusercontent.com/NCFXZ/DearPing/macos-update-feed/appcast.xml)
 - **升级复验（macos）**　只读挂载校验 Finder 拖放布局、三语应用名、两个通知及许可文件、Sparkle 框架、代码签名和 arm64。用临时资料分别从 1.1.0、1.1.1 和 1.2.0 正式构建覆盖安装，设备身份、联系人配对、提醒、消息及历史保留，重启和重复启动门禁通过。 [1.2.1 发行](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1)
 - **交接（docs）**　按要求保留七条中英文更新内容。Windows 手册汇总 1.1.1 起的共享改动、Windows 专属待修项和本轮验收发现。Windows WebView2、系统输入法、热键、捕获保护、实体 DPI 和 NSIS 实机验收在 Windows 平台执行。本轮证据存于 `release-artifacts/release-1.2.1/`。 [双语更新日志](CHANGELOG_1.2.1.md) · [Windows 1.1.1 → 1.2.1](WINDOWS_1.1.1_TO_1.2.1.md)
+
+## 2026-12-04 · Windows 1.2.1 功能对齐与验收
+
+- **Windows 宿主**　NSIS x64、Cargo 和 Tauri 版本统一到 1.2.1，Windows 锁定的 `pin-project-lite` 升至 0.2.19。全局快捷发送默认 `Ctrl+Shift+Space`，支持录制、清除、恢复和冲突反馈。Win32 注册按代次处理排队消息，改键失败保留原组合。通知使用 520×308 逻辑画布。普通通知与鼠标菜单保留前台焦点，快捷发送和回复把焦点交给 WebView2，结束编辑时按原前台状态归还。
+- **Windows 更新提醒（shared）**　GitHub 检查和下载分别连接「发现新版本」和「新版本已下载」。设置保留下载进度，延期提供 1 / 3 / 5 / 7 天，到期后复查。从设置检查可重新显示暂缓的已下载更新，重启后依据发布元数据复验暂存文件。更新动作核对发生时段、版本和阶段，启动 NSIS 前重验文件并保持共享读取句柄。候选筛选涵盖正式版、Windows 架构及同版本的 macOS 发布资产。
+- **应用行为**　170 项前端和 233 项 Rust 测试通过，含 17 项本机加密 MQTT 回环。另运行 2 项实际 Win32 热键测试。严格 TypeScript 和生产构建通过。Clippy 仅报告旧注册表代码的 `chunks_exact` 写法建议。以独立目录编译 `v1.1.1` 核心，与新版通过同一本机代理完成 DPF2 同意、旧消息与新回复正文互通、新版原文引用、已读、离线补收和稍后回执。发件端保留回执和历史，未安排发给收件人的消息重弹。
+- **WebView2 实测**　Windows 11（26300.10075）、WebView2 158.0.4370.61、175% 缩放通过 8 组隔离测试。全局组合键从独立前台窗口打开快捷发送，Esc 归还焦点。微软拼音组词并选择「你」，再按 Enter 只写一条消息。回复保留原文与单次回执，弹窗顶边维持原位。已核对普通通知、稍后菜单和取消结束会话。实测 GDI 在捕获排除开启时只记录专用测试背景，关闭后可记录测试弹窗。100% 至 200%、负坐标和顶部任务栏另经几何用例覆盖。
+- **三语界面**　复用既有提示行区分本机录屏与共享屏幕隐藏。检查 418×534 设置页、Windows 默认键帽和录制胶囊，以及 520×308、480×308 的更新提醒。截图和键盘测试覆盖深浅主题、半展开、全展开、1 / 3 / 5 / 7 天选单、提醒名称和失败提示。证据在 `release-artifacts/windows-1.2.1/` 和 `release-artifacts/windows-1.2.1-native/`。
+- **最终 NSIS 候选**　`DearPing_1.2.1_x64-setup.exe` 为 11,040,433 字节，SHA-256 为 `2a5c1b5d3269c8dbe7698789a151d67b91a3ef67b86e33f3408436cdc1047df3`，Authenticode 状态为未签名。在断网 Windows Sandbox（26100，WebView2 158.0.4370.45）通过全新安装、正式 1.1.1 覆盖升级、同版维护、卸载与重装。覆盖升级从持有共享读取句柄的安装器启动，旧身份、联系人、提醒、消息回执和偏好均保留。损坏主文件时从备份恢复身份，并保留损坏原件。核对卸载自启清理、重复实例、托盘恢复、开始菜单、桌面快捷方式、语言和安装目录许可说明。Windows 依赖许可汇编仍属发行前检查。最终报告在 `release-artifacts/windows-1.2.1-sandbox/results-final/installer-report.json`。
+- **安装版退出**　提取最终安装包实际安装的程序，以独立资料在宿主 WebView2 158.0.4370.61 验证正常退出。两次退出码均为 0，重启后保留同一条未读和发生时段，可以确认一次。隔离环境仍记录了托盘图标和 WebView2 的退出清理告警。生产 WebView2 读取的内嵌 `THIRD_PARTY_NOTICES.txt` 和安装目录的 `THIRD_PARTY_NOTICES.md` 均与对应源文件匹配。报告在 `release-artifacts/windows-1.2.1-sandbox/final-quit/quit-report.json`。
+- **与 macOS 1.2.1 对照**　快捷发送、通知及历史回复、更新提醒与延期、输入法编辑、离线补收和稍后回执均已接入 Windows，实测范围见上。macOS 的签名增量、退出时安装及刘海／胶囊几何属于 Sparkle 和 AppKit。Windows 使用 GitHub 整包 NSIS、托盘和主显示器工作区。
+- **后续验收**　公开发行目前缺少更新的 Windows 安装资产，真实 GitHub 检查、下载到安装的正向链路待联测。待复验的还包括两台实体 Windows／macOS 设备经公网收发、繁体输入法、Narrator、实体多屏及 RDP、实际注销或关机、系统启动应用管理器中的禁用状态。在线 npm 审计的自动审批拒绝发送依赖清单。本轮保留本地锁与既有发行审计记录，未生成新的在线报告。 [Win32 捕获行为](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) · [公开发行](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1)
+
+## 2026-12-05 · Windows 1.2.1 试用反馈修正
+
+- **快捷发送（shared）**　消息通知先于发送回执到达时，通知数据可能在快捷输入框仍挂载时更新。输入框移除后重新测量正文溢出、紧凑态及展开态，让灵动岛继续使用原有动画。确定性浏览器夹具在修复前复现三项停滞，修复后两种事件顺序的六项场景均通过。Windows 普通屏与 macOS 共用通知组件，本轮实际宿主复验覆盖 Windows。
+- **设置（shared）**　Windows 开关滑块在浅色、深色的开启和关闭状态均为纯白。快捷键胶囊、录制预览和可访问名称用两侧带空格的加号连接，中文默认显示 `Ctrl + Shift + 空格`。过长组合右对齐换行。复用设计令牌并按 §14 检查 418×534 预览和 366×482 的 Windows 布局。三语默认、录制与长组合共 18 项布局检查通过。
+- **Windows 复验**　真实 WebView2 158.0.4370.61 通过 6 次自发和 1 次本机配对发送，覆盖 Enter、发送按钮、长消息、紧凑与展开，以及一次写入和已读回执。170 项前端测试、严格 TypeScript、生产构建和 NSIS 打包通过。已保留原试用资料并打开修复版。报告在 `release-artifacts/windows-1.2.1-quick-send/`，截图和未签名 NSIS 候选在 `release-artifacts/windows-1.2.1-feedback/`。
+
+## 2026-12-05 · Windows 1.2.1 发布验收
+
+- **工作空间**　清理 Windows 与共享核心的旧增量编译缓存和三份过时构建副本，合计 9,457,966,196 字节。保留交付前后可用于对照的安装包、自动化资料和测试证据。
+- **代码审查与修复**　保留快捷发送交接修复及已有动画参数，按最新宿主通知完成交接。四处分段控件支持方向键循环以及 Home、End，并为读屏提供本地化名称。Windows WebView2 的权限按窗口收敛。自动更新仅启动通过复验的 NSIS 整包，跳过大小或 SHA-256 元数据不完整的候选，其他格式通过受信 GitHub 发行页手动获取。
+- **依赖与存储**　使用公开 OSV 公告库离线核对 473 个不同 crates.io 依赖版本与 134 个 npm 依赖。结果仅包含 Chrono 的停止维护公告。Windows 安装配置补入第三方依赖许可文本。共享核心完成三轮额外 MQTT 回归、八轮存储复验和 1.1.1 与当前核心的双版本回环。 [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)
+- **自发交接（shared）**　Windows WebView2 上，自发通知事件先于 `send_quick_ping` 回执到达。快捷输入框因此把它当作输入期间到达的通知，先显示 340ms「已发送」，再硬切成通知。现在发送进行中到达的通知单独暂存，回执后按 macOS 回执在先的路径交接：输入框立即收起，正文从 0 淡入。发送失败或未交接时，通知仍排在输入框下方。发给配对对象的「已发送」提示不变。关键文件为 `shared/ui/src/components/PopupCard.tsx`。
+- **Windows 复验**　120Hz、WebView2 158.0.4370.61 实测，修复前 4 轮都在约 365ms 后硬切，修复后展开与紧凑各轮在 20–36ms 内交接。复用 WebView2 资料时，帧间隔稳定在 8.5ms。全新资料首次启动时，第一条通知有 66–175ms 掉帧，这是 GPU 着色器缓存首次填充，修复前后相同。原生回归 7 项（6 次自发、1 次配对）、两种到达顺序的 6 项浏览器夹具、170 项前端测试和严格 TypeScript 均通过。`target/release/DearPing.exe` 已更新，旧版另存为 `DearPing.before-handoff.exe`，NSIS 未重新打包。桌面试用已用原资料切换到修复版，15 条消息、设备身份和 `Ctrl+Shift+Space` 均保留。证据在 `release-artifacts/windows-1.2.1-quick-send-arrival/`。
+- **另一端待同步**　macOS 回执先到，不进入新分支，行为应不变。仍需在 Mac 实机复看自发通知，以及输入期间到达通知的交接。
