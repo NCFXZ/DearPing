@@ -162,4 +162,4 @@ macOS 的两条隔离覆盖升级路径均已通过，一条使用公开 1.1.0 D
 
 Windows 发行完成前，按第 3、5 和 7 节复验原生待办，另补齐第 9 节的更新提醒连接。公开 GitHub 发行中的 Mac 校验记录仍可独立复核。 [1.2.1 GitHub 发行](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1)
 
-Windows 的实施与验收结果见 [Windows 1.2.1 功能对齐与验收](PROGRESS.md#2026-12-04--windows-121-功能对齐与验收)。
+Windows 的实施见 [功能对齐记录](PROGRESS.md#2026-12-04--windows-121-功能对齐与验收)，正式包复验见 [Windows 1.2.1 发布验收](PROGRESS.md#2026-12-05--windows-121-发布验收)。
