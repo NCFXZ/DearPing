@@ -5,7 +5,7 @@ import { dismissRecentMessage, parseRecentDismissals, recentSentMessages } from 
 import { isResendRecipientAvailable, type ReplyDraft, type ResendDraft } from "../utils/historyActions";
 import { isContactPaired } from "../utils/contactState";
 import { isComposingKey } from "../utils/keyboard";
-import { defaultOnceDateTime, onceTimeHasPassed } from "../utils/scheduleDefaults";
+import { defaultOnceDateTime, nextDailyTime, onceTimeHasPassed } from "../utils/scheduleDefaults";
 import { CharacterAvatar } from "./Avatars";
 import { Collapse } from "./Collapse";
 import { DateCardInput } from "./DateCardInput";
@@ -422,20 +422,18 @@ export const CreateView: React.FC<CreateViewProps> = ({
     markDraftChanged();
   };
 
+  const suggestedTime = schedule.type === "daily" ? nextDailyTime(schedule.times) : null;
+  const revealLastTime = () => {
+    const list = timeListRef.current;
+    list?.scrollTo({ top: list.scrollHeight, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  };
   const handleAddTime = () => {
+    if (suggestedTime === null) return;
     markDraftChanged();
-    const defaults = ["11:00", "15:00", "17:00", "20:00", "22:00", "09:00"];
-    const used = dailySlots.map((s) => s.time);
-    const next = defaults.find((tm) => !used.includes(tm)) ?? "18:00";
     const key = nextSlotKey.current++;
     addedSlotKeysRef.current.add(key);
-    setDailySlots((prev) => [...prev, { key, time: next }]);
-    requestAnimationFrame(() => {
-      timeListRef.current?.scrollTo({
-        top: timeListRef.current.scrollHeight,
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
-    });
+    setDailySlots((prev) => [...prev, { key, time: suggestedTime }]);
+    requestAnimationFrame(revealLastTime);
   };
 
   const handleUpdateTime = (key: number, value: string) => {
@@ -667,13 +665,23 @@ export const CreateView: React.FC<CreateViewProps> = ({
                 type="button"
                 className="dp-text-btn dp-text-btn-trailing"
                 onClick={handleAddTime}
+                disabled={suggestedTime === null}
               >
                 <IconPlus size={14} />
                 <span>{t.addTime}</span>
               </button>
             </div>
 
-            <div ref={timeListRef} className="dp-time-list">
+            <div
+              ref={timeListRef}
+              className="dp-time-list"
+              onTransitionEnd={event => {
+                // The first frame can still measure the new rows at zero height.
+                const last = event.currentTarget.lastElementChild;
+                if (event.propertyName === "grid-template-rows" && last === event.target
+                    && !last.classList.contains("is-closing")) revealLastTime();
+              }}
+            >
               {dailySlots.map((slot) => {
                 const isAdded = addedSlotKeysRef.current.has(slot.key);
                 return (

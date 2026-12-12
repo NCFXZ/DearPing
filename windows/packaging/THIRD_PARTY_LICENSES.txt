@@ -1,4 +1,4 @@
-DearPing 1.2.1 for Windows x64 — Third-party dependency license texts
+DearPing 1.2.2 for Windows x64 — Third-party dependency license texts
 
 Inventory from the Windows-target Cargo resolution and the runtime npm lockfile.
 The Rust resolution can include build and target-support crates.
@@ -556,7 +556,7 @@ Rust serde_derive 1.0.229 — MIT OR Apache-2.0
 Rust serde_derive_internals 0.29.1 — MIT OR Apache-2.0
   Text 085 — LICENSE-APACHE
   Text 031 — LICENSE-MIT
-Rust serde_json 1.0.154 — MIT OR Apache-2.0
+Rust serde_json 1.0.157 — MIT OR Apache-2.0
   Text 085 — LICENSE-APACHE
   Text 031 — LICENSE-MIT
 Rust serde_repr 0.1.21 — MIT OR Apache-2.0

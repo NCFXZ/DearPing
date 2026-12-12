@@ -15,6 +15,37 @@ function i18n(language) {
   return value;
 }
 
+test("all locales cover the same messages, including nested error maps", () => {
+  function messageTypes(messages, prefix = "", result = {}) {
+    for (const [key, value] of Object.entries(messages)) {
+      const path = prefix + key;
+      if (value && typeof value === "object") {
+        messageTypes(value, path + ".", result);
+        continue;
+      }
+      result[path] = typeof value;
+      if (typeof value === "string") {
+        assert.ok(value.trim() || path === "timeTwoDaysAgo", path);
+        assert.ok(!value.includes("\uFFFD"), path);
+      }
+    }
+    return result;
+  }
+  const expected = messageTypes(i18n("zh-CN").t);
+  for (const language of ["zh-TW", "en"]) {
+    assert.deepEqual(messageTypes(i18n(language).t), expected);
+  }
+});
+
+test("two days ago falls back to a calendar date in English", () => {
+  const then = new Date(2026, 11, 10, 9, 5).getTime();
+  const now = new Date(2026, 11, 12, 10, 30).getTime();
+  for (const language of ["zh-CN", "zh-TW", "en"]) {
+    const { formatPopupRelativeTime } = i18n(language);
+    assert.equal(formatPopupRelativeTime(then, now), language === "en" ? "12/10 09:05" : "前天 09:05");
+  }
+});
+
 // 与 shared/core/src/service.rs 写入的记录说明一一对应
 const BACKEND = [
   "发给 老公 · 下次 明天 11:00",
@@ -153,6 +184,24 @@ test("backend input failures are translated and arbitrary/prototype error text u
   }
   const en=i18n("en");
   for(const translated of Object.values(en.t.backendErrors)) assert.doesNotMatch(translated,/[一-鿿]/);
+});
+
+test("missing contacts, missing reminders and invalid schedules give a specific localized error", () => {
+  const failures = [
+    "未找到对应的提醒对象", "未找到该提醒",
+    "请至少添加一个有效的提醒时间（HH:MM）", "请选择有效的日期（YYYY-MM-DD）",
+    "请选择有效的时间（HH:MM）", "请选择有效的提醒时间",
+    "invalid_update_reminder", "autostart_unavailable",
+  ];
+  for (const language of ["zh-CN", "zh-TW", "en"]) {
+    const { localizeError } = i18n(language);
+    for (const code of failures) {
+      const message = localizeError(code, "fallback");
+      assert.notEqual(message, "fallback", `${language} ${code}`);
+      if (language === "en") assert.doesNotMatch(message, /[一-鿿]/u);
+    }
+    assert.doesNotMatch(localizeError("invalid_shortcut", "fallback"), /Option|Command/);
+  }
 });
 
 test("date localization preserves leap days and invalid remote timestamps cannot crash rendering",()=>{
@@ -315,5 +364,14 @@ test("history localization keeps native-looking separators in the peer name and 
     assert.equal(localizeHistoryDetail(raw, peer), t.historyDetail.fromPeerReply(peer, quote));
     assert.equal(localizeHistoryDetail(`已暂存待补发 · ${raw}`, peer), t.historyDetail.queued(t.historyDetail.fromPeerReply(peer, quote)));
     assert.equal(localizeHistoryDetail(`来自 ${peer}`, peer), t.fromPeer(peer));
+  }
+});
+
+test("legacy reply headers preserve a quoted snooze suffix unless the notice is snoozed", () => {
+  const quote = "周末见 · 稍后提醒";
+  for (const language of ["zh-CN", "zh-TW", "en"]) {
+    const { t, localizePopupHeader } = i18n(language);
+    assert.equal(localizePopupHeader(`回复 ${quote}`, "Alex", false, false), t.popupReplyHeader(quote));
+    assert.equal(localizePopupHeader(`回复 ${quote} · 稍后提醒`, "Alex", true, false), t.popupReplySnoozeHeader(quote));
   }
 });

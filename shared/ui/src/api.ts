@@ -652,6 +652,15 @@ const baseApi = {
     return listen<PopupLayout>(EVENT_POPUP_LAYOUT, event => cb(normalizePopupLayout(event.payload)));
   },
 
+  async onPopupPrepare(cb: (ticket: number) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<number>("dearping://popup-prepare", event => cb(event.payload), { target: "popup" });
+  },
+
+  async popupFrameReady(ticket: number): Promise<void> {
+    if (isTauriRuntime()) await invoke("popup_frame_ready", { ticket });
+  },
+
   async createReminder(input: CreateReminderInput, expectedRecipient?: string): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const contact =

@@ -1,6 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { defaultOnceDateTime, onceTimeHasPassed, parseIsoDateOrToday } from "../src/utils/scheduleDefaults.ts";
+import { defaultOnceDateTime, nextDailyTime, onceTimeHasPassed, parseIsoDateOrToday } from "../src/utils/scheduleDefaults.ts";
+
+test("adding daily slots preserves the original defaults and never suggests a duplicate", () => {
+  const times = [];
+  for (let i = 0; i < 25; i++) {
+    const next = nextDailyTime(times);
+    assert.match(next, /^(?:[01]\d|2[0-3]):[0-5]\d$/);
+    assert.ok(!times.includes(next), next);
+    times.push(next);
+  }
+  assert.deepEqual(times.slice(0, 7), ["11:00", "15:00", "17:00", "20:00", "22:00", "09:00", "18:00"]);
+  assert.equal(nextDailyTime(times.filter(t => t !== "17:00")), "17:00");
+});
+
+test("daily suggestions stop at a full day and reuse the last remaining minute", () => {
+  const day = Array.from({ length: 24 * 60 }, (_, i) =>
+    `${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}`);
+  assert.equal(nextDailyTime(day), null);
+  assert.equal(nextDailyTime([...day.slice(0, -1), day[0]]), "23:59");
+});
 
 test("default once-only time remains thirty minutes ahead on an ordinary day", () => {
   const now = new Date(2026, 11, 3, 10, 5);

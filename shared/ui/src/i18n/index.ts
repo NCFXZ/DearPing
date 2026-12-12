@@ -390,7 +390,15 @@ const ZH_CN: Messages = {
     "该提醒已关闭或已切换": "该提醒已关闭或已切换",
     "好友请求无法直接回复": "好友请求无法直接回复",
     "该对象当前无法回复": "该对象当前无法回复",
-    invalid_shortcut: "请配合 Control、Option 或 Command 键使用",
+    "未找到对应的提醒对象": "找不到该对象，请重新选择",
+    "未找到该提醒": "未找到该提醒",
+    "请至少添加一个有效的提醒时间（HH:MM）": "请至少添加一个有效的提醒时间",
+    "请选择有效的日期（YYYY-MM-DD）": "请选择有效的日期",
+    "请选择有效的时间（HH:MM）": "请选择有效的时间",
+    "请选择有效的提醒时间": "请选择有效的提醒时间",
+    invalid_update_reminder: "请重新选择更新提醒时间",
+    autostart_unavailable: "当前环境不支持开机自动启动",
+    invalid_shortcut: "快捷键无效，请重新录制",
     reminder_recipient_changed: "提醒对象已在另一台电脑上变更，请重新选择",
     recipient_changed: "收件人已变更，请重新选择",
     once_time_in_past: "请选择当前或将来的提醒时间",
@@ -782,7 +790,15 @@ const ZH_TW: Messages = {
     "该提醒已关闭或已切换": "此提醒已關閉或已切換",
     "好友请求无法直接回复": "好友請求無法直接回覆",
     "该对象当前无法回复": "此對象目前無法回覆",
-    invalid_shortcut: "請配合 Control、Option 或 Command 鍵使用",
+    "未找到对应的提醒对象": "找不到此對象，請重新選擇",
+    "未找到该提醒": "找不到此提醒",
+    "请至少添加一个有效的提醒时间（HH:MM）": "請至少新增一個有效的提醒時間",
+    "请选择有效的日期（YYYY-MM-DD）": "請選擇有效的日期",
+    "请选择有效的时间（HH:MM）": "請選擇有效的時間",
+    "请选择有效的提醒时间": "請選擇有效的提醒時間",
+    invalid_update_reminder: "請重新選擇更新提醒時間",
+    autostart_unavailable: "目前環境不支援開機自動啟動",
+    invalid_shortcut: "快捷鍵無效，請重新錄製",
     reminder_recipient_changed: "提醒對象已在另一台電腦上變更，請重新選擇",
     recipient_changed: "收件人已變更，請重新選擇",
     once_time_in_past: "請選擇目前或將來的提醒時間",
@@ -1174,7 +1190,15 @@ const EN: Messages = {
     "该提醒已关闭或已切换": "This notification has closed or changed",
     "好友请求无法直接回复": "Friend requests cannot be replied to directly",
     "该对象当前无法回复": "This contact is not available for replies",
-    invalid_shortcut: "Include Control, Option, or Command",
+    "未找到对应的提醒对象": "Contact not found. Choose a recipient again.",
+    "未找到该提醒": "Reminder not found.",
+    "请至少添加一个有效的提醒时间（HH:MM）": "Add at least one valid reminder time.",
+    "请选择有效的日期（YYYY-MM-DD）": "Choose a valid date.",
+    "请选择有效的时间（HH:MM）": "Choose a valid time.",
+    "请选择有效的提醒时间": "Choose a valid reminder time.",
+    invalid_update_reminder: "Choose when to be reminded about the update.",
+    autostart_unavailable: "Launch at startup is unavailable here.",
+    invalid_shortcut: "Invalid shortcut. Record it again.",
     reminder_recipient_changed: "The recipient changed on another computer. Choose a recipient again.",
     recipient_changed: "The recipient changed. Choose a recipient again.",
     once_time_in_past: "Choose the current minute or a future reminder time.",
@@ -1852,7 +1876,7 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
       }
       if (!isScheduled) {
         const suffix = " · 稍后提醒";
-        const base = raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
+        const base = isSnooze && raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
         if (base.startsWith("回复 ") || base.startsWith("回覆 ")) {
           const msg = base.slice(3).trim();
           if (msg) return isSnooze ? t.popupReplySnoozeHeader(msg) : t.popupReplyHeader(msg);

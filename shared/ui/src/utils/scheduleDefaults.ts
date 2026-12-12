@@ -7,6 +7,22 @@ function localDateTime(ms: number): { date: string; time: string } {
   };
 }
 
+/** The host deduplicates daily times, so every suggested slot must be new. */
+export function nextDailyTime(times: readonly string[]): string | null {
+  const used = new Set(times);
+  const preferred = ["11:00", "15:00", "17:00", "20:00", "22:00", "09:00", "18:00"];
+  const next = preferred.find(time => !used.has(time));
+  if (next) return next;
+  // Try the remaining whole hours before suggesting a time between hours.
+  for (let minute = 0; minute < 60; minute++) {
+    for (let hour = 0; hour < 24; hour++) {
+      const time = `${String((hour + 9) % 24).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+      if (!used.has(time)) return time;
+    }
+  }
+  return null;
+}
+
 /** Keep the default once-only date and time on the same future local instant. */
 export function defaultOnceDateTime(nowMs: number = Date.now()) {
   const next = localDateTime(nowMs + 30 * 60 * 1000);

@@ -365,6 +365,20 @@ fn set_dnd(service: &DearPingService, enabled: bool) {
     service.patch_preferences(PreferencesPatch { dnd_enabled: Some(enabled), ..Default::default() }).unwrap();
 }
 
+fn assert_queue_survives_restart(fx: &RuntimeFixture, mut expected: HashSet<String>, due: chrono::DateTime<Local>) {
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    set_dnd(&restarted, false);
+    while let Some(popup) = restarted.get_active_popup() {
+        assert!(expected.remove(&popup.id), "unexpected or duplicate {}", popup.message);
+        restarted.acknowledge_popup().unwrap();
+    }
+    assert!(expected.is_empty(), "missing notifications: {expected:?}");
+    let reopened = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    reopened.tick_scheduler_at(due + chrono::Duration::minutes(1));
+    assert!(reopened.get_active_popup().is_none());
+    assert_eq!(pending_popup_count(&fx.store.load().unwrap()), 0);
+}
+
 #[test]
 fn reminder_queue_keeps_once_and_all_pings_overflowing_during_dnd_across_restart() {
     let fx = RuntimeFixture::new();
@@ -376,18 +390,64 @@ fn reminder_queue_keeps_once_and_all_pings_overflowing_during_dnd_across_restart
     let state = fx.store.load().unwrap();
     assert_eq!(state.pending_popups.len(), MAX_PENDING_POPUPS);
     assert_eq!(pending_popup_count(&state), MAX_PENDING_POPUPS + 1);
+    let mut expected: HashSet<_> = state.instant_pings.into_iter().map(|ping| ping.id).collect();
+    expected.insert(id);
+    assert_eq!(expected.len(), MAX_PENDING_POPUPS + 1);
+    assert_queue_survives_restart(&fx, expected, due);
+}
 
-    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
-    set_dnd(&restarted, false);
-    let mut seen = HashSet::new();
-    while let Some(popup) = restarted.get_active_popup() {
-        assert!(seen.insert(popup.id.clone()), "duplicate {}", popup.message);
-        restarted.acknowledge_popup().unwrap();
+#[test]
+fn reminder_queue_delivers_every_once_occurrence_across_two_restarts() {
+    let fx = RuntimeFixture::new();
+    set_dnd(&fx.service, true);
+    let due = Local::now() + chrono::Duration::hours(1);
+    let expected: HashSet<_> = (0..MAX_PENDING_POPUPS + 3).map(|i| {
+        create_self_reminder(&fx.service, &format!("once {i}"), once_at(due.naive_local()))
+    }).collect();
+    fx.service.tick_scheduler_at(due);
+    assert_eq!(expected.len(), MAX_PENDING_POPUPS + 3);
+    assert_eq!(fx.store.load().unwrap().deferred_once_reminders.len(), 3);
+    assert_queue_survives_restart(&fx, expected, due);
+}
+
+#[test]
+fn reminder_queue_upgrades_legacy_open_pending_and_snoozed_notifications_together() {
+    let fx = RuntimeFixture::new();
+    let due = Local::now() + chrono::Duration::minutes(2);
+    let id = create_self_reminder(&fx.service, "snoozed once", once_at(due.naive_local()));
+    fx.service.tick_scheduler_at(due);
+    let occurrence = fx.service.get_active_popup().unwrap().occurrence_key;
+    let snoozed = fx.service.snooze_popup(Some(10)).unwrap();
+    let deadline = snoozed.reminders[0].reminder.snoozed_until_ms.unwrap();
+    fx.ping("open");
+    fx.ping("waiting");
+
+    // The empty compact queue is omitted on disk, as in a 1.2.1 profile.
+    let legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(fx.store.path()).unwrap()).unwrap();
+    assert!(legacy.get("deferred_once_reminders").is_none());
+    assert_eq!(legacy["open_notification"]["message"], "open");
+    assert_eq!(legacy["pending_popups"][0]["message"], "waiting");
+    let upgraded = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    upgraded.tick_scheduler();
+    for message in ["open", "waiting"] {
+        assert_eq!(upgraded.get_active_popup().unwrap().message, message);
+        upgraded.acknowledge_popup().unwrap();
     }
-    assert!(seen.contains(&id));
-    assert_eq!(seen.len(), MAX_PENDING_POPUPS + 1);
-    restarted.tick_scheduler();
-    assert!(restarted.get_active_popup().is_none());
+    assert!(upgraded.get_active_popup().is_none());
+
+    let reopened = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    let snapshot = reopened.get_snapshot();
+    assert_eq!(snapshot.profile.device_id, snoozed.profile.device_id);
+    assert_eq!(snapshot.reminders[0].reminder.snoozed_until_ms, Some(deadline));
+    assert!(snapshot.reminders[0].next_trigger_label.is_some());
+    let inner = reopened.inner.lock().unwrap();
+    assert!(inner.persisted.deferred_once_reminders.is_empty());
+    assert!(devices::due_reminder_snoozes(&inner, deadline - 1).is_empty());
+    let followups = devices::due_reminder_snoozes(&inner, deadline);
+    assert_eq!(followups.len(), 1);
+    assert_eq!(followups[0].id, id);
+    assert_eq!(followups[0].occurrence_key, occurrence);
+    assert!(followups[0].is_snooze_followup);
 }
 
 #[test]

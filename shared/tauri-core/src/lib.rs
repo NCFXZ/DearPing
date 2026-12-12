@@ -34,6 +34,51 @@ static POPUP_VISIBLE: AtomicBool = AtomicBool::new(false);
 static POPUP_PRESENTATION: AtomicU64 = AtomicU64::new(0);
 static POPUP_WARMED: AtomicBool = AtomicBool::new(false);
 
+// A hidden Windows WebView may miss the initial wake-up event. Only the
+// delivery task can emit a notification, whether the frame or timeout wins.
+#[derive(Default)]
+struct PopupWake(Mutex<Option<PendingWake>>);
+
+struct PendingWake {
+    ticket: u64,
+    expected: PopupPayload,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl PopupWake {
+    fn begin(&self, ticket: u64, expected: PopupPayload) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.0.lock().unwrap() = Some(PendingWake { ticket, expected, ready: Some(tx) });
+        rx
+    }
+
+    fn signal(&self, ticket: u64) {
+        let ready = self.0.lock().unwrap().as_mut()
+            .filter(|p| p.ticket == ticket).and_then(|p| p.ready.take());
+        if let Some(tx) = ready { let _ = tx.send(()); }
+    }
+
+    fn take(&self, ticket: u64) -> Option<PopupPayload> {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref()?.ticket != ticket { return None; }
+        slot.take().map(|p| p.expected)
+    }
+
+    fn coalesce_or_cancel(&self, payload: &PopupPayload) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        if slot.as_ref().is_some_and(|p| popup_delivery_is_current(Some(&p.expected), payload)) {
+            return true;
+        }
+        *slot = None;
+        false
+    }
+}
+
+#[tauri::command]
+fn popup_frame_ready(window: WebviewWindow, ticket: u64) {
+    if window.label() == "popup" { window.state::<PopupWake>().signal(ticket); }
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct QuickSendState {
     revision: u64,
@@ -252,6 +297,7 @@ fn service_with_events(
 }
 
 fn command_allowed(window: &str, command: &str) -> bool {
+    if command == "popup_frame_ready" { return window == "popup"; }
     window == "main" || (window == "popup" && matches!(command,
         "get_app_state" | "get_system_appearance" | "get_active_popup" | "popup_layout"
         | "set_popup_input_region" | "set_popup_focusable" | "get_quick_send_open"
@@ -282,6 +328,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
     let app = tauri::Builder::default()
         .manage(SettingsNavigation::default())
         .manage(QuitState::default())
+        .manage(PopupWake::default())
         .manage(Mutex::new(PopoverTrayToggle::default()))
         .plugin(tauri::plugin::Builder::<tauri::Wry, ()>::new("navigation-guard")
             .on_navigation(|_, url| allowed_app_navigation(url))
@@ -487,6 +534,17 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             // warm-up is only needed by the other platform's native surface.
             if adapter.platform_name() != "macos" {
               if let Some(popup_win) = app.get_webview_window("popup") {
+                // Alt+F4 can reach the focusable quick-send or reply editor.
+                // Collapse it without destroying the only notification WebView.
+                let popup_app = app.handle().clone();
+                popup_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        if popup_app.state::<QuitState>().token.load(Ordering::SeqCst) == 0 {
+                            let _ = popup_app.emit(EVENT_POPUP_COLLAPSE, ());
+                        }
+                    }
+                });
                 if let Some(raw) = extract_raw_window_handle(&popup_win) {
                     adapter.configure_popup_window_raw(raw);
                     adapter.set_popup_capture_excluded(
@@ -495,13 +553,13 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                     );
                 }
                 position_popup_window(&popup_win, &*adapter);
-                // Briefly warm up the transparent empty popup surface off-focus so WebView2 initializes
-                // its GPU compositor ahead of the very first notification, then hide cleanly.
+                // Keep the non-activating surface available for WebView2's masked
+                // clip/filter passes. A real presentation always supersedes this one.
                 show_popup_surface(&popup_win, &*adapter);
                 let warm_presentation = POPUP_PRESENTATION.load(Ordering::SeqCst);
                 let popup_warm_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(320)).await;
+                    tokio::time::sleep(Duration::from_millis(2600)).await;
                     let state = popup_warm_handle.state::<SharedAppState>();
                     if state.service.get_active_popup().is_none() {
                         if let Some(w) = popup_warm_handle.get_webview_window("popup") {
@@ -603,6 +661,7 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             commands::set_shortcut_recording,
             commands::present_next_pending_popup,
             popup_animation_finished,
+            popup_frame_ready,
             get_pending_settings_request,
             acknowledge_settings_request,
             commands::create_reminder,
@@ -710,6 +769,9 @@ mod navigation_tests {
     #[test]
     fn popup_can_act_on_notifications_but_cannot_read_or_manage_credentials() {
         use super::command_allowed;
+        assert!(command_allowed("popup", "popup_frame_ready"));
+        assert!(!command_allowed("main", "popup_frame_ready"));
+        assert!(!command_allowed("other", "popup_frame_ready"));
         for command in ["get_app_state", "send_quick_ping", "accept_contact_request", "reply_popup", "popup_animation_finished",
             "resolve_update_notice"] {
             assert!(command_allowed("popup", command));
@@ -822,15 +884,68 @@ mod navigation_tests {
         assert_eq!((above.x, above.y), (212, -940));
     }
 
-    #[test]
-    fn delayed_popup_delivery_rejects_dismissed_and_replaced_messages() {
+    fn scheduled_popup() -> PopupPayload {
         use dearping_core::domain::PopupSourceKind;
-        let expected = PopupPayload {
+        PopupPayload {
             id:"message".into(), occurrence_key:Some("2026-12-03 10:00".into()), source_kind:PopupSourceKind::ScheduledReminder,
             header_label:"Header".into(), message:"Message".into(), avatar_id:"girl_warm".into(), custom_avatar_url:None,
             sender_name:"Peer".into(), created_at_ms:1234, is_snooze_followup:false, origin_contact_id:Some("peer".into()),
             auto_expand:true, is_preview:false, is_default_preview:false, queued_remaining:0, is_daily_reminder:true, relation:None, reply_to_message:None,
-        };
+        }
+    }
+
+    #[test]
+    fn wake_rejects_stale_frames_and_delivers_only_once_even_after_timeout() {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let gate = super::PopupWake::default();
+        let expected = scheduled_popup();
+        let mut first = gate.begin(1, expected.clone());
+        assert!(gate.coalesce_or_cancel(&expected));
+        let mut second = gate.begin(2, expected.clone());
+        assert_eq!(first.try_recv(), Err(TryRecvError::Closed));
+        gate.signal(1);
+        assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
+        assert!(gate.take(1).is_none());
+        gate.signal(2);
+        gate.signal(2);
+        assert_eq!(second.try_recv(), Ok(()));
+        assert!(gate.coalesce_or_cancel(&expected));
+        assert!(gate.take(2).is_some());
+        assert!(gate.take(2).is_none());
+        let _timeout = gate.begin(3, expected.clone());
+        assert!(gate.take(3).is_some());
+        gate.signal(3);
+        assert!(gate.take(3).is_none());
+        let _replaced = gate.begin(4, expected.clone());
+        let newer = PopupPayload { created_at_ms: 4321, ..expected };
+        assert!(!gate.coalesce_or_cancel(&newer));
+        assert!(gate.take(4).is_none());
+    }
+
+    #[tokio::test]
+    async fn wake_keeps_timeout_delivery_but_drops_a_replaced_ready_frame() {
+        let gate = super::PopupWake::default();
+        let first = scheduled_popup();
+        let rx = gate.begin(10, first.clone());
+        assert!(tokio::time::timeout_at(tokio::time::Instant::now(), rx).await.is_err());
+        // The renderer may reply after timeout but before the UI task runs.
+        gate.signal(10);
+        assert!(gate.take(10).is_some());
+        assert!(gate.take(10).is_none());
+
+        let rx = gate.begin(11, first.clone());
+        gate.signal(11);
+        rx.await.unwrap();
+        // A new occurrence with the same reminder ID supersedes that task.
+        let next = PopupPayload { occurrence_key: Some("2026-12-04 10:00".into()), ..first };
+        assert!(!gate.coalesce_or_cancel(&next));
+        assert!(gate.take(11).is_none());
+    }
+
+    #[test]
+    fn delayed_popup_delivery_rejects_dismissed_and_replaced_messages() {
+        use dearping_core::domain::PopupSourceKind;
+        let expected = scheduled_popup();
         assert!(popup_delivery_is_current(Some(&expected), &expected));
         assert!(!popup_delivery_is_current(None, &expected));
         let mut newer = expected.clone(); newer.created_at_ms += 1;
@@ -1409,46 +1524,68 @@ fn hide_popup_surface_on_ui(app: &AppHandle, win: &WebviewWindow, presentation: 
     });
 }
 
+fn current_popup_for_display(
+    app: &AppHandle,
+    adapter: &dyn PlatformAdapter,
+    payload: &PopupPayload,
+) -> Option<PopupPayload> {
+    let state = app.state::<SharedAppState>();
+    if app.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return None; }
+    let active = state.service.get_active_popup();
+    if !popup_delivery_is_current(active.as_ref(), payload) { return None; }
+    if sharing_suppresses_popup(&state.service, adapter) {
+        state.service.set_runtime_suppressed(true);
+        defer_popup_for_sharing(app, &state.service);
+        return None;
+    }
+    active
+}
+
 fn show_top_popup_on_ui(
     app: &AppHandle,
     adapter: &dyn PlatformAdapter,
     payload: &PopupPayload,
 ) {
-    let state = app.state::<SharedAppState>();
-    if app.state::<QuitState>().token.load(Ordering::SeqCst) != 0 { return; }
-    let active = state.service.get_active_popup();
-    if !popup_delivery_is_current(active.as_ref(), payload) { return; }
-    if sharing_suppresses_popup(&state.service, adapter) {
-        state.service.set_runtime_suppressed(true);
-        defer_popup_for_sharing(app, &state.service);
-        return;
-    }
+    let Some(active) = current_popup_for_display(app, adapter, payload) else { return; };
     if let Some(win) = app.get_webview_window("popup") {
         position_popup_window(&win, adapter);
         if let Some(raw) = extract_raw_window_handle(&win) {
             adapter.configure_popup_window_raw(raw);
-            adapter.set_popup_capture_excluded(raw, state.service.hide_popup_when_screen_sharing());
+            adapter.set_popup_capture_excluded(raw, app.state::<SharedAppState>().service.hide_popup_when_screen_sharing());
         }
         let _ = win.emit(EVENT_POPUP_LAYOUT, adapter.popup_layout());
         let was_visible = win.is_visible().unwrap_or(false);
         show_popup_surface(&win, adapter);
 
-        // Give Windows DWM + WebView2 compositor 1–2 frames to wake up before starting frame 0
-        // of the Dynamic Island spring animation so there is zero cold-start stutter.
-        let delay_ms = if adapter.platform_name() == "macos" || was_visible {
-            0
-        } else if POPUP_WARMED.load(Ordering::Relaxed) {
-            24
-        } else {
-            95
-        };
-
+        if adapter.platform_name() == "windows" {
+            let wake = app.state::<PopupWake>();
+            if !was_visible {
+                let ticket = POPUP_PRESENTATION.load(Ordering::SeqCst);
+                let rx = wake.begin(ticket, active);
+                let limit = if POPUP_WARMED.load(Ordering::Relaxed) { 24 } else { 95 };
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(limit);
+                let _ = win.emit_to("popup", "dearping://popup-prepare", ticket);
+                tauri::async_runtime::spawn(async move {
+                    let _ = tokio::time::timeout_at(deadline, rx).await;
+                    // Serialize the final check with replacement, dismissal and privacy events.
+                    let app = win.app_handle().clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let Some(expected) = win.state::<PopupWake>().take(ticket) else { return; };
+                        if !POPUP_VISIBLE.load(Ordering::SeqCst) { return; }
+                        let state = win.state::<SharedAppState>();
+                        if let Some(active) = current_popup_for_display(win.app_handle(), &*state.adapter, &expected) {
+                            let _ = win.emit(EVENT_POPUP_TRIGGERED, active);
+                        }
+                    });
+                });
+            } else if !wake.coalesce_or_cancel(&active) {
+                let _ = win.emit(EVENT_POPUP_TRIGGERED, active);
+            }
+            return;
+        }
         let win_clone = win.clone();
         let payload_clone = payload.clone();
         tauri::async_runtime::spawn(async move {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
             let active = win_clone.state::<SharedAppState>().service.get_active_popup();
             let state = win_clone.state::<SharedAppState>();
             if !sharing_suppresses_popup(&state.service, &*state.adapter) && popup_delivery_is_current(active.as_ref(), &payload_clone) {

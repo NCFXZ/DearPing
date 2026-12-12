@@ -119,7 +119,7 @@ pub fn next_trigger_local(
             let slot_key = format!("{} {}", d.format("%Y-%m-%d"), t.format("%H:%M"));
             if reminder.last_fired_slot.as_deref() == Some(slot_key.as_str()) {
                 None
-            } else if dt.checked_add_signed(Duration::minutes(1)).map_or(dt >= now, |end| end >= now) {
+            } else if dt.checked_add_signed(Duration::minutes(1)).is_none_or(|end| now < end) {
                 Some(dt)
             } else {
                 None
@@ -297,6 +297,21 @@ mod tests {
             last_fired_slot: None,
             snoozed_until_ms: None,
         }
+    }
+
+    #[test]
+    fn once_display_and_validation_use_the_same_minute_boundary() {
+        let mut reminder = sample_daily_reminder(MessageDirection::SelfOnly);
+        reminder.schedule = ScheduleRule::Once { date: "2028-02-29".into(), time: "23:59".into() };
+        let start = NaiveDate::from_ymd_opt(2028, 2, 29).unwrap().and_hms_opt(23, 59, 0).unwrap();
+        let end = start + Duration::minutes(1);
+        let last_ms = end - Duration::milliseconds(1);
+        assert!(validate_future_once(&reminder.schedule, last_ms).is_ok());
+        assert_eq!(next_trigger_local(&reminder, last_ms), Some(start));
+        assert_eq!(validate_future_once(&reminder.schedule, end).unwrap_err(), "once_time_in_past");
+        assert!(next_trigger_local(&reminder, end).is_none());
+        // Expired one-time reminders still catch up after shutdown.
+        assert!(matches!(check_reminder_slot_due(&reminder, end, 0), Some(DueTrigger::ScheduledSlot { .. })));
     }
 
     #[test]

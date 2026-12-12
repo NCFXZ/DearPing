@@ -26,6 +26,8 @@ import { useScrollFades } from "../utils/useScrollFades";
 import { popupHoverState, popupPointerIsOver, popupClickAction, popupActionStillApplies, samePopupNotification, readPopupInteractionMetrics, readPopupSpringMetrics, transitionPopupInteraction,
   type PopupInteraction, type PopupInteractionEvent, type PopupInteractionMetrics } from "../utils/popupInteraction";
 import { AvatarFigure } from "./AvatarFigure";
+import { preparePopupAvatars } from "../avatar/popupPreload";
+import { PopupWarmup } from "./PopupWarmup";
 import appIconUrl from "../../../assets/icon/app-icon.svg";
 import appIconSmallUrl from "../../../assets/icon/app-icon-small.svg";
 import { CharacterAvatar } from "./Avatars";
@@ -181,6 +183,9 @@ export const PopupCard: React.FC = () => {
 };
 
 const PopupCardInner: React.FC = () => {
+  const windowsPopup = isTauriRuntime() && document.documentElement.dataset.platform === "windows";
+  const [warming, setWarming] = useState(windowsPopup);
+  const finishWarmup = useCallback(() => setWarming(false), []);
   const { t, localizeError, localizePopupHeader, localizePopupMessage, formatPopupRelativeTime } = useI18n();
   const [payload, setPayload] = useState<PopupPayload | null>(null);
   const [animKey, setAnimKey] = useState(0);
@@ -196,6 +201,7 @@ const PopupCardInner: React.FC = () => {
   const [instantPings, setInstantPings] = useState<InstantPing[]>([]);
   const [selfDndEnabled, setSelfDndEnabled] = useState(false);
   const [contactsLoaded, setContactsLoaded] = useState(false);
+  const autoExpandRef = useRef(true);
   const contactsRef = useRef<Contact[]>([]);
   contactsRef.current = contacts;
   const recipientTokensRef = useRef<Record<string, string>>({});
@@ -285,6 +291,15 @@ const PopupCardInner: React.FC = () => {
   const [macExpandedMounted, setMacExpandedMounted] = useState(false);
   const macContentRef = useRef<HTMLDivElement>(null);
   const macHomeRef = useRef<HTMLDivElement>(null);
+  const headerLayerRef = useRef<HTMLDivElement>(null);
+  const quickRowLayerRef = useRef<HTMLDivElement>(null);
+  // Use the same unscaled, integer height as offsetHeight in the live frame.
+  // Update it with the other first-paint measurements and on actual resizes.
+  const measuredHome = useRef<{ node: HTMLDivElement; height: number } | null>(null);
+  const measureHome = useCallback(() => {
+    const node = macHomeRef.current;
+    if (windowsPopup && node) measuredHome.current = { node, height: node.offsetHeight };
+  }, [windowsPopup]);
   const leftWingRef = useRef<HTMLButtonElement>(null);
   const rightWingRef = useRef<HTMLButtonElement>(null);
   const macContentMetricsRef = useRef({
@@ -599,8 +614,10 @@ const PopupCardInner: React.FC = () => {
         }
       }
     }
-    for (const element of [avatarRef.current, textRef.current, actionsRef.current]) {
-      if (element) { element.style.opacity = "1"; element.style.transform = "none"; element.style.removeProperty("filter"); }
+    if (!windowsPopup) {
+      for (const element of [avatarRef.current, textRef.current, actionsRef.current]) {
+        if (element) { element.style.opacity = "1"; element.style.transform = "none"; element.style.removeProperty("filter"); }
+      }
     }
     const content = clamp01(motion.content);
     const inSwap = Boolean(motion.swap && (motion.swap.kind === "expanded" || motion.swap.kind === "bloom"));
@@ -617,11 +634,24 @@ const PopupCardInner: React.FC = () => {
       home.style.opacity = String(content);
       // Camera-safe content, in-place swaps, and every removal have no vertical move.
       // Avoid flushing layout after the frame's style writes just to multiply by zero.
+      const cached = measuredHome.current;
       const offset = !inSwap && layoutRef.current.camera_width <= 0 && motion.opening && content < 1
-        ? macPopupContentOffset(layoutRef.current, home.offsetHeight, true, content) : 0;
+        ? macPopupContentOffset(layoutRef.current, cached?.node === home ? cached.height : home.offsetHeight, true, content) : 0;
       home.style.transform = offset ? `translateY(${offset}px)` : "none";
-      home.style.setProperty("--mac-home-blur", `${(baseHomeBlur * (1 - content)).toFixed(2)}px`);
-      home.style.setProperty("--mac-header-blur", `${(baseHeaderBlur * (1 - content)).toFixed(2)}px`);
+      const blur = `${(baseHomeBlur * (1 - content)).toFixed(2)}px`;
+      const headerBlur = `${(baseHeaderBlur * (1 - content)).toFixed(2)}px`;
+      if (windowsPopup) {
+        // Keep the same filters on their existing layers. Updating inherited
+        // properties on the group invalidates every child, including SVG paths.
+        const filter = `blur(${blur})`;
+        for (const layer of [avatarRef.current, msgScrollRef.current, actionsRef.current, quickRowLayerRef.current]) {
+          if (layer) layer.style.filter = filter;
+        }
+        if (headerLayerRef.current) headerLayerRef.current.style.filter = `blur(${headerBlur})`;
+      } else {
+        home.style.setProperty("--mac-home-blur", blur);
+        home.style.setProperty("--mac-header-blur", headerBlur);
+      }
     }
     if (stageRef.current) {
       stageRef.current.dataset.motionProgress = String(motion.pos);
@@ -703,6 +733,7 @@ const PopupCardInner: React.FC = () => {
 
   useEffect(() => subscribeWithInitial([api.onStateChanged], api.getAppState, state => {
     recipientTokensRef.current = state.recipient_tokens ?? {};
+    autoExpandRef.current = state.preferences?.auto_expand_popup ?? true;
     setContacts(state.contacts ?? []);
     setInstantPings(state.instant_pings ?? []);
     setSelfDndEnabled(Boolean(state.preferences?.dnd_enabled));
@@ -750,6 +781,12 @@ const PopupCardInner: React.FC = () => {
     }
     tryPresentPending();
   }, undefined, 500), []);
+
+  useEffect(() => {
+    if (!windowsPopup || !contactsLoaded) return;
+    const busy = () => Boolean(activeIdRef.current || queuedStateRef.current || quickSendMountedRef.current || quitTokenRef.current);
+    if (!busy()) return preparePopupAvatars(contacts, autoExpandRef.current, reduceMotion, busy);
+  }, [windowsPopup, contacts, contactsLoaded, islandMode, quickSendMounted, reduceMotion]);
 
   useEffect(() => {
     if (modeRef.current === "compact") tryPresentPending();
@@ -1022,6 +1059,7 @@ const PopupCardInner: React.FC = () => {
       const style = getComputedStyle(inner);
       const padY = (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0);
       const height = Math.max(QUICK_SEND_FALLBACK_H, Math.ceil(qs.offsetHeight + padY));
+      measureHome();
       const maxH = Math.max(EXPANDED_OVERFLOW.h, stageHeight - 16);
       const clamped = mac ? height : Math.min(maxH, height);
       expandedHRef.current = clamped;
@@ -1034,8 +1072,9 @@ const PopupCardInner: React.FC = () => {
     measureQuickSend();
     const observer = new ResizeObserver(measureQuickSend);
     if (quickSendRef.current) observer.observe(quickSendRef.current);
-    return () => observer.disconnect();
-  }, [mac, quickSendMounted, quickSendOpen, quickSendTargetId, quickSendError, quickSendSent, t, layout, stageHeight]);
+    if (windowsPopup && macHomeRef.current) observer.observe(macHomeRef.current);
+    return () => { observer.disconnect(); measuredHome.current = null; };
+  }, [mac, quickSendMounted, quickSendOpen, quickSendTargetId, quickSendError, quickSendSent, t, layout, stageHeight, windowsPopup, measureHome]);
 
   useLayoutEffect(() => {
     if (!mac || !macExpandedMounted || !payload || quickSendMounted) return;
@@ -1052,6 +1091,7 @@ const PopupCardInner: React.FC = () => {
       const drawerMarginTop = drawer ? (Number.parseFloat(getComputedStyle(drawer).marginTop) || 0) : 0;
       const drawerHeight = drawer ? Math.ceil(drawer.offsetHeight + drawerMarginTop) : 0;
       const height = baseHeight + drawerHeight;
+      measureHome();
       expandedHRef.current = height;
       setExpandedHeight(previous => previous === height ? previous : height);
       setExpandedMeasuredId(popupIdentityKey(payload));
@@ -1061,8 +1101,9 @@ const PopupCardInner: React.FC = () => {
     if (avatarRef.current) observer.observe(avatarRef.current);
     if (bodyRef.current) observer.observe(bodyRef.current);
     if (replyOpen && replyDrawerRef.current) observer.observe(replyDrawerRef.current);
-    return () => observer.disconnect();
-  }, [mac, macExpandedMounted, quickSendMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout, replyOpen, replyPresence.item]);
+    if (windowsPopup && macHomeRef.current) observer.observe(macHomeRef.current);
+    return () => { observer.disconnect(); measuredHome.current = null; };
+  }, [mac, macExpandedMounted, quickSendMounted, payload?.id, payload?.occurrence_key, messageText, t, isOverflowMsg, layout, replyOpen, replyPresence.item, windowsPopup, measureHome]);
 
   const updateScrollMask = () => {
     const el = msgScrollRef.current;
@@ -1437,7 +1478,26 @@ const PopupCardInner: React.FC = () => {
 
   useEffect(() => subscribeWithInitial(
     [api.onPopupLayoutChanged], api.getPopupLayout, next => { setLayout(next); setLayoutReady(true); },
-  ), []);
+    undefined, windowsPopup ? 500 : undefined,
+  ), [windowsPopup]);
+
+  // Let the host release a pending delivery as soon as the newly shown
+  // WebView can run frames. Message ownership and the timeout stay native.
+  useEffect(() => {
+    if (!windowsPopup) return;
+    let frame = 0;
+    const unsubscribe = subscribeWithInitial<number | null>(
+      [receive => api.onPopupPrepare(receive)], async () => null, ticket => {
+        if (ticket === null) return;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => {
+          if (document.hidden || !wingMetricsRef.current || layoutRef.current.shape !== "plain" || quitTokenRef.current !== null) return;
+          void api.popupFrameReady(ticket).catch(() => {});
+        });
+      },
+    );
+    return () => { unsubscribe(); cancelAnimationFrame(frame); };
+  }, [windowsPopup]);
 
   useEffect(() => {
     const query = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -1688,6 +1748,9 @@ const PopupCardInner: React.FC = () => {
   // Main spring loop driven directly in rAF (SEED -> COMPACT -> EXPANDED / height morph -> COLLAPSED)
   useEffect(() => {
     if (!payload && !quickSendMounted) return;
+    // A startup trigger can beat popup_layout. The temporary notch fallback
+    // must not consume the Windows plain-screen spring's first animation key.
+    if (windowsPopup && !layoutReady) return;
 
     if (isMacPopup(layoutRef.current)) {
       // Mac drives all geometry & weights with a shared-parameter continuous-velocity
@@ -2072,7 +2135,7 @@ const PopupCardInner: React.FC = () => {
       cancelAnimationFrame(warmRaf2);
       cancelAnimationFrame(rafId);
     };
-  }, [payload, animKey, islandMode, expandedHeight, reduceMotion, interaction, macExpandedMounted, layoutReady, compactMeasuredId, expandedMeasuredId, quitToken, macGeometry, macSwapEpoch, quickSendMounted, quickSendOpen, quickSendMeasuredEpoch]);
+  }, [payload, animKey, islandMode, expandedHeight, reduceMotion, interaction, macExpandedMounted, layoutReady, compactMeasuredId, expandedMeasuredId, quitToken, macGeometry, macSwapEpoch, quickSendMounted, quickSendOpen, quickSendMeasuredEpoch, windowsPopup]);
 
   const handleExpandFromCompact = () => {
     applyInteraction({ type: "click" });
@@ -2396,6 +2459,13 @@ const PopupCardInner: React.FC = () => {
       !isContactPaired(selectedQuickSendContact)
   );
   const hasVisibleSurface = Boolean(payload || quickSendMounted);
+  const skipWarmup = hasVisibleSurface || quitToken !== null || reduceMotion;
+  useEffect(() => {
+    if (!warming) return;
+    if (skipWarmup) { finishWarmup(); return; }
+    const timeout = window.setTimeout(finishWarmup, 2300);
+    return () => window.clearTimeout(timeout);
+  }, [warming, skipWarmup, finishWarmup]);
 
   return (
     <div
@@ -2420,6 +2490,11 @@ const PopupCardInner: React.FC = () => {
         ...(layout.shape === "capsule" && layout.camera_width > 0 && wingMetrics
           ? { "--island-shell-top": `${capsuleIslandGeometry(layout, wingMetrics).top}px` } : {}) } as React.CSSProperties}
     >
+      {warming && !skipWarmup && wingMetrics && layout.shape === "plain" &&
+        <PopupWarmup width={STAGE_W} height={stageHeight} metrics={macContentMetricsRef.current}
+          frames={macPopupFrames(layout, compactSize, null, wingMetrics, STAGE_W,
+            EXPANDED_SHORT.w, EXPANDED_SHORT.h, 0, EXPANDED_SHORT.r)}
+          finish={finishWarmup} />}
       {/* Pre-blurred GPU-composited Apple multi-layer ambient shadow */}
       <div
         ref={ambientShadowRef}
@@ -2511,7 +2586,7 @@ const PopupCardInner: React.FC = () => {
           >
             <PopupHomeGroup mac={mac} groupRef={macHomeRef}>
               <div ref={quickSendRef} className="dp-island-quick-send">
-                <div className="dp-island-qs-header">
+                <div ref={headerLayerRef} className="dp-island-qs-header">
                   <div className="dp-island-qs-left">
                     <button
                       ref={quickSendTargetBtnRef}
@@ -2570,7 +2645,7 @@ const PopupCardInner: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="dp-island-qs-row">
+                <div ref={quickRowLayerRef} className="dp-island-qs-row">
                   <input
                     ref={quickSendInputRef}
                     type="text"
@@ -2725,7 +2800,7 @@ const PopupCardInner: React.FC = () => {
                     key={`tx-${swapKey}`}
                     className={!mac && swapKey > 0 ? "dp-island-swap-in" : undefined}
                   >
-                    <div className="dp-island-header-row">
+                    <div ref={headerLayerRef} className="dp-island-header-row">
                       <span className="dp-island-header-sender" title={senderLabel}>
                         {senderLabel}
                       </span>

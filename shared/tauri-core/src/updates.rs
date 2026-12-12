@@ -73,7 +73,7 @@ pub(crate) fn start_release_checks(service: Arc<DearPingService>, adapter: Arc<d
             // Keep the on-disk reminder on failed or busy checks without
             // repeatedly hitting GitHub in the two-second reminder scheduler.
             tokio::time::sleep(Duration::from_secs(60)).await;
-            if service.due_update_reminder(now_ms()).is_some() {
+            if service.needs_native_update_reoffer(now_ms()) {
                 spawn_release_check(service.clone(), adapter.clone(), false);
             }
         }
@@ -94,10 +94,7 @@ pub(crate) fn spawn_release_check(
         }))
         && VERIFIED_UPDATE.lock().unwrap().is_some()
     {
-        let accepted = offer_release_update(&service, status, UpdateNoticeKind::Ready, user_initiated);
-        if let Some(reminder) = reminder.filter(|_| accepted) {
-            finish_reminder(&service, &reminder);
-        }
+        offer_release_update(&service, status, UpdateNoticeKind::Ready, user_initiated);
         return;
     }
     service.set_update_status(UpdateStatusInfo {
@@ -107,11 +104,7 @@ pub(crate) fn spawn_release_check(
     });
     tauri::async_runtime::spawn(async move {
         let _operation = operation;
-        if check_release(&service, &*adapter, status, user_initiated).await {
-            if let Some(reminder) = reminder {
-                finish_reminder(&service, &reminder);
-            }
-        }
+        check_release(&service, &*adapter, status, user_initiated, reminder).await;
     });
 }
 
@@ -120,7 +113,8 @@ async fn check_release(
     adapter: &dyn PlatformAdapter,
     previous: UpdateStatusInfo,
     user_initiated: bool,
-) -> bool {
+    reminder: Option<UpdateReminder>,
+) {
     let current_version = previous.current_version;
     let checked = check_github_latest_release(&current_version, adapter.platform_name()).await;
     let mut status = UpdateStatusInfo {
@@ -131,7 +125,7 @@ async fn check_release(
         Ok(info) => info,
         Err(error) => {
             update_failed(service, "update_check_failed", &error, status);
-            return false;
+            return;
         }
     };
     status.latest_version = Some(info.latest_version.clone());
@@ -140,8 +134,13 @@ async fn check_release(
         *VERIFIED_UPDATE.lock().unwrap() = None;
         service.clear_update_notice();
         service.set_update_status(UpdateStatusInfo { state: UpdateState::UpToDate, ..status });
-        return true;
+        if let Some(reminder) = reminder {
+            finish_reminder(service, &reminder);
+        }
+        return;
     }
+    // Queued and visible offers only live in memory. Keep the deadline on
+    // disk until resolve_update_notice records the user's answer.
     status.release_notes = info.release_notes.take();
     if info.asset_name.as_deref().is_some_and(|name| adapter.can_install_update_asset(name)) {
         status.asset_name.clone_from(&info.asset_name);
@@ -153,14 +152,16 @@ async fn check_release(
             .ok()
             .flatten();
         if let Some(update) = cached {
-            return offer_downloaded_update(service, status, update, user_initiated);
+            offer_downloaded_update(service, status, update, user_initiated);
+            return;
         }
     }
     *VERIFIED_UPDATE.lock().unwrap() = None;
     if status.asset_download_url.is_some() && service.get_snapshot().preferences.auto_download_updates {
-        return download_release(service, adapter, status, user_initiated).await;
+        download_release(service, adapter, status, user_initiated).await;
+    } else {
+        offer_release_update(service, status, UpdateNoticeKind::Available, user_initiated);
     }
-    offer_release_update(service, status, UpdateNoticeKind::Available, user_initiated)
 }
 
 fn offer_release_update(
@@ -190,11 +191,11 @@ fn offer_downloaded_update(
     mut status: UpdateStatusInfo,
     update: VerifiedUpdate,
     user_initiated: bool,
-) -> bool {
+) {
     status.downloaded_path = Some(update.path().to_string_lossy().into_owned());
     status.downloaded_bytes = status.total_bytes.unwrap_or(status.downloaded_bytes);
     *VERIFIED_UPDATE.lock().unwrap() = Some(update);
-    offer_release_update(service, status, UpdateNoticeKind::Ready, user_initiated)
+    offer_release_update(service, status, UpdateNoticeKind::Ready, user_initiated);
 }
 
 fn update_failed(service: &DearPingService, message: &str, error: &str, status: UpdateStatusInfo) {
@@ -229,11 +230,11 @@ async fn download_release(
     adapter: &dyn PlatformAdapter,
     status: UpdateStatusInfo,
     user_initiated: bool,
-) -> bool {
+) {
     let (Some(url), Some(name)) = (status.asset_download_url.as_deref(), status.asset_name.as_deref()) else {
-        return false;
+        return;
     };
-    if !adapter.can_install_update_asset(name) { return false; }
+    if !adapter.can_install_update_asset(name) { return; }
     let destination = adapter.app_data_dir().join("updates");
     *VERIFIED_UPDATE.lock().unwrap() = None;
     service.clear_update_notice();
@@ -249,10 +250,7 @@ async fn download_release(
     progress(0, status.total_bytes);
     match download_verified_release_asset(url, &destination, name, &status.current_version, progress).await {
         Ok(update) => offer_downloaded_update(service, service.get_update_status(), update, user_initiated),
-        Err(error) => {
-            update_failed(service, "update_download_failed", &error, service.get_update_status());
-            false
-        }
+        Err(error) => update_failed(service, "update_download_failed", &error, service.get_update_status()),
     }
 }
 
@@ -496,6 +494,40 @@ mod tests {
         handle_native_update_event(&service, NativeUpdateEvent::UpToDate);
         assert!(store.load().unwrap().update_reminder.is_none());
         assert!(!service.needs_native_update_reoffer(1_002));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn release_reminder_survives_a_queued_offer_and_an_offline_restart() {
+        let directory = std::env::temp_dir().join(format!("dearping-release-retry-{}-{}", std::process::id(), now_ms()));
+        let store = Arc::new(JsonFileStore::new(directory.join("state.json")));
+        let mut state = PersistedState::new_default();
+        state.update_reminder = Some(UpdateReminder { version: "1.3.0".into(), remind_at_ms: 1_000 });
+        store.save(&state).unwrap();
+        let open = || DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        let status = UpdateStatusInfo {
+            latest_version: Some("1.3.0".into()),
+            ..UpdateStatusInfo::idle("1.2.2")
+        };
+        let service = open();
+        service.set_runtime_suppressed(true);
+        assert!(offer_release_update(&service, status.clone(), UpdateNoticeKind::Available, false));
+        assert!(service.get_active_popup().is_none());
+        assert!(!service.needs_native_update_reoffer(now_ms()));
+        assert_eq!(store.load().unwrap().update_reminder, state.update_reminder);
+        drop(service);
+
+        let service = open();
+        update_failed(&service, "update_check_failed", "offline", status.clone());
+        assert!(service.needs_native_update_reoffer(now_ms()));
+        assert!(offer_release_update(&service, status, UpdateNoticeKind::Ready, false));
+        assert!(!service.needs_native_update_reoffer(now_ms()));
+        assert_eq!(store.load().unwrap().update_reminder, state.update_reminder);
+        let notice = service.get_active_popup().unwrap();
+        let expected = NotificationRef { id: notice.id, occurrence_key: notice.occurrence_key };
+        resolve_current_release_notice(&service, &expected, Some(3)).unwrap();
+        assert!(store.load().unwrap().update_reminder.unwrap().remind_at_ms > now_ms());
+        assert!(!service.needs_native_update_reoffer(now_ms()));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

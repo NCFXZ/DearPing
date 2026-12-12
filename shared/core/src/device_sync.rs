@@ -701,7 +701,15 @@ pub(crate) fn purge_revoked_contacts(state: &mut PersistedState) -> bool {
     state.pending_popups.retain(&valid_popup);
     state.deferred_once_reminders.retain(|entry| reminders.contains(&entry.reminder_id));
     if state.open_notification.as_ref().map_or(false,|p|!valid_popup(p)) {state.open_notification=None;}
-    before!=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.deferred_once_reminders.len(),state.open_notification.is_some())
+    // Keep message history, but retire local delivery work for an unpaired contact.
+    let mut retired = false;
+    for ping in &mut state.instant_pings {
+        if !contacts.contains(&ping.target_contact_id) {
+            retired |= ping.snoozed_until_ms.take().is_some();
+            retired |= state.deferred_overflow_pings.remove(&ping.id);
+        }
+    }
+    retired || before!=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.deferred_once_reminders.len(),state.open_notification.is_some())
 }
 
 #[cfg(test)]

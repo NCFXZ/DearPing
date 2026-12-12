@@ -403,7 +403,10 @@ pub(super) fn reconcile_receipts(inner: &mut InnerState, now_ms: i64) -> bool {
                         p.snoozed_until_ms = None;
                         state.deferred_overflow_pings.remove(&receipt.ref_id);
                     }
-                    else if p.direction != MessageDirection::Outgoing && p.acknowledged_at_ms.is_none() { p.snoozed_until_ms = until; }
+                    else if p.direction != MessageDirection::Outgoing && p.acknowledged_at_ms.is_none() {
+                        // A retained receipt must not re-arm a former contact's notification.
+                        p.snoozed_until_ms = until.filter(|_| state.contacts.iter().any(|c| c.id == p.target_contact_id));
+                    }
                 }
             }
             PopupSourceKind::ScheduledReminder => {

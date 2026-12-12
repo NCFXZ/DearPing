@@ -1,3 +1,23 @@
+# 心念 1.2.2 · Windows
+
+适用于 Windows x64，使用 WebView2。
+
+- 顶部通知在窗口准备好后更快展开。使用系统关闭命令关闭快捷发送后，仍能正常接收通知。
+- 勿扰期间积压大量消息时，一次性提醒也会补发。选择「稍后」后可查看下次提醒时间或暂停，已触发的提醒也能重新安排。
+- 修改已排队的每日提醒会更新通知内容，暂停后不再补发。连续添加多个提醒时间时，新增时间不再重复，列表会滚动到最新一行。
+- 从「管理对象」返回会保留草稿、收件人和排期。解除配对后，已暂缓的消息不再重新弹出。
+- 修正部分英文和繁体中文提示。历史记录和回复通知中，联系人名称与引用内容会保留原文。
+
+## What's new on Windows
+
+For Windows x64 with WebView2.
+
+- Notifications open sooner when the window is ready. Closing Quick Send with the system close command no longer prevents later notifications.
+- One-time reminders survive a full Do Not Disturb queue. You can see when a snoozed reminder will return, pause it or reschedule a completed reminder.
+- Editing a queued daily reminder updates its text. Pausing it cancels the pending notification. Each new time gets a distinct suggestion and scrolls into view.
+- Managing recipients preserves the draft, recipient and schedule. Snoozed messages stop resurfacing after you unpair a contact.
+- English and Traditional Chinese prompts are clearer. History and reply notifications preserve names and quoted text.
+
 # 心念 1.2.2 · macOS
 
 适用于 macOS 13 及以上的 Apple Silicon Mac。

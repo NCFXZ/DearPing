@@ -314,6 +314,70 @@ fn duplicate_and_old_replayed_pings_do_not_grow_records_or_queues() {
     assert!(svc.get_snapshot().history.len()<=MAX_HISTORY_ITEMS);
 }
 
+fn receive_peer_pings(svc: &DearPingService, count: usize) {
+    let mut snapshot = wire();
+    snapshot.recent_pings = (0..count).map(|i| WireInstantPing {
+        id: format!("peer-{i}"), content: format!("Message {i}"), created_at_ms: i as i64,
+        reply_to_id: None, reply_to_message: None,
+    }).collect();
+    svc.handle_sync_inbound(SyncInbound::StateSnapshot {
+        room_id: room("test-default-room"), contact_id: "partner-default".into(), snapshot,
+    });
+}
+
+#[test]
+fn unpairing_prevents_snoozed_messages_from_reappearing_after_restart() {
+    let svc = service();
+    receive_peer_pings(&svc, 1);
+    svc.snooze_popup(Some(1)).unwrap();
+    svc.delete_contact("partner-default").unwrap();
+    let mut state = svc.store.load().unwrap();
+    // A previous build left this local deadline and the receipt on disk.
+    // Restart after the deadline, then let another delivery reconcile receipts.
+    let elapsed = Utc::now().timestamp_millis() - 1000;
+    state.instant_pings[0].snoozed_until_ms = Some(elapsed);
+    state.notification_receipts[0].snoozed_until_ms = Some(elapsed);
+    let restarted = DearPingService::new(Arc::new(MemoryStore(Mutex::new(state))), Arc::new(NoopSyncTransport)).unwrap();
+    restarted.tick_scheduler();
+    assert!(restarted.get_active_popup().is_none());
+    restarted.send_instant_ping(SendInstantPingInput {
+        content: "Still usable".into(), target_contact_id: "self".into(), ..Default::default()
+    }).unwrap();
+    restarted.acknowledge_popup().unwrap();
+    restarted.tick_scheduler();
+    let snapshot = restarted.get_snapshot();
+    assert!(snapshot.active_popup.is_none());
+    assert!(snapshot.history.iter().any(|entry| entry.ref_id == "peer-0"));
+    let old = snapshot.instant_pings.iter().find(|ping| ping.id == "peer-0").unwrap();
+    assert!(old.snoozed_until_ms.is_none() && old.acknowledged_at_ms.is_none());
+}
+
+#[test]
+fn unpairing_clears_overflow_and_refreshes_an_unrelated_popups_badge() {
+    for remote in [false, true] {
+        let svc = service();
+        svc.send_instant_ping(SendInstantPingInput {
+            content: "Keep this open".into(), target_contact_id: "self".into(), ..Default::default()
+        }).unwrap();
+        receive_peer_pings(&svc, MAX_PENDING_POPUPS + 1);
+        assert_eq!(svc.get_active_popup().unwrap().queued_remaining, MAX_PENDING_POPUPS + 1);
+        assert_eq!(svc.store.load().unwrap().deferred_overflow_pings.len(), 1);
+        if remote {
+            svc.handle_sync_inbound(SyncInbound::PairingRevoked { room_id: room("test-default-room") });
+        } else {
+            svc.delete_contact("partner-default").unwrap();
+        }
+        let saved = svc.store.load().unwrap();
+        assert_eq!(pending_popup_count(&saved), 0);
+        let active = svc.get_active_popup().unwrap();
+        assert_eq!(active.message, "Keep this open");
+        assert_eq!(active.queued_remaining, 0);
+        assert_eq!(saved.open_notification.unwrap().queued_remaining, 0);
+        svc.acknowledge_popup().unwrap();
+        assert!(svc.get_active_popup().is_none());
+    }
+}
+
 #[test]
 fn malicious_contact_cannot_overwrite_local_reminder_with_a_colliding_id() {
     let svc=service();let created=svc.create_reminder(CreateReminderInput{title:"Private reminder".into(),target_contact_id:"self".into(),schedule:ScheduleRule::Daily{times:vec!["12:00".into()]}}).unwrap();

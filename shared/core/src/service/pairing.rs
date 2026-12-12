@@ -5,6 +5,9 @@ pub(super) fn clear_orphaned_active(inner: &mut InnerState) -> bool {
         p.origin_contact_id.as_ref().map_or(false,|id|!inner.persisted.contacts.iter().any(|c|c.id==*id)) ||
         (p.source_kind==PopupSourceKind::ScheduledReminder && !inner.persisted.reminders.iter().any(|r|r.id==p.id))));
     if orphaned { inner.active_popup=None; }
+    if let Some(active) = inner.active_popup.as_mut() {
+        active.queued_remaining = pending_popup_count(&inner.persisted);
+    }
     orphaned
 }
 
