@@ -7,40 +7,40 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <description>DearPing for macOS updates</description>
         <sparkle:bundleIdentifier>com.dearping.app</sparkle:bundleIdentifier>
         <item>
-            <title>1.2.1</title>
-            <pubDate>Fri, 04 Dec 2026 23:09:35 GMT</pubDate>
-            <link>https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1</link>
-            <sparkle:version>1202</sparkle:version>
-            <sparkle:shortVersionString>1.2.1</sparkle:shortVersionString>
+            <title>1.2.2</title>
+            <pubDate>Fri, 11 Dec 2026 23:56:38 GMT</pubDate>
+            <link>https://github.com/NCFXZ/DearPing/releases/tag/v1.2.2</link>
+            <sparkle:version>1203</sparkle:version>
+            <sparkle:shortVersionString>1.2.2</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown">### 更新日志
+            <description sparkle:format="markdown"># 心念 1.2.2 · macOS
 
-- 新增快捷发送。
-- 新增软件更新提醒。
-- 支持消息回复。
-- 修复输入法候选栏错位问题。
-- 修复同一账号登录两台电脑、其中一台离线时偶发的消息收发问题。
-- 修复对方点「稍后」后，发件人偶尔收到自己发出的消息的问题。
-- 优化中文输入和菜单栏悬停响应，修复其他已知 Bug，改善使用体验。
+适用于 macOS 13 及以上的 Apple Silicon Mac。
 
-### What's new
+- 在桌面空间之间切换时，顶部通知会跟随当前桌面。显示器正在重新配置时打开快捷发送，配置完成后可以直接打字。
+- 一次性提醒在勿扰期间遇到大量新消息时仍会补发。选择「稍后」后能看到下次提醒时间，也能直接暂停。已触发的提醒可以编辑改期。
+- 每日提醒在勿扰期间到期后，暂停会撤下待发通知，修改正文后会显示新内容。设备重新上线时也会处理其他设备送来的稍后回执。
+- 从发送页进入「管理对象」再返回，会保留正文、收件人和排期。选择「某天」时按当前时间生成默认值，手选过的时间会保留。
+- 约定的更新提醒遇到网络中断时会自动重试。修复了部分英文和繁体中文历史记录对联系人名称和回复正文的显示问题，并更新了 JSON 解析依赖。
 
-- Added Quick Send.
-- Added software update notifications.
-- Added support for replying to messages.
-- Fixed an issue that could misplace the input method candidate window.
-- Fixed occasional message delivery issues when two computers are signed in to the same account and one is offline.
-- Fixed an issue where the sender could receive their own message after the recipient snoozed it.
-- Improved Chinese text input and menu bar hover responsiveness, fixed other known bugs, and refined the overall experience.
+## What's new
+
+For Apple Silicon Macs running macOS 13 or later.
+
+- Notifications follow you between desktop Spaces. Quick Send regains keyboard focus after a display reconfiguration.
+- One-time reminders survive a full Do Not Disturb queue and an app restart. Snoozed reminders show their next delivery time and can be paused. Completed reminders can be rescheduled.
+- Pausing a daily reminder withdraws its pending notification. Editing its text updates the queued notification. Devices also honor snooze receipts received after reconnecting.
+- Managing recipients preserves the message, recipient and schedule. Opening the date option uses the current time and keeps dates and times you picked.
+- Deferred update checks retry after connection failures. This release also fixes English and Traditional Chinese history text and updates the JSON parser.
 </description>
-            <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_aarch64.dmg" length="14013283" type="application/octet-stream" sparkle:edSignature="M6gY0RfkK2d9TqioQSv6PaxF3uCNIcsCz3zJoGrmL9/gnorrqDQAfAscKISM+Jfn8V9YldW/bsvAcZlg2yKrDQ=="></enclosure>
+            <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.2/DearPing_1.2.2_aarch64.dmg" length="14050341" type="application/octet-stream" sparkle:edSignature="VgVxlCEdqCFnvlYlES2TDIZQVOHrl3BaCIP/PF/65DmHYQOaPv6Gs5f70gOy6hYh3n+0ayaCMIrWVvj1uQFNAA=="></enclosure>
             <sparkle:deltas>
-                <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_from_1201_aarch64.delta" length="1173742" type="application/octet-stream" sparkle:edSignature="Baq1XD7SCDCm6CfCQhy+cEGKD5QSQjQbqOCw0HLpGUc9DBHP/C3jHInpQcLwtMYu1VHmsSTyVC9cXrsNkjgSDw==" sparkle:deltaFrom="1201"></enclosure>
+                <enclosure url="https://github.com/NCFXZ/DearPing/releases/download/v1.2.2/DearPing_1.2.2_from_1202_aarch64.delta" length="1431818" type="application/octet-stream" sparkle:edSignature="9dT2DLpo8VrVfwU5u1cQp8I2221JrIEc7uc19c7VAB3GQGyXrDMt0Xh4U5upZ0HhE1SuGOnO4Gem0871buO+BQ==" sparkle:deltaFrom="1202"></enclosure>
             </sparkle:deltas>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: aY8ZGSuiGhNOF0xR14Xa7Xb23/poYadplPAYdzMDcE9lP+Qo6zi3+A7PyIYw8iv/pvFvZoFZUFoHr3upmlj1Bg==
-length: 2871
+edSignature: 2QjGpVIwNpcbWTMpa0wY93lpihmPZ1B9DJYMoznlN+D0RPxv1vfNADI8/K8itQAUttnSxB+YVYrNCMjjsa8FAw==
+length: 3749
 -->
