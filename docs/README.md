@@ -1,51 +1,62 @@
-# DearPing · 心念
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../shared/assets/icon/app-icon-dark.svg">
+    <img src="../shared/assets/icon/app-icon.svg" alt="DearPing · 心念" width="112" height="112">
+  </picture>
+</p>
 
-轻量的跨设备桌面陪伴与提醒应用：向自己、伴侣或亲友发送一句话，设置每天或指定日期提醒，通过托盘小窗与顶部通知处理消息。
+<h1 align="center">DearPing · 心念</h1>
 
-- 10 款人物及小白、小金毛角色，圆形头像、待机动画和本地头像上传。
-- 多联系人、最近发送、提醒编辑、历史记录、稍后提醒与已读处理。
-- 好友码发出申请，对方同意后互发消息和提醒；独立的设备配对码用于添加自己的电脑，同步联系人、消息、提醒和已读状态。
-- 简体中文、繁體中文、English；浅色、深色和跟随系统。
+<p align="center">
+  <strong>心念是一款适用于 Windows 和 macOS 的桌面陪伴与提醒应用。</strong><br>
+  给自己留个提醒，或给伴侣、家人和朋友捎句话。换一台电脑，也能接着查看和回复消息。
+</p>
 
-## 下载
+<p align="center">
+  <strong>DearPing is a desktop app for messages and reminders on Windows and macOS.</strong><br>
+  Set reminders for yourself, send notes to loved ones, and pick up the conversation on another computer.
+</p>
 
-| 平台 | 下载 |
-| --- | --- |
-| macOS 13 及以上，Apple Silicon | [心念 1.2.2 · DMG](https://github.com/NCFXZ/DearPing/releases/download/v1.2.2/DearPing_1.2.2_aarch64.dmg) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.2) |
-| Windows x64 | [心念 1.2.1 · 安装程序](https://github.com/NCFXZ/DearPing/releases/download/v1.2.1/DearPing_1.2.1_x64-setup.exe) · [发行说明](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.1) |
+## 主要功能
 
-Mac 上打开 DMG，将心念拖到「应用程序」，启动后点击菜单栏的双心图标。此版本采用 ad-hoc 签名，未经 Apple 公证，首次打开时系统可能提示无法验证开发者。
+- **即时消息**　给亲友捎一句「今天早点休息」，对方可以直接在桌面通知中回复。
+- **定时提醒**　每天提醒自己起身活动，或选定一个日期，提醒家人一起吃晚饭。
+- **通知与记录**　忙时可以选择稍后提醒，或开启「请勿打扰」。在「提醒与记录」中可以回看消息、编辑自己设置的提醒。
+- **跨设备同步**　配对的电脑会同步联系人、消息、提醒和已读状态。在一台电脑上读过的消息，其他电脑同步后就不再提醒。
+- **个性化**　选择带有待机动画的角色，或上传自己的头像。界面支持简体中文、繁体中文和英文，外观可选浅色、深色或跟随系统。
 
-验收记录见 [macOS 1.2.2](PROGRESS.md#macos-122-发布验收) 和 [Windows 1.2.1](PROGRESS.md#2026-12-05--windows-121-发布验收)。Windows 开发者可从 [1.2.1 到 1.2.2 的适配说明](WINDOWS_1.2.1_TO_1.2.2.md) 开始。macOS「显示桌面」时的通知收回动画仍有已知顿挫，见 [已知问题](../macos/KNOWN_ISSUES.md)。
+## 开始使用
 
-## 本地构建
+1. 从[下载页面](https://github.com/NCFXZ/DearPing/releases)选择 Windows 或 macOS 安装包。启动后，点击 Windows 系统托盘或 Mac 菜单栏中的双心图标。
+2. 将收件人选为「自己」，写下提醒内容，选择「每天」或「某天」并设置时间。
+3. 想和亲友互发消息时，打开「我们」中的「伴侣与亲友」，输入对方的好友码并发送请求。对方同意后即可互发消息和提醒。
+4. 如需连接另一台电脑，请让两台电脑保持在线，在「设置」的「我的设备」中生成配对码，再到另一台电脑上输入。
 
-macOS 的开发运行和 Apple Silicon DMG 打包步骤见 [macOS 构建说明](../macos/README.md)。
+## 数据与隐私
 
-需要 Windows、Rust MSVC stable 工具链（新增密码依赖最低要求 Rust 1.85）、Visual Studio C++ Build Tools、Node.js 22.18 或更高版本以及 WebView2。在仓库根目录运行：
+本机数据文件 `state.json` 包含个人资料、消息和密钥。**文件在本地未加密**，请勿上传或分享。
 
-```powershell
-npm.cmd --prefix shared/ui ci
-npm.cmd --prefix shared/ui test
-npm.cmd --prefix shared/ui run build
-cargo test --locked --manifest-path windows/src-tauri/Cargo.toml -p dearping-core -p dearping-tauri-core -p dearping-windows --all-targets
-npm.cmd --prefix shared/ui run build:windows
-```
+移除设备后，该电脑收到移除通知时会停止同步。已保存在这台电脑上的记录和密钥仍会保留。
 
-安装包输出到 `windows/src-tauri/target/release/bundle/nsis/`。开发预览使用 `npm.cmd --prefix shared/ui run dev`；原生运行使用 `cargo run --manifest-path windows/src-tauri/Cargo.toml`。
+---
 
-## 数据与配对
+## Features
 
-本机数据保存在 `~/Library/Application Support/DearPing/state.json`（macOS）或 `%APPDATA%\DearPing\state.json`（Windows）。文件包含应用资料、消息和必要的密钥，**本地数据文件未加密**。
+- **Instant messages** — Send a note like “Get some rest tonight.” Your contact can reply right from the desktop notification.
+- **Scheduled reminders** — Set a daily reminder to stretch or pick a date to remind your family about dinner together.
+- **Notifications and history** — Snooze a notification or turn on Do Not Disturb when you’re busy. Open Reminders & History to review messages and edit reminders you’ve set.
+- **Device sync** — Your paired computers share contacts, messages, reminders, and read status. Once you read a message on one computer, the others stop alerting you after they sync.
+- **Personalization** — Choose an animated character or upload your own avatar. The app supports Simplified Chinese, Traditional Chinese, and English. Use a light or dark theme, or match your system settings.
 
-- **`DPF2-` 好友码是公钥地址**，可以交给希望添加你的联系人，不包含私钥。每次申请使用独立临时密钥加密；对方明确同意并保存成功后才建立配对。请通过认可的渠道核对好友码与本人身份。
-- **`DP-MY-` 我的设备码是私密的设备组凭据**，仅用于添加自己的电脑，请勿公开或发给联系人。设备组和联系人使用独立的加密房间。
-- 传输使用 X25519、HKDF-SHA256 与 AES-256-GCM；待处理请求的私钥不进入界面快照。所有参与电脑应升级到支持同一协议的版本；旧短好友码和旧申请生成的房间不能继续用于新配对。
+## Getting Started
 
-好友协议和迁移规则见 [SECURE_PAIRING_PROTOCOL.md](SECURE_PAIRING_PROTOCOL.md)。公钥地址与设备组秘密不能互换使用。
+1. [Download DearPing](https://github.com/NCFXZ/DearPing/releases) for Windows or macOS. After installation, open the app and click the double-heart icon in the Windows system tray or the Mac menu bar.
+2. Select **Me** as the recipient, write your reminder, choose **Daily** or **Once**, and set the time.
+3. To add someone, open **Us → People**, enter their friend code, and send a request. Once they accept, you can exchange messages and reminders.
+4. To pair another computer, keep both computers online. Generate a pairing code in **Settings → My Devices** on one computer and enter it on the other.
 
-移除设备会让更新后的客户端停止同步，不擦除旧电脑已有记录，也不撤销它曾持有的共享密钥。详情与离线边界见 [设备同步说明](../shared/core/DEVICE_SYNC.md)。
+## Data and Privacy
 
-## 开发与验证
+The local `state.json` file contains your profile, messages, and keys. **This file is stored unencrypted.** Don’t upload or share it.
 
-目录和平台边界见 [AGENTS.md](AGENTS.md)，界面令牌与尺寸见 [UI设计规范.md](UI设计规范.md)，实施记录见 [PROGRESS.md](PROGRESS.md)，macOS 宿主和安装包说明见 [macOS 开发文档](../macos/README.md)。
+When you remove a computer, it stops syncing as soon as it receives the removal notice. Existing records and keys stay on that computer.
