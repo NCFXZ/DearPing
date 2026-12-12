@@ -927,3 +927,62 @@ fn late_reminder_only_snapshot_cannot_restore_work_for_an_unpaired_contact() {
     a.accept(stale);assert!(a.svc.get_snapshot().reminders.is_empty());
     assert!(!a.svc.get_snapshot().contacts.iter().any(|c|c.id=="partner-default"));
 }
+
+#[test]
+fn reminder_queue_linked_devices_keep_edited_titles_and_do_not_replay_a_paused_occurrence() {
+    let (a, b) = pair();
+    a.svc.patch_preferences(PreferencesPatch { dnd_enabled: Some(true), ..Default::default() }).unwrap();
+    let now = Local::now();
+    let times = vec![now.format("%H:%M").to_string()];
+    let created = a.svc.create_reminder(CreateReminderInput {
+        title: "old".into(), target_contact_id: "self".into(), schedule: ScheduleRule::Daily { times },
+    }).unwrap();
+    let id = created.reminders[0].reminder.id.clone();
+    exchange(&a, &b);
+    a.svc.tick_scheduler_at(now);
+    b.svc.tick_scheduler_at(now);
+    a.svc.patch_reminder(PatchReminderInput { id: id.clone(), title: Some("updated".into()), schedule: None,
+        target_contact_id: None, expected_target_contact_id: None }).unwrap();
+    b.accept(a.wire());
+    assert_eq!(b.svc.inner.lock().unwrap().persisted.pending_popups[0].message, "updated");
+
+    let old = b.wire();
+    a.svc.toggle_reminder(&id, false).unwrap();
+    a.svc.toggle_reminder(&id, true).unwrap();
+    b.accept(a.wire());
+    a.accept(old);
+    a.svc.patch_preferences(PreferencesPatch { dnd_enabled: Some(false), ..Default::default() }).unwrap();
+    exchange(&a, &b);
+    for device in [&a, &b] {
+        let inner = device.svc.inner.lock().unwrap();
+        assert!(inner.persisted.reminders[0].enabled);
+        assert!(inner.persisted.pending_popups.is_empty());
+        assert!(inner.active_popup.is_none());
+    }
+}
+
+#[test]
+fn reminder_queue_cancelled_once_snooze_wins_over_earlier_device_snapshots() {
+    let (a, b) = pair();
+    let now = Local::now() + chrono::Duration::hours(1);
+    let snap = a.svc.create_reminder(CreateReminderInput {
+        title: "once".into(), target_contact_id: "self".into(),
+        schedule: ScheduleRule::Once { date: now.format("%Y-%m-%d").to_string(), time: now.format("%H:%M").to_string() },
+    }).unwrap();
+    let id = snap.reminders[0].reminder.id.clone();
+    exchange(&a, &b);
+    a.svc.tick_scheduler_at(now);
+    b.svc.tick_scheduler_at(now);
+    let snap = b.svc.snooze_popup(Some(1)).unwrap();
+    let deadline = snap.reminders[0].reminder.snoozed_until_ms.unwrap();
+    let old = b.wire();
+    exchange(&a, &b);
+    a.svc.toggle_reminder(&id, false).unwrap();
+    b.accept(a.wire());
+    a.accept(old);
+    for device in [&a, &b] {
+        let inner = device.svc.inner.lock().unwrap();
+        assert!(inner.persisted.reminders[0].snoozed_until_ms.is_none());
+        assert!(devices::due_reminder_snoozes(&inner, deadline + 1).is_empty());
+    }
+}

@@ -200,6 +200,7 @@ impl DearPingService {
                 inner.device_received.clear();
                 inner.active_popup = None;
                 inner.persisted.pending_popups.clear();
+                inner.persisted.deferred_once_reminders.clear();
                 inner.persisted.open_notification = None;
                 let _ = self.save_inner(&mut inner);
                 (None, true, build_snapshot(&inner), true, false)
@@ -302,6 +303,7 @@ pub(super) fn defer_active_popup(inner: &mut InnerState) {
             super::updates::hold_update_notice(inner, active);
         } else if !active.is_preview && !inner.persisted.pending_popups.iter().any(|p| device_sync::popup_key(p) == device_sync::popup_key(&active)) {
             inner.persisted.pending_popups.insert(0, active);
+            limit_pending_popups(&mut inner.persisted, true);
         }
     }
 }
@@ -341,10 +343,21 @@ pub(super) fn receipt_blocks(state: &PersistedState, popup: &PopupPayload, now_m
     device_sync::find_receipt(state, popup).map_or(false, |r| r.status == ReceiptStatus::Acknowledged || r.snoozed_until_ms.map_or(false, |until| until > now_ms))
 }
 
-pub(super) fn remember_snooze_delivery(state: &mut PersistedState, popup: &PopupPayload) {
-    if let Some(until) = device_sync::find_receipt(state, popup).and_then(|r| r.snoozed_until_ms) {
-        if until <= Utc::now().timestamp_millis() { state.delivered_snoozes.insert(device_sync::popup_key(popup), until); }
+pub(super) fn apply_snooze_on_delivery(state: &mut PersistedState, popup: &mut PopupPayload, now_ms: i64) {
+    let Some(until) = device_sync::find_receipt(state, popup).and_then(|receipt| receipt.snoozed_until_ms)
+        .filter(|until| *until <= now_ms) else { return; };
+
+    // A queued original can outlive an offline peer's entire snooze. Use
+    // the current receipt even when the payload predates the peer's action.
+    if !popup.is_snooze_followup {
+        popup.header_label = match popup.source_kind {
+            PopupSourceKind::ScheduledReminder => "定时提醒 · 稍后提醒".into(),
+            PopupSourceKind::InstantPing => popup_header_for_ping(&popup.sender_name, popup.reply_to_message.as_deref(), true),
+            _ => return,
+        };
+        popup.is_snooze_followup = true;
     }
+    state.delivered_snoozes.insert(device_sync::popup_key(popup), until);
 }
 
 fn is_outgoing_popup(state: &PersistedState, popup: &PopupPayload) -> bool {
@@ -425,16 +438,33 @@ pub(super) fn reconcile_receipts(inner: &mut InnerState, now_ms: i64) -> bool {
             PopupSourceKind::ContactRequest => !state.contact_requests.iter().any(|request| request.id == popup.id),
             PopupSourceKind::ScheduledReminder => reminders.get(&popup.id).map_or(true, |index| {
                 let reminder = &state.reminders[*index];
-                popup.occurrence_key.as_deref().is_some_and(|slot| !schedule_contains_occurrence(&reminder.schedule, slot))
+                (matches!(reminder.schedule, ScheduleRule::Daily { .. }) && !reminder.enabled)
+                    || popup.occurrence_key.as_deref().is_some_and(|slot| !schedule_contains_occurrence(&reminder.schedule, slot))
             }),
             _ => false,
         }
     };
     let dismissed = inner.active_popup.as_ref().is_some_and(|p| is_outgoing_popup(&inner.persisted, p) || stale(&inner.persisted, p));
     if dismissed { inner.active_popup = None; }
-    let state = &inner.persisted;
-    let keep: Vec<_> = state.pending_popups.iter().filter(|popup| !stale(state, popup)).cloned().collect();
-    inner.persisted.pending_popups = keep;
+    let state = &mut inner.persisted;
+    let mut pending = std::mem::take(&mut state.pending_popups);
+    pending.retain_mut(|popup| {
+        if stale(state, popup) { return false; }
+        if !popup.is_preview && popup.source_kind == PopupSourceKind::ScheduledReminder {
+            if let Some(index) = reminders.get(&popup.id) {
+                popup.message.clone_from(&state.reminders[*index].title);
+            }
+        }
+        true
+    });
+    state.pending_popups = pending;
+    state.deferred_once_reminders.retain(|entry| {
+        let Some(index) = reminders.get(&entry.reminder_id) else { return false; };
+        let reminder = &state.reminders[*index];
+        reminder.direction != MessageDirection::Outgoing && matches!(reminder.schedule, ScheduleRule::Once { .. })
+            && schedule_contains_occurrence(&reminder.schedule, &entry.occurrence)
+            && !blocked.contains(&device_sync::receipt_key(&PopupSourceKind::ScheduledReminder, &entry.reminder_id, Some(&entry.occurrence)))
+    });
     if let Some(active) = inner.active_popup.as_mut() { active.queued_remaining = pending_popup_count(&inner.persisted); }
     dismissed
 }
@@ -456,14 +486,8 @@ pub(super) fn due_reminder_snoozes(inner: &InnerState, now_ms: i64) -> Vec<Popup
             || !schedule_contains_occurrence(&reminder.schedule, slot) { return None; }
         let key = device_sync::receipt_key(&receipt.source_kind, &receipt.ref_id, Some(slot));
         if presented.contains(&key) || state.delivered_snoozes.get(&key) == receipt.snoozed_until_ms.as_ref() { return None; }
-        Some(PopupPayload {
-            id: reminder.id.clone(), occurrence_key: Some(slot.into()), source_kind: PopupSourceKind::ScheduledReminder,
-            header_label: "定时提醒 · 稍后提醒".into(), message: reminder.title.clone(), avatar_id: reminder.sender_avatar_id.clone(),
-            custom_avatar_url: reminder.sender_custom_avatar_url.clone(), sender_name: reminder.sender_name.clone(),
-            created_at_ms: now_ms, is_snooze_followup: true, origin_contact_id: Some(reminder.target_contact_id.clone()),
-            auto_expand: state.preferences.auto_expand_popup, is_preview: false, is_default_preview: false,
-            queued_remaining: 0, is_daily_reminder: is_daily, relation: None, reply_to_message: None,
-        })
+        if state.deferred_once_reminders.iter().any(|entry| entry.reminder_id == reminder.id && entry.occurrence == slot) { return None; }
+        Some(scheduled_popup(reminder, slot.into(), now_ms, true, state.preferences.auto_expand_popup))
     }).collect()
 }
 

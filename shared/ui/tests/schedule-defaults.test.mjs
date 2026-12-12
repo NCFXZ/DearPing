@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { defaultOnceDateTime, parseIsoDateOrToday } from "../src/utils/scheduleDefaults.ts";
+import { defaultOnceDateTime, onceTimeHasPassed, parseIsoDateOrToday } from "../src/utils/scheduleDefaults.ts";
 
 test("default once-only time remains thirty minutes ahead on an ordinary day", () => {
   const now = new Date(2026, 11, 3, 10, 5);
@@ -33,4 +33,30 @@ test("late-night defaults advance the date together with the time across month, 
     assert.deepEqual(result, { date, time: "00:15" });
     assert.equal(new Date(`${result.date}T${result.time}`).getTime() - now.getTime(), 30 * 60 * 1000);
   }
+});
+
+test("fall-back defaults remain future local minutes in both occurrences of the repeated hour", () => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Europe/London";
+  try {
+    const beforeRollback = Date.parse("2026-10-25T01:45:00+01:00");
+    const afterRollback = Date.parse("2026-10-25T01:15:00+00:00");
+    for (const [now, time] of [[beforeRollback, "02:15"], [afterRollback, "01:45"]]) {
+      const result = defaultOnceDateTime(now);
+      assert.deepEqual(result, { date: "2026-10-25", time });
+      assert.equal(onceTimeHasPassed(result.date, result.time, now), false);
+    }
+    process.env.TZ = "Australia/Lord_Howe";
+    const halfHourRollback = Date.parse("2026-04-05T01:45:00+11:00");
+    assert.deepEqual(defaultOnceDateTime(halfHourRollback), { date: "2026-04-05", time: "02:15" });
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test("the preview accepts the scheduled minute through its final millisecond", () => {
+  const finalMillisecond = new Date(2026, 11, 11, 9, 30, 59, 999).getTime();
+  assert.equal(onceTimeHasPassed("2026-12-11", "09:30", finalMillisecond), false);
+  assert.equal(onceTimeHasPassed("2026-12-11", "09:30", finalMillisecond + 1), true);
 });

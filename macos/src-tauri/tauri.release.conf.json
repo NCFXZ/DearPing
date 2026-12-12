@@ -18,7 +18,7 @@
       "../packaging/localizations/zh-Hant.lproj/InfoPlist.strings": "zh-Hant.lproj/InfoPlist.strings"
     },
     "macOS": {
-      "bundleVersion": "1202",
+      "bundleVersion": "1203",
       "minimumSystemVersion": "13.0",
       "signingIdentity": "-",
       "hardenedRuntime": true,

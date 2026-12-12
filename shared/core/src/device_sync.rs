@@ -689,7 +689,7 @@ pub fn merge_membership(state: &mut PersistedState, snapshot: &DeviceWireSnapsho
 
 /// A revoked room can never be restored by a retained contact/reminder snapshot.
 pub(crate) fn purge_revoked_contacts(state: &mut PersistedState) -> bool {
-    let before=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.open_notification.is_some());
+    let before=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.deferred_once_reminders.len(),state.open_notification.is_some());
     state.contacts.retain(|c| c.is_self || !derive_room_keys(&c.pairing_secret).map_or(false,|keys|state.revoked_pairings.contains_key(&keys.room_id)));
     let contacts:std::collections::HashSet<_>=state.contacts.iter().map(|c|c.id.clone()).collect();
     // A late record can contain a reminder without its deleted contact. Cleaning
@@ -699,8 +699,9 @@ pub(crate) fn purge_revoked_contacts(state: &mut PersistedState) -> bool {
     let valid_popup=|p:&PopupPayload| p.origin_contact_id.as_ref().map_or(true,|id|contacts.contains(id)) &&
         (p.source_kind!=PopupSourceKind::ScheduledReminder || reminders.contains(&p.id));
     state.pending_popups.retain(&valid_popup);
+    state.deferred_once_reminders.retain(|entry| reminders.contains(&entry.reminder_id));
     if state.open_notification.as_ref().map_or(false,|p|!valid_popup(p)) {state.open_notification=None;}
-    before!=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.open_notification.is_some())
+    before!=(state.contacts.len(),state.reminders.len(),state.pending_popups.len(),state.deferred_once_reminders.len(),state.open_notification.is_some())
 }
 
 #[cfg(test)]

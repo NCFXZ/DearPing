@@ -551,6 +551,16 @@ impl Default for SyncStatusInfo {
     }
 }
 
+/// Small local queue entry for an unread one-time occurrence beyond the popup limit.
+/// Its title, sender and avatar are read from the reminder when it is presented.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferredReminder {
+    pub reminder_id: String,
+    pub occurrence: String,
+    pub created_at_ms: i64,
+    pub is_snooze_followup: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
     pub schema_version: u32,
@@ -576,6 +586,8 @@ pub struct PersistedState {
     /// Unread pings beyond the visible queue. The message itself remains in instant_pings.
     #[serde(default)]
     pub deferred_overflow_pings: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_once_reminders: Vec<DeferredReminder>,
     /// Local display recovery only; never shared as another computer's delivery state.
     #[serde(default)]
     pub open_notification: Option<PopupPayload>,
@@ -663,6 +675,7 @@ impl PersistedState {
             seen_remote_ping_ids: Vec::new(),
             pending_popups: Vec::new(),
             deferred_overflow_pings: Default::default(),
+            deferred_once_reminders: Vec::new(),
             open_notification: None,
             update_reminder: None,
             device_sync: crate::device_sync::DeviceSyncState::default(),

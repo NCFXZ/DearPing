@@ -527,7 +527,6 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
             // Display callbacks handle changes immediately on supported hosts.
             // Poll as a fallback and serialize privacy transitions with UI shows.
             let svc_sched = service.clone();
-            let adapter_sched = adapter.clone();
             let privacy_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -535,14 +534,12 @@ pub fn run(context: tauri::Context, adapter: Arc<dyn PlatformAdapter>) {
                     ticker.tick().await;
                     sync_popup_privacy_on_ui(&privacy_app, false);
                     svc_sched.tick_scheduler();
-                    // Wall-clock check, so a reminder still fires after the Mac sleeps.
-                    if native_updater_started {
-                        updates::retry_due_update_reminder(&svc_sched, updates::now_ms(), || adapter_sched.remind_native_update());
-                    }
                 }
             });
 
-            if !native_updater_started {
+            if native_updater_started {
+                updates::start_native_update_reminders(service.clone(), adapter.clone());
+            } else {
                 updates::start_release_checks(service.clone(), adapter.clone());
             }
 

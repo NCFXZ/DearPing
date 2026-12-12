@@ -3,6 +3,8 @@ mod updates;
 pub use updates::{UpdateNoticeKind, UPDATE_REMINDER_DAYS};
 mod devices;
 mod pairing;
+mod reminder_queue;
+use reminder_queue::{limit_pending_popups, next_deferred_once, scheduled_popup};
 #[cfg(test)]
 mod devices_tests;
 #[cfg(test)]
@@ -12,7 +14,7 @@ mod adversarial_tests;
 #[cfg(test)]
 mod runtime_tests;
 use crate::device_sync::{self, ReceiptStatus};
-use devices::{clear_outgoing_snoozes, put_receipt, receipt_blocks, reconcile_receipts, remember_snooze_delivery, recover_unread_pings};
+use devices::{clear_outgoing_snoozes, put_receipt, receipt_blocks, reconcile_receipts, apply_snooze_on_delivery, recover_unread_pings};
 use crate::crypto::{derive_room_keys, generate_pairing_code};
 use crate::domain::{
     AppPreferences, AppStateSnapshot, Contact, CreateReminderInput, HistoryEntry, HistoryKind,
@@ -158,6 +160,15 @@ impl DearPingService {
                 popup.occurrence_key = Local.timestamp_millis_opt(popup.created_at_ms).single().map(|d| d.format("%Y-%m-%d %H:%M").to_string());
             }
         }
+        limit_pending_popups(&mut persisted, true);
+        // Older versions allowed "resume" to mark an already processed once
+        // reminder enabled without creating a new occurrence.
+        for reminder in &mut persisted.reminders {
+            if matches!(reminder.schedule, ScheduleRule::Once { .. }) && reminder.last_fired_slot.as_ref()
+                .is_some_and(|slot| schedule_contains_occurrence(&reminder.schedule, slot)) {
+                reminder.enabled = false;
+            }
+        }
         for ping in persisted.instant_pings.clone() {
             if let Some(timestamp_ms) = ping.acknowledged_at_ms {
                 devices::merge_peer_receipt(&mut persisted, device_sync::NotificationReceipt {
@@ -270,6 +281,7 @@ impl DearPingService {
                     });
                     if !dup {
                         guard.persisted.pending_popups.insert(0, active);
+                        limit_pending_popups(&mut guard.persisted, true);
                     }
                     // Keep the unread notice hidden even if the disk is full.
                     // Its last committed open_notification is recovered on
@@ -357,7 +369,7 @@ impl DearPingService {
             }
             next.auto_expand = inner.persisted.preferences.auto_expand_popup;
             next.queued_remaining = pending_popup_count(&inner.persisted);
-            remember_snooze_delivery(&mut inner.persisted, &next);
+            apply_snooze_on_delivery(&mut inner.persisted, &mut next, now_ms);
             inner.active_popup = Some(next.clone());
             inner.latest_pending_arrival = None;
             self.save_transaction(&mut inner, checkpoint)?;
@@ -467,37 +479,48 @@ impl DearPingService {
 
     pub fn toggle_reminder(&self, reminder_id: &str, enabled: bool) -> Result<AppStateSnapshot, String> {
         let now_ms = Utc::now().timestamp_millis();
-        let (snapshot, maybe_room_sync) = {
+        let (snapshot, maybe_room_sync, dismissed, next) = {
             let mut guard = self.inner.lock().unwrap();
             let checkpoint=guard.clone();
-            let target_contact_id = {
+            let (target_contact_id, fired_once) = {
                 let rem = guard
                     .persisted
                     .reminders
                     .iter_mut()
                     .find(|r| r.id == reminder_id)
                     .ok_or_else(|| "未找到该提醒".to_string())?;
+                let fired_once = rem.last_fired_slot.as_ref().filter(|slot| {
+                    matches!(rem.schedule, ScheduleRule::Once { .. }) && schedule_contains_occurrence(&rem.schedule, slot)
+                }).cloned();
+                if enabled {
+                    if fired_once.is_some() { return Err("once_time_in_past".into()); }
+                    validate_future_once(&rem.schedule, Local::now().naive_local())?;
+                }
                 rem.enabled = enabled;
                 rem.updated_at_ms = now_ms;
                 if !enabled {
                     rem.snoozed_until_ms = None;
                 }
-                if rem.direction == MessageDirection::Outgoing {
-                    Some(rem.target_contact_id.clone())
-                } else {
-                    None
-                }
+                let target = (rem.direction != MessageDirection::SelfOnly).then(|| rem.target_contact_id.clone());
+                (target, fired_once)
             };
+            if !enabled {
+                reminder_queue::cancel_pending_occurrences(&mut guard, reminder_id, fired_once, now_ms);
+            }
+            let dismissed = reconcile_receipts(&mut guard, now_ms);
+            let next = if dismissed { pop_next_pending_popup(&mut guard, now_ms) } else { None };
             self.save_transaction(&mut guard,checkpoint)?;
             let room_sync = target_contact_id
                 .as_deref()
                 .and_then(|cid| build_room_state_for_contact(&guard.persisted, cid));
-            (build_snapshot(&guard), room_sync)
+            (build_snapshot(&guard), room_sync, dismissed, next)
         };
 
         if let Some((room, wire_state)) = maybe_room_sync {
             self.transport.publish_state(room, wire_state);
         }
+        if let Some(next) = next { let _ = self.events_tx.send(ServiceEvent::PopupTriggered(next)); }
+        else if dismissed { let _ = self.events_tx.send(ServiceEvent::PopupDismissed); }
         self.emit_state_changed(snapshot.clone());
         Ok(snapshot)
     }
@@ -550,7 +573,8 @@ impl DearPingService {
             let checkpoint = guard.clone();
             let reminder = &mut guard.persisted.reminders[index];
             if let Some(title) = title { reminder.title = title; }
-            if schedule_changed && reminder.last_fired_slot.is_some() && matches!(reminder.schedule, ScheduleRule::Once { .. }) {
+            if schedule_changed && matches!(reminder.schedule, ScheduleRule::Once { .. })
+                && (reminder.last_fired_slot.is_some() || validate_future_once(&reminder.schedule, Local::now().naive_local()).is_err()) {
                 reminder.enabled = true;
             }
             if let Some(schedule) = schedule { reminder.schedule = schedule; }
@@ -565,10 +589,15 @@ impl DearPingService {
                 reminder.snoozed_until_ms = None;
                 let obsolete = |popup: &PopupPayload| !popup.is_preview && popup.source_kind == PopupSourceKind::ScheduledReminder && popup.id == input.id;
                 guard.persisted.pending_popups.retain(|popup| !obsolete(popup));
+                guard.persisted.deferred_once_reminders.retain(|entry| entry.reminder_id != input.id);
                 let dismissed = guard.active_popup.as_ref().is_some_and(obsolete);
                 if dismissed { guard.active_popup = None; }
                 (dismissed, pop_next_pending_popup(&mut guard, now_ms))
-            } else { (false, None) };
+            } else {
+                let dismissed = reconcile_receipts(&mut guard, now_ms);
+                let next = if dismissed { pop_next_pending_popup(&mut guard, now_ms) } else { None };
+                (dismissed, next)
+            };
             self.save_transaction(&mut guard,checkpoint)?;
 
             let mut rooms: Vec<String> = Vec::new();
@@ -1634,9 +1663,12 @@ impl DearPingService {
 
     /// Periodic scheduler tick (called every ~2 seconds by runtime).
     pub fn tick_scheduler(&self) {
-        if self.inner.lock().unwrap().persisted.device_sync.removed { return; }
-        let now_local = Local::now().naive_local();
-        let now_ms = Utc::now().timestamp_millis();
+        self.tick_scheduler_at(Local::now());
+    }
+
+    fn tick_scheduler_at(&self, now: chrono::DateTime<Local>) {
+        let now_local = now.naive_local();
+        let now_ms = now.timestamp_millis();
 
         let (triggered_popup, maybe_snapshot) = {
             let mut guard = self.inner.lock().unwrap();
@@ -1647,6 +1679,7 @@ impl DearPingService {
             let ping_due = guard.persisted.instant_pings.iter().any(|ping| ping.direction != MessageDirection::Outgoing
                 && ping.snoozed_until_ms.is_some_and(|until| until <= now_ms));
             let pending_ready = guard.active_popup.is_none() && (guard.persisted.pending_popups.iter().any(|popup| can_present_popup(&guard, popup))
+                || next_deferred_once(&guard, now_ms).is_some()
                 || devices::next_overflow_ping(&guard, now_ms).is_some()
                 || guard.update_notice.as_ref().is_some_and(|notice| can_present_popup(&guard, notice)));
             if fired_list.is_empty() && !schedule_due && !ping_due && !pending_ready { return; }
@@ -1656,17 +1689,10 @@ impl DearPingService {
             reconcile_receipts(&mut guard, now_ms);
             // 1. Check all due reminders (including any missed Once reminders after shutdown)
             for rem in &mut guard.persisted.reminders {
-                if let Some(DueTrigger::ScheduledSlot { slot_key, scheduled_at_ms, is_daily }) = check_reminder_slot_due(rem, now_local, now_ms) {
+                if let Some(DueTrigger::ScheduledSlot { slot_key, scheduled_at_ms, .. }) = check_reminder_slot_due(rem, now_local, now_ms) {
                     rem.last_fired_slot = Some(slot_key.clone());
                     if matches!(rem.schedule, ScheduleRule::Once { .. }) { rem.enabled = false; }
-                    fired_list.push(PopupPayload {
-                        id: rem.id.clone(), occurrence_key: Some(slot_key), source_kind: PopupSourceKind::ScheduledReminder,
-                        header_label: "定时提醒".into(), message: rem.title.clone(), avatar_id: rem.sender_avatar_id.clone(),
-                        custom_avatar_url: rem.sender_custom_avatar_url.clone(), sender_name: rem.sender_name.clone(),
-                        created_at_ms: scheduled_at_ms, is_snooze_followup: false, origin_contact_id: Some(rem.target_contact_id.clone()),
-                        auto_expand, is_preview: false, is_default_preview: false, queued_remaining: 0,
-                        is_daily_reminder: is_daily, relation: None, reply_to_message: None,
-                    });
+                    fired_list.push(scheduled_popup(rem, slot_key, scheduled_at_ms, false, auto_expand));
                     dirty = true;
                 }
             }
@@ -1860,13 +1886,19 @@ impl DearPingService {
                             let old = guard.persisted.reminders.iter().find(|r| r.id == wrem.id && r.target_contact_id == contact_id && r.schedule == wrem.schedule);
                             let last_fired_slot = old.and_then(|r| r.last_fired_slot.clone());
                             let snoozed_until_ms = old.and_then(|r| r.snoozed_until_ms);
+                            let once = matches!(wrem.schedule, ScheduleRule::Once { .. });
+                            if !wrem.enabled {
+                                let fired_once = if once { last_fired_slot.clone() } else { None };
+                                reminder_queue::cancel_pending_occurrences(&mut guard, &wrem.id, fired_once, now_ms);
+                            }
+                            let enabled = wrem.enabled && !(once && last_fired_slot.is_some());
                             guard.persisted.reminders.retain(|r| !(r.id == wrem.id && r.target_contact_id == contact_id && r.direction == MessageDirection::Incoming));
                             guard.persisted.reminders.push(Reminder {
                                 id: wrem.id, title: wrem.title, sender_device_id: wire.sender_device_id.clone(),
                                 sender_name: contact_name.clone(), sender_avatar_id: wire.sender_avatar_id.clone(),
                                 sender_custom_avatar_url: wire.sender_custom_avatar_url.clone(), target_contact_id: contact_id.clone(),
                                 target_name: contact_name.clone(), direction: MessageDirection::Incoming, schedule: wrem.schedule,
-                                enabled: wrem.enabled, created_at_ms: wrem.created_at_ms, updated_at_ms: wrem.updated_at_ms,
+                                enabled, created_at_ms: wrem.created_at_ms, updated_at_ms: wrem.updated_at_ms,
                                 last_fired_slot, snoozed_until_ms,
                             });
                             guard.persisted.peer_reminder_versions.insert(key, version);
@@ -2615,13 +2647,14 @@ fn can_present_popup(inner: &InnerState, popup: &PopupPayload) -> bool {
 }
 
 fn pending_popup_count(state: &PersistedState) -> usize {
-    state.pending_popups.len() + state.deferred_overflow_pings.len()
+    state.pending_popups.len() + state.deferred_overflow_pings.len() + state.deferred_once_reminders.len()
 }
 
 /// Enqueues a non-preview popup or promotes it directly to `active_popup` if unsuppressed & idle.
 fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<PopupPayload> {
     popup.auto_expand = inner.persisted.preferences.auto_expand_popup;
-    if receipt_blocks(&inner.persisted, &popup, Utc::now().timestamp_millis()) { return None; }
+    let now_ms = Utc::now().timestamp_millis();
+    if receipt_blocks(&inner.persisted, &popup, now_ms) { return None; }
 
     // Avoid duplicating an identical popup currently active or waiting in backlog
     if let Some(ref active) = inner.active_popup {
@@ -2643,7 +2676,7 @@ fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<Popu
 
     if can_present_popup(inner, &popup) && inner.active_popup.is_none() {
         popup.queued_remaining = pending_popup_count(&inner.persisted);
-        remember_snooze_delivery(&mut inner.persisted, &popup);
+        apply_snooze_on_delivery(&mut inner.persisted, &mut popup, now_ms);
         inner.active_popup = Some(popup.clone());
         return Some(popup);
     }
@@ -2651,22 +2684,7 @@ fn enqueue_popup(inner: &mut InnerState, mut popup: PopupPayload) -> Option<Popu
     popup.queued_remaining = 0;
     inner.latest_pending_arrival = Some(device_sync::popup_key(&popup));
     inner.persisted.pending_popups.push(popup);
-    // Keep backlog bounded; drop stale daily items first if cap is exceeded.
-    while inner.persisted.pending_popups.len() > MAX_PENDING_POPUPS {
-        if let Some(daily_idx) = inner
-            .persisted
-            .pending_popups
-            .iter()
-            .position(|p| p.is_daily_reminder)
-        {
-            inner.persisted.pending_popups.remove(daily_idx);
-        } else {
-            let deferred = inner.persisted.pending_popups.remove(0);
-            if deferred.source_kind == PopupSourceKind::InstantPing {
-                inner.persisted.deferred_overflow_pings.insert(deferred.id);
-            }
-        }
-    }
+    limit_pending_popups(&mut inner.persisted, false);
     if let Some(ref mut active) = inner.active_popup {
         active.queued_remaining = pending_popup_count(&inner.persisted);
     }
@@ -2690,12 +2708,25 @@ fn pop_next_pending_popup(inner: &mut InnerState, now_ms: i64) -> Option<PopupPa
     }
     let index = inner.persisted.pending_popups.iter().position(|popup| can_present_popup(inner, popup));
     let mut next = index.map(|index| inner.persisted.pending_popups.remove(index))
+        .or_else(|| {
+            let (index, popup) = next_deferred_once(inner, now_ms)?;
+            inner.persisted.deferred_once_reminders.remove(index);
+            Some(popup)
+        })
         .or_else(|| devices::next_overflow_ping(inner, now_ms))
         .or_else(|| updates::take_held_update_notice(inner))?;
     if next.source_kind == PopupSourceKind::InstantPing { inner.persisted.deferred_overflow_pings.remove(&next.id); }
+    // Fill the newly freed position before another arrival can take it.
+    // A sustained stream of pings must not starve a compacted one-time alarm.
+    if inner.persisted.pending_popups.len() < MAX_PENDING_POPUPS {
+        if let Some((index, waiting)) = next_deferred_once(inner, now_ms) {
+            inner.persisted.deferred_once_reminders.remove(index);
+            inner.persisted.pending_popups.push(waiting);
+        }
+    }
     next.auto_expand = inner.persisted.preferences.auto_expand_popup;
     next.queued_remaining = pending_popup_count(&inner.persisted);
-    remember_snooze_delivery(&mut inner.persisted, &next);
+    apply_snooze_on_delivery(&mut inner.persisted, &mut next, now_ms);
     inner.active_popup = Some(next.clone());
     Some(next)
 }

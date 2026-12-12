@@ -1599,7 +1599,7 @@ export interface I18nContextValue {
   formatEpochDateTime: (ms: number) => string;
   formatPopupRelativeTime: (timestampMs: number, nowMs?: number) => string;
   localizeNextTrigger: (raw?: string | null) => string | null;
-  localizeHistoryDetail: (raw: string) => string;
+  localizeHistoryDetail: (raw: string, peerName?: string) => string;
   localizeHistoryTitle: (item: HistoryEntry) => string;
   localizePopupMessage: (payload: PopupPayload) => string;
   localizePopupHeader: (
@@ -1640,16 +1640,25 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
     return raw;
   };
   /** 后端头部标签（「定时提醒」「来自 X」「回复 X」及其「 · 稍后提醒」变体）→ 当前语言 */
-  const localizeHeaderLabel = (raw: string): string => {
+  const localizeHeaderLabel = (raw: string, peerName?: string): string => {
+    // History also stores the peer separately. Match it before interpreting
+    // separators that can legitimately appear in a name or quoted message.
+    if (peerName) {
+      const from = `来自 ${peerName}`;
+      if (raw === from) return t.fromPeer(peerName);
+      if (raw === `${from} · 稍后提醒`) return t.popupFromSnoozeHeader(peerName);
+      const reply = `${from} · 回复 `;
+      if (raw.startsWith(reply)) return t.historyDetail.fromPeerReply(peerName, raw.slice(reply.length));
+    }
+    const peerReply = /^来自 (.+?) · 回复 (.+)$/s.exec(raw);
+    if (peerReply) {
+      return t.historyDetail.fromPeerReply(peerReply[1], peerReply[2]);
+    }
     const suffix = " · 稍后提醒";
     const snooze = raw.endsWith(suffix);
     const base = snooze ? raw.slice(0, -suffix.length) : raw;
     if (base === "定时提醒") {
       return snooze ? t.popupScheduledSnoozeHeader : t.popupScheduledHeader;
-    }
-    const peerReply = /^来自 (.+?) · 回复 (.+)$/.exec(base);
-    if (peerReply) {
-      return t.historyDetail.fromPeerReply(peerReply[1], peerReply[2]);
     }
     if (base.startsWith("回复 ")) {
       const msg = base.slice(3);
@@ -1796,7 +1805,7 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
       }
       return item.title;
     },
-    localizeHistoryDetail(raw: string): string {
+    localizeHistoryDetail(raw: string, peerName?: string): string {
       if (lang === "zh-CN" || !raw) return raw;
       const d = t.historyDetail;
       let m: RegExpExecArray | null;
@@ -1809,11 +1818,10 @@ function buildI18nValue(lang: ResolvedLanguage): I18nContextValue {
       if ((m = /^回复 (.+)$/.exec(raw))) return d.repliedTo(m[1]);
       if (raw === "已点击「知道啦」") return d.acked;
       if ((m = /^稍后 (\d+) 分钟再提醒$/.exec(raw))) return d.snoozedFor(Number(m[1]));
-      if ((m = /^已暂存待补发 · (.+)$/.exec(raw))) return d.queued(localizeHeaderLabel(m[1]));
-      if ((m = /^已弹出提醒 · (.+)$/.exec(raw))) return d.shown(localizeHeaderLabel(m[1]));
+      if ((m = /^已暂存待补发 · (.+)$/s.exec(raw))) return d.queued(localizeHeaderLabel(m[1], peerName));
+      if ((m = /^已弹出提醒 · (.+)$/s.exec(raw))) return d.shown(localizeHeaderLabel(m[1], peerName));
       if ((m = /^收到来自 (.+) 的即时消息$/.exec(raw))) return d.receivedFrom(m[1]);
-      if ((m = /^来自 (.+?) · 回复 (.+)$/.exec(raw))) return d.fromPeerReply(m[1], m[2]);
-      if ((m = /^来自 (.+)$/.exec(raw))) return t.fromPeer(m[1]);
+      if (raw.startsWith("来自 ")) return localizeHeaderLabel(raw, peerName);
       if (raw === "对方已确认收到") return d.peerAcked;
       if ((m = /^将于 (.+) 再次提醒$/.exec(raw))) {
         const mins = /^(\d+) 分钟后$/.exec(m[1]);

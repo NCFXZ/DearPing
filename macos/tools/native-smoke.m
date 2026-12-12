@@ -345,6 +345,109 @@ static id EvaluateNativeScript(WKWebView *web, NSString *script) {
     return done ? value : nil;
 }
 
+static void SendFocusTestCharacter(NSWindow *expectedKey) {
+    if (NSApp.keyWindow != expectedKey) return;
+    for (NSNumber *type in @[@(NSEventTypeKeyDown), @(NSEventTypeKeyUp)]) {
+        NSEvent *event = [NSEvent keyEventWithType:type.unsignedIntegerValue location:NSZeroPoint
+            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:expectedKey.windowNumber
+            context:nil characters:@"x" charactersIgnoringModifiers:@"x" isARepeat:NO keyCode:7];
+        [NSApp sendEvent:event];
+    }
+    PumpNativeEvents(.12);
+}
+
+static int CheckDisplayFocus(void) {
+    NSRunningApplication *previous = NSWorkspace.sharedWorkspace.frontmostApplication;
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [NSApp finishLaunching];
+    if (!NSScreen.mainScreen) return 77;
+    NSWindow *prior = [[SmokePopoverWindow alloc] initWithContentRect:NSMakeRect(42,42,220,85)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(6,6,170,24)];
+    [prior.contentView addSubview:field];
+    NSWindow *source = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,224)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    NSView *root = source.contentView;
+    SmokeWebView *web = [[SmokeWebView alloc] initWithFrame:root.bounds];
+    [root addSubview:web];
+    [web loadHTMLString:@"<input id='draft'><script>function focusDraft(){if(document.hasFocus())draft.focus()}"
+        "window.addEventListener('focus',()=>queueMicrotask(focusDraft));</script>" baseURL:nil];
+    uintptr_t raw = (uintptr_t)(__bridge void *)root;
+    CGDirectDisplayID display = CGMainDisplayID();
+#if defined(DEARPING_DEBUG_SMOKE)
+    dp_test_popup_privacy(0);
+#endif
+    @try {
+        if (!dp_configure_popup(raw) || PopupPanel.visible) return 140;
+        ActivateAppForPopover();
+        [prior makeKeyAndOrderFront:nil];
+        [prior makeFirstResponder:field];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:4];
+        while (deadline.timeIntervalSinceNow > 0 &&
+               (NSApp.keyWindow != prior || ![EvaluateNativeScript(web, @"typeof focusDraft === 'function'") boolValue]))
+            PumpNativeEvents(.02);
+        if (NSApp.keyWindow != prior || ![EvaluateNativeScript(web, @"typeof focusDraft === 'function'") boolValue]) return 141;
+
+        DisplayConfigurationChanged(display, kCGDisplayBeginConfigurationFlag, NULL);
+        if (!dp_show_popup(raw) || PopupPanel.visible) return 142;
+        dp_set_popup_focusable(1);
+        EvaluateNativeScript(web, @"focusDraft()");
+        // A second reconfiguration starts before AppKit processes the first completion.
+        DisplayConfigurationChanged(display, kCGDisplaySetMainFlag, NULL);
+        DisplayConfigurationChanged(display, kCGDisplayBeginConfigurationFlag, NULL);
+        PumpNativeEvents(.04);
+        if (!DisplayReconfiguring || PopupPanel.visible || NSApp.keyWindow != prior) return 143;
+        DisplayConfigurationChanged(display, kCGDisplaySetMainFlag, NULL);
+        PumpNativeEvents(.04);
+        if (!dp_show_popup(raw)) return 144;
+        PumpNativeEvents(.20);
+        SendFocusTestCharacter(PopupPanel);
+        if (!PopupPanel.keyWindow || ![EvaluateNativeScript(web, @"draft.value") isEqual:@"x"] || field.stringValue.length) return 145;
+
+        // Cancel the editor, hide the panel entirely, or suppress it until privacy clears.
+        enum { passiveNotice, closedEditor, hiddenPanel, mirrored, remoteViewer };
+        int lastCase = hiddenPanel;
+#if defined(DEARPING_DEBUG_SMOKE)
+        lastCase = remoteViewer;
+#endif
+        for (int action = passiveNotice; action <= lastCase; action++) {
+            dp_hide_popup(raw);
+            [prior makeKeyAndOrderFront:nil];
+            [prior makeFirstResponder:field];
+            DisplayConfigurationChanged(display, kCGDisplayBeginConfigurationFlag, NULL);
+            if (!dp_show_popup(raw) || PopupPanel.visible) return 146;
+            if (action != passiveNotice) dp_set_popup_focusable(1);
+            if (action == closedEditor) dp_set_popup_focusable(0);
+            if (action == hiddenPanel) {
+                dp_hide_popup(raw);
+                dp_set_popup_focusable(1); // late IPC from the closed editor
+            }
+#if defined(DEARPING_DEBUG_SMOKE)
+            if (action == mirrored || action == remoteViewer)
+                dp_test_popup_privacy(action == mirrored ? DPMirrored : DPRemoteShared);
+#endif
+            DisplayConfigurationChanged(display, kCGDisplaySetMainFlag, NULL);
+            PumpNativeEvents(.04);
+#if defined(DEARPING_DEBUG_SMOKE)
+            if (action == mirrored || action == remoteViewer) {
+                if (!dp_show_popup(raw) || PopupPanel.visible) return 147;
+                dp_test_popup_privacy(0);
+            }
+#endif
+            // A restored or subsequent ordinary notification must leave the prior input usable.
+            if (!dp_show_popup(raw) || !PopupPanel.visible || PopupPanel.canBecomeKeyWindow || NSApp.keyWindow != prior) return 148;
+        }
+        SendFocusTestCharacter(prior);
+        if (![field.stringValue isEqual:@"x"] || ![EvaluateNativeScript(web, @"draft.value") isEqual:@"x"]) return 149;
+        printf("displayFocus: deferred composer received x, passive notice left x in previous window; %d passive/cancel cases passed\n", lastCase + 1);
+        return 0;
+    } @finally {
+        dp_hide_popup(raw);
+        [prior orderOut:nil];
+        if (NSApp.active && previous && !previous.terminated) [previous activateWithOptions:0];
+    }
+}
+
 static int CheckPopupTextInputWindowLevel(WKWebView *web) {
     // WebKit uses NSView's input context for editable content. Exercise that
     // AppKit path here without activating a window or invoking an input method.
@@ -606,6 +709,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if(inputGeometryResult)return inputGeometryResult;
     if (argc > 1 && strcmp(argv[1], "--geometry-only") == 0) return 0;
     [NSApplication sharedApplication];
+    if (argc > 1 && strcmp(argv[1], "--display-focus-only") == 0) return CheckDisplayFocus();
     if (argc > 1 && strcmp(argv[1], "--system-quit-only") == 0) {
         int delegateResult = CheckSystemQuitDelegate();
         return delegateResult ? delegateResult : CheckRealSystemQuit();
@@ -865,9 +969,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     int textInputResult = CheckPopupTextInputWindowLevel(webview);
     if (textInputResult) return textInputResult;
     if (!(PopupPanel.styleMask & NSWindowStyleMaskNonactivatingPanel) || PopupPanel.canBecomeKeyWindow) return 3;
+    NSWindowCollectionBehavior overlayBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorCanJoinAllApplications | NSWindowCollectionBehaviorStationary
+        | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     if(PopupPanel.animationBehavior!=NSWindowAnimationBehaviorNone || source.animationBehavior!=NSWindowAnimationBehaviorNone
-        || !Near(PopupPanel.alphaValue,1) || !(PopupPanel.collectionBehavior & NSWindowCollectionBehaviorStationary)
-        || (PopupPanel.collectionBehavior & NSWindowCollectionBehaviorManaged)) return 65;
+        || !Near(PopupPanel.alphaValue,1) || (PopupPanel.collectionBehavior & overlayBehavior) != overlayBehavior
+        || (PopupPanel.collectionBehavior & (NSWindowCollectionBehaviorManaged | NSWindowCollectionBehaviorMoveToActiveSpace))) return 65;
     // Mirror the host's popup_layout delivery before exercising resume
     // notifications; otherwise the fixture still claims a plain/inset-0 UI.
     DPPopupDisplayGeometry display;
@@ -934,7 +1041,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     SendOutsideClick(focus);
     if (CollapseRequests != 1 || !CollapseWasOnMainThread || !PopupPanel.visible || PopupPanel.keyWindow) return 34;
     uintptr_t nextRaw = (uintptr_t)(__bridge void *)source.contentView;
+    [NSWorkspace.sharedWorkspace.notificationCenter postNotificationName:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
+    // Dismissing while the Space refresh is queued must leave the panel hidden.
     if (!dp_hide_popup(nextRaw) || PopupPanel.visible) return 6;
+    PumpNativeEvents(.05);
+    if (PopupPanel.visible || source.visible || NSApp.keyWindow != keyBefore) return 6;
     SendOutsideClick(focus);
     if (CollapseRequests != 1) return 35;
     if (!dp_show_popup(nextRaw) || !PopupPanel.visible || NSApp.keyWindow != keyBefore) return 7;

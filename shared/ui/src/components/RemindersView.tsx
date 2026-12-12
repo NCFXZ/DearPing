@@ -14,6 +14,7 @@ import { OVERLAY_ROOT_ID, OverlayPortal } from "./OverlayPortal";
 import { SegmentedPill } from "./SegmentedPill";
 import { ToastBanner } from "./ToastBanner";
 import { useFlip, usePresence, usePresenceList } from "../utils/motion";
+import { reminderState } from "../utils/reminderState";
 import { createAsyncActionRunner } from "../utils/asyncAction";
 
 /** 「提醒与记录」二级页的两个 Tab */
@@ -61,7 +62,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   onReplyHistory,
   onDeleteHistory,
 }) => {
-  const { t, localizeNextTrigger, localizeError } = useI18n();
+  const { t, localizeNextTrigger, localizeError, formatEpochShort } = useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const actionRunner = useRef(createAsyncActionRunner()).current;
@@ -251,15 +252,17 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   const tabSlideClass =
     tabDir === 1 ? "dp-tab-slide-next" : tabDir === -1 ? "dp-tab-slide-prev" : "";
 
-  const formatReminderSubline = (r: ReminderView): string => {
+  const formatReminderSubline = (r: ReminderView, status: ReturnType<typeof reminderState>): string => {
     const peerPart =
       r.direction === "incoming"
         ? t.fromPeer(r.sender_name)
         : t.toPeer(r.target_name);
-    if (!r.enabled) {
+    if (status === "triggered") return `${peerPart} · ${t.triggeredLabel}`;
+    if (status !== "active") {
       return `${peerPart} · ${t.pausedLabel}`;
     }
-    const nextLabel = localizeNextTrigger(r.next_trigger_label);
+    const nextLabel = localizeNextTrigger(r.next_trigger_label) ??
+      (r.snoozed_until_ms != null ? formatEpochShort(r.snoozed_until_ms) : null);
     if (nextLabel) {
       return `${peerPart} · ${t.nextTriggerPrefix(nextLabel)}`;
     }
@@ -276,6 +279,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
   const activeMenuRem = activeMenuCard
     ? reminders.find((r) => r.id === activeMenuCard.id) ?? activeMenuCard
     : undefined;
+  const menuStatus = activeMenuRem && reminderState(activeMenuRem);
   const activeMenuLeaving = activeMenuEntry?.state === "leaving";
   const activeMenuEditable = activeMenuRem
     ? activeMenuRem.direction !== "incoming"
@@ -334,6 +338,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
                 );
               }
               const rem = row.rem;
+              const status = reminderState(rem);
               const leaving = state === "leaving";
               const editable = rem.direction !== "incoming";
               return (
@@ -342,7 +347,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
                   data-flip={key}
                   data-flip-leaving={leaving ? "true" : undefined}
                   aria-hidden={leaving || undefined}
-                  className={`dp-reminder-card ${!rem.enabled ? "paused" : ""} ${
+                  className={`dp-reminder-card ${status !== "active" ? "paused" : ""} ${
                     menu.item === rem.id ? "menu-open" : ""
                   } ${editable ? "is-clickable" : ""}${motionClass}`}
                   onClick={editable && !leaving && !busy ? () => onEditReminder(rem.id) : undefined}
@@ -350,7 +355,7 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
                   <div className="dp-reminder-info">
                     <div className="dp-reminder-title">{rem.title}</div>
                     <div className="dp-reminder-sub">
-                      {formatReminderSubline(rem)}
+                      {formatReminderSubline(rem, status)}
                     </div>
                     {rem.schedule.type === "daily" &&
                       rem.schedule.times.length > 0 && (
@@ -428,21 +433,23 @@ export const RemindersView: React.FC<RemindersViewProps> = ({
                 {t.edit}
               </button>
             )}
-            <button
-              type="button"
-              role="menuitem"
-              disabled={busy || activeMenuLeaving || menu.closing}
-              onClick={() => {
-                const trigger = triggerRefs.current.get(activeMenuRem.id);
-                setOpenMenuId(null);
-                trigger?.focus();
-                void runAction(() =>
-                  onToggleReminder(activeMenuRem.id, !activeMenuRem.enabled)
-                );
-              }}
-            >
-              {activeMenuRem.enabled ? t.menuPause : t.menuResume}
-            </button>
+            {(menuStatus === "active" || menuStatus === "paused") && (
+              <button
+                type="button"
+                role="menuitem"
+                disabled={busy || activeMenuLeaving || menu.closing}
+                onClick={() => {
+                  const trigger = triggerRefs.current.get(activeMenuRem.id);
+                  setOpenMenuId(null);
+                  trigger?.focus();
+                  void runAction(() =>
+                    onToggleReminder(activeMenuRem.id, menuStatus === "paused")
+                  );
+                }}
+              >
+                {menuStatus === "active" ? t.menuPause : t.menuResume}
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"

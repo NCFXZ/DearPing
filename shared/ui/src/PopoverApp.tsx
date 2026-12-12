@@ -29,6 +29,7 @@ import { buildG3RoundedRectPath } from "./utils/g3Squircle";
 import { subscribeWithInitial } from "./utils/subscribeWithInitial";
 import { historyReplyAction, historyResendAction, type ReplyDraft, type ResendDraft } from "./utils/historyActions";
 import { isContactPaired } from "./utils/contactState";
+import { reminderState } from "./utils/reminderState";
 import { isComposingKey } from "./utils/keyboard";
 
 /**
@@ -36,7 +37,7 @@ import { isComposingKey } from "./utils/keyboard";
  * 三级页只用于编辑（对象 / 形象 / 提醒 / 加密通道），返回与 Esc 统一由顶栏逐级处理。
  */
 type Route =
-  | { name: "send"; draft?: ResendDraft; reply?: ReplyDraft }
+  | { name: "send" }
   | { name: "activity" }
   | { name: "people" }
   | { name: "settings" }
@@ -126,6 +127,7 @@ const PopoverContent: React.FC<{
   useScrollFades(cardRef);
   const [popoverVisible, setPopoverVisible] = useState(true);
   const [stack, setStack] = useState<Route[]>([ROOT]);
+  const [composer, setComposer] = useState<{ revision: number; draft?: ResendDraft; reply?: ReplyDraft }>({ revision: 0 });
   const [navDir, setNavDir] = useState<NavDir>("none");
   const [activityTab, setActivityTab] = useState<ActivityTab>("reminders");
   const [peopleTab, setPeopleTab] = useState<PeopleTab>("contacts");
@@ -139,7 +141,7 @@ const PopoverContent: React.FC<{
   currentRouteRef.current = route;
   const isRoot = stack.length === 1;
   const activeReminderCount = state
-    ? state.reminders.filter((r) => r.enabled).length
+    ? state.reminders.filter((r) => reminderState(r) === "active").length
     : 0;
   const prevReminderCountRef = useRef<number | null>(null);
   const [badgePopKey, setBadgePopKey] = useState(0);
@@ -395,7 +397,8 @@ const PopoverContent: React.FC<{
       return;
     }
     // Prepare a fresh send; history actions never send without confirmation.
-    setDirty(false); setToast(null); setNavDir("pop"); setStack([{ name: "send", draft: action.draft }]);
+    setDirty(false); setToast(null); setNavDir("pop"); setStack([ROOT]);
+    setComposer(prev => ({ revision: prev.revision + 1, draft: action.draft }));
   };
 
   const handleReplyHistory = (historyId: string) => {
@@ -405,7 +408,8 @@ const PopoverContent: React.FC<{
       setToast({ title: action?.visible && "reason" in action && action.reason === "recipientUnavailable" ? t.historyRecipientUnavailable : t.historyReplyMessageMissing });
       return;
     }
-    setDirty(false); setToast(null); setNavDir("pop"); setStack([{ name: "send", reply: action.draft }]);
+    setDirty(false); setToast(null); setNavDir("pop"); setStack([ROOT]);
+    setComposer(prev => ({ revision: prev.revision + 1, reply: action.draft }));
   };
 
   const handleUpdateReminder = async (
@@ -512,14 +516,13 @@ const PopoverContent: React.FC<{
       : "";
 
   const routeKey =
-    route.name === "send"
-      ? "send"
-      : route.name === "contact"
+    route.name === "contact"
       ? `contact:${route.contactId ?? "new"}`
       : route.name === "reminder"
       ? `reminder:${route.reminderId}`
       : route.name;
 
+  const stageClass = `dp-route-stage${navDir === "push" ? " is-push" : navDir === "pop" ? " is-pop" : ""}`;
   const pairLabel = [
     t.navPairAria(peer?.name),
     syncTitle,
@@ -636,31 +639,27 @@ const PopoverContent: React.FC<{
 
             {/* Main body */}
             <main className="dp-main-content">
-              <div
-                key={routeKey}
-                className={`dp-route-stage${
-                  navDir === "push" ? " is-push" : navDir === "pop" ? " is-pop" : ""
-                }`}
-              >
-                {route.name === "send" && (
-                  <CreateView
-                    draft={route.draft}
-                    reply={route.reply}
-                    contacts={state.contacts}
-                    recipientTokens={state.recipient_tokens}
-                    instantPings={state.instant_pings}
-                    dndEnabled={state.preferences.dnd_enabled}
-                    timezoneLabel={state.timezone_label}
-                    onCreateReminder={handleCreateReminder}
-                    onSendInstant={handleSendInstant}
-                    onOpenContact={(id) => openContact(id)}
-                    onOpenPeople={() => {
-                      setPeopleTab("contacts");
-                      openFromRoot([{ name: "people" }]);
-                    }}
-                  />
-                )}
-
+              <div hidden={!isRoot} className={isRoot ? stageClass : undefined}>
+                <CreateView
+                  key={composer.revision}
+                  active={isRoot}
+                  draft={composer.draft}
+                  reply={composer.reply}
+                  contacts={state.contacts}
+                  recipientTokens={state.recipient_tokens}
+                  instantPings={state.instant_pings}
+                  dndEnabled={state.preferences.dnd_enabled}
+                  timezoneLabel={state.timezone_label}
+                  onCreateReminder={handleCreateReminder}
+                  onSendInstant={handleSendInstant}
+                  onOpenContact={(id) => openContact(id)}
+                  onOpenPeople={() => {
+                    setPeopleTab("contacts");
+                    openFromRoot([{ name: "people" }]);
+                  }}
+                />
+              </div>
+              {!isRoot && <div key={routeKey} className={stageClass}>
                 {route.name === "reminder" && editingReminder && (
                   <CreateView
                     key={editingReminder.id}
@@ -758,7 +757,7 @@ const PopoverContent: React.FC<{
                     onDirtyChange={setDirty}
                   />
                 )}
-              </div>
+              </div>}
             </main>
 
           {/* 浮层挂载点：时间/日期选择器、二次确认经 OverlayPortal 渲染于此，覆盖整张卡片 */}

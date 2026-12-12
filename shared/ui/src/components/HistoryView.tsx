@@ -206,7 +206,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ history, instantPings,
       {entries.length === 0 ? <div className="dp-empty-state">{t.historyEmpty}</div> : entries.map(entry => {
         const item = history.find(row => row.id === entry.key) ?? entry.item;
         const leaving = entry.state === "leaving";
-        const detail = localizeHistoryDetail(item.detail);
+        const detail = localizeHistoryDetail(item.detail, item.peer_name);
         const title = localizeHistoryTitle(item);
         return <div key={item.id} data-flip={item.id} data-flip-leaving={leaving ? "true" : undefined} aria-hidden={leaving || undefined}
           className={`dp-reminder-card${menu.item === item.id ? " menu-open" : ""}${entry.state === "entering" ? " dp-item-pop" : leaving ? " is-leaving" : ""}`}>

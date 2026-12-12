@@ -24,6 +24,7 @@ import type {
   UpsertContactInput,
 } from "./types";
 import { normalizePopupLayout, previewPopupLayout } from "./utils/popupLayout";
+import { onceTimeHasPassed } from "./utils/scheduleDefaults";
 import { canQuickSendTo } from "./utils/quickSend";
 import { DEFAULT_QUICK_SEND_SHORTCUT } from "./utils/shortcut";
 
@@ -657,6 +658,7 @@ const baseApi = {
         mockState.contacts.find((c) => c.id === input.target_contact_id) ??
         mockState.contacts[0];
       const now = Date.now();
+      if (input.schedule.type === "once" && onceTimeHasPassed(input.schedule.date, input.schedule.time, now)) throw "once_time_in_past";
       mockState.reminders.unshift({
         id: `preview-rem-${now}`,
         title: input.title.trim(),
@@ -706,7 +708,9 @@ const baseApi = {
               times: Array.from(new Set(proposed.times)).sort(),
             }
           : proposed;
-      const timingChanged = rem.target_contact_id !== contact.id || JSON.stringify(rem.schedule) !== JSON.stringify(schedule);
+      const scheduleChanged = JSON.stringify(rem.schedule) !== JSON.stringify(schedule);
+      if (scheduleChanged && schedule.type === "once" && onceTimeHasPassed(schedule.date, schedule.time)) throw "once_time_in_past";
+      const timingChanged = rem.target_contact_id !== contact.id || scheduleChanged;
       Object.assign(rem, {
         title: input.title?.trim() ?? rem.title,
         target_contact_id: contact.id,
@@ -714,9 +718,11 @@ const baseApi = {
         direction: contact.is_self ? "self_only" : "outgoing",
         schedule,
         updated_at_ms: Date.now(),
+        enabled: rem.enabled || (scheduleChanged && rem.schedule.type === "once" &&
+          (rem.last_fired_slot != null || onceTimeHasPassed(rem.schedule.date, rem.schedule.time))),
         last_fired_slot: timingChanged ? null : rem.last_fired_slot,
         snoozed_until_ms: timingChanged ? null : rem.snoozed_until_ms,
-        next_trigger_label:
+        next_trigger_label: !timingChanged ? rem.next_trigger_label :
           schedule.type === "daily"
             ? `今天 ${schedule.times[0] ?? "11:00"}`
             : previewOnceTriggerLabel(schedule.date, schedule.time),
@@ -729,7 +735,13 @@ const baseApi = {
   async toggleReminder(reminderId: string, enabled: boolean): Promise<AppStateSnapshot> {
     if (!isTauriRuntime()) {
       const rem = mockState.reminders.find((r) => r.id === reminderId);
-      if (rem) rem.enabled = enabled;
+      if (rem) {
+        const { schedule } = rem;
+        if (enabled && schedule.type === "once" && (rem.last_fired_slot === `${schedule.date} ${schedule.time}` ||
+          onceTimeHasPassed(schedule.date, schedule.time))) throw "once_time_in_past";
+        rem.enabled = enabled;
+        if (!enabled) rem.snoozed_until_ms = null;
+      }
       return emitPreviewState();
     }
     return invoke<AppStateSnapshot>("toggle_reminder", { reminderId, enabled });

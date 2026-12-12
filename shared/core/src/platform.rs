@@ -277,8 +277,8 @@ pub trait PlatformAdapter: Send + Sync {
     /// run it on the UI thread, serialized with the updater's offer callbacks.
     fn answer_native_update_notice(&self, _accept: bool, _version: &str, _ready: bool) {}
 
-    /// Re-offers the update or starts a check. False keeps a due reminder
-    /// pending when the updater is busy or unavailable.
+    /// Requests another native offer or starts a background check. A true
+    /// return only acknowledges the request, not a successful check or offer.
     fn remind_native_update(&self) -> bool { false }
 
     /// False means settings must show the capability limitation instead of a working switch.

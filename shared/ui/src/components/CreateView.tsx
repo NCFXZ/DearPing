@@ -5,7 +5,7 @@ import { dismissRecentMessage, parseRecentDismissals, recentSentMessages } from 
 import { isResendRecipientAvailable, type ReplyDraft, type ResendDraft } from "../utils/historyActions";
 import { isContactPaired } from "../utils/contactState";
 import { isComposingKey } from "../utils/keyboard";
-import { defaultOnceDateTime } from "../utils/scheduleDefaults";
+import { defaultOnceDateTime, onceTimeHasPassed } from "../utils/scheduleDefaults";
 import { CharacterAvatar } from "./Avatars";
 import { Collapse } from "./Collapse";
 import { DateCardInput } from "./DateCardInput";
@@ -34,6 +34,7 @@ import { TimeCardInput } from "./TimeCardInput";
 export type SendWhen = "now" | "daily" | "once";
 
 interface CreateViewProps {
+  active?: boolean;
   contacts: Contact[];
   recipientTokens?: Record<string, string>;
   instantPings: InstantPing[];
@@ -153,6 +154,7 @@ function scheduleKey(schedule: ScheduleRule): string {
 }
 
 export const CreateView: React.FC<CreateViewProps> = ({
+  active = true,
   contacts,
   recipientTokens,
   instantPings,
@@ -209,6 +211,8 @@ export const CreateView: React.FC<CreateViewProps> = ({
   const [removingKeys, setRemovingKeys] = useState<number[]>([]);
   const [onceDate, setOnceDate] = useState(initial.onceDate);
   const [onceTime, setOnceTime] = useState(initial.onceTime);
+  const [onceTimeChosen, setOnceTimeChosen] = useState(false);
+  const autoOnce = !onceTimeChosen && editing?.schedule.type !== "once";
   const syncedSchedule = editing ? scheduleKey(editing.schedule) : null;
   const [scheduleBaseline, setScheduleBaseline] = useState(syncedSchedule);
   const [submitting, setSubmitting] = useState(false);
@@ -367,7 +371,33 @@ export const CreateView: React.FC<CreateViewProps> = ({
     markDraftChanged();
   };
 
+  // Leave explicitly selected times alone, including an existing reminder's time.
+  const refreshOnceDefault = () => {
+    const next = defaultOnceDateTime();
+    setOnceDate(next.date);
+    setOnceTime(next.time);
+  };
+  useEffect(() => {
+    if (!active || when !== "once" || !autoOnce) return;
+    let timer: number;
+    const refreshExpiredTime = () => {
+      window.clearTimeout(timer);
+      if (onceTimeHasPassed(onceDate, onceTime)) {
+        refreshOnceDefault();
+      } else {
+        timer = window.setTimeout(refreshExpiredTime, 60_000 - Date.now() % 60_000);
+      }
+    };
+    refreshExpiredTime();
+    window.addEventListener("focus", refreshExpiredTime);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refreshExpiredTime);
+    };
+  }, [active, when, autoOnce, onceDate, onceTime]);
+
   const handleWhenChange = (next: SendWhen) => {
+    if (next === "once" && when !== "once" && autoOnce) refreshOnceDefault();
     if (next !== when) {
       animateWhenPanelRef.current = true;
       addedSlotKeysRef.current.clear();
@@ -381,11 +411,13 @@ export const CreateView: React.FC<CreateViewProps> = ({
   };
 
   const handleOnceDateChange = (next: string) => {
+    setOnceTimeChosen(true);
     setOnceDate(next);
     markDraftChanged();
   };
 
   const handleOnceTimeChange = (next: string) => {
+    setOnceTimeChosen(true);
     setOnceTime(next);
     markDraftChanged();
   };
@@ -493,6 +525,10 @@ export const CreateView: React.FC<CreateViewProps> = ({
     : when === "now"
     ? t.sendNow
     : t.saveReminder;
+
+  // Keep a pending send and its original recipient binding across navigation,
+  // while unmounting all controls, keyboard listeners and portalled menus.
+  if (!active) return null;
 
   const singleDailySlot = activeSlots.length <= 1;
 

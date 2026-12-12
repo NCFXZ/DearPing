@@ -95,6 +95,11 @@ static void CopyString(NSString *value, char *out, size_t capacity) {
 static BOOL PopupAcceptsKeyboard = NO;
 static NSRunningApplication *PopupPreviousApp;
 static BOOL PopupHadKeyBeforeDisplayReconfiguration;
+// A display change can defer the first show of an editor, before it ever held focus.
+typedef NS_ENUM(NSUInteger, PopupDisplayRestore) {
+    PopupDisplayRestoreNone, PopupDisplayRestorePassive, PopupDisplayRestoreWithInput
+};
+static PopupDisplayRestore PendingPopupDisplayRestore;
 static NSWindowLevel PopupLevelBeforeComposition;
 
 // A real NSPanel owns the popup's existing WebView tree. Do not change a Tauri
@@ -902,6 +907,8 @@ static void RefreshPopupRendering(void) {
 static void ReleasePopupFocus(void) {
     BOOL wasKey = PopupPanel.keyWindow || (PopupHadKeyBeforeDisplayReconfiguration && !NSApp.keyWindow);
     PopupHadKeyBeforeDisplayReconfiguration = NO;
+    if (PendingPopupDisplayRestore == PopupDisplayRestoreWithInput)
+        PendingPopupDisplayRestore = PopupDisplayRestorePassive;
     if (PopupAcceptsKeyboard) [PopupPanel makeFirstResponder:nil];
     PopupAcceptsKeyboard = NO;
     PopupPanel.becomesKeyOnlyIfNeeded = YES;
@@ -921,6 +928,7 @@ static void ReleasePopupFocus(void) {
 }
 
 static void HidePopupPanel(void) {
+    PendingPopupDisplayRestore = PopupDisplayRestoreNone;
     ClearPopupInputRegion();
     ReleasePopupFocus();
     [PopupPanel orderOut:nil];
@@ -946,8 +954,21 @@ static void RefreshVisiblePopup(void) {
     });
 }
 
+static void RefreshPopupAfterSpaceUpdate(void) {
+    // Let AppKit finish updating Space membership before touching window order.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!PopupPanel.visible || DisplayReconfiguring) return;
+        if (!PopupPanel.onActiveSpace && !DisplaysMirrored()
+            && !(HideDuringRemote && RemoteSharingActive(YES))) {
+            // Keep the same WebView and leave the frontmost app's focus alone.
+            [PopupPanel orderFrontRegardless];
+        }
+        RefreshPopupRendering();
+    });
+}
+
 static void PopupDisplayDidChange(void) {
-    if ((PopupPanel.visible || PopupHadKeyBeforeDisplayReconfiguration)
+    if ((PopupPanel.visible || PendingPopupDisplayRestore != PopupDisplayRestoreNone)
         && (DisplaysMirrored() || (HideDuringRemote && RemoteSharingActive(NO)))) {
         HidePopupPanel();
     }
@@ -957,6 +978,8 @@ static void PopupDisplayDidChange(void) {
 }
 
 static void SuspendPopupForDisplayReconfiguration(void) {
+    if (PendingPopupDisplayRestore == PopupDisplayRestoreNone)
+        PendingPopupDisplayRestore = PopupDisplayRestorePassive;
     if (!PopupPanel.visible) return;
     PopupHadKeyBeforeDisplayReconfiguration = PopupPanel.keyWindow;
     [PopupPanel orderOut:nil];
@@ -972,7 +995,7 @@ static void DisplayConfigurationChanged(__unused CGDirectDisplayID display,
         DisplayReconfiguring = true;
         MirrorTopologyUnconfirmed = true;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (DisplayReconfiguring) SuspendPopupForDisplayReconfiguration();
+            if (DisplayReconfiguring && PopupPanel.visible) SuspendPopupForDisplayReconfiguration();
         });
     } else {
         unsigned generation = DisplayConfigurationGeneration;
@@ -1047,7 +1070,9 @@ static BOOL EnsurePopup(uintptr_t raw) {
     PopupPanel.ignoresMouseEvents = YES;
     PopupPanel.floatingPanel = YES;
     PopupPanel.level = NSStatusWindowLevel + 1;
+    // This panel is an overlay even when another app owns the current Space.
     PopupPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+        | NSWindowCollectionBehaviorCanJoinAllApplications
         | NSWindowCollectionBehaviorFullScreenAuxiliary
         | NSWindowCollectionBehaviorStationary
         | NSWindowCollectionBehaviorIgnoresCycle;
@@ -1077,7 +1102,7 @@ static BOOL EnsurePopup(uintptr_t raw) {
         addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *notification) {
             RefreshVisiblePopup();
-            RefreshPopupRendering();
+            RefreshPopupAfterSpaceUpdate();
         }];
     return YES;
 }
@@ -1109,6 +1134,19 @@ int dp_position_popup(uintptr_t raw, int requested_shape) {
     return ok;
 }
 
+static void FocusPopupForInput(void) {
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    BOOL isFrontmost = front.processIdentifier == NSRunningApplication.currentApplication.processIdentifier;
+    if (!PopupPreviousApp && front && !isFrontmost) PopupPreviousApp = front;
+    PopupAcceptsKeyboard = YES;
+    PopupPanel.becomesKeyOnlyIfNeeded = NO;
+    if (!NSApp.active || !isFrontmost) ActivateAppForPopover();
+    // Repeating an editing request shouldn't order the island over an input-method window.
+    if (!PopupPanel.keyWindow) [PopupPanel makeKeyAndOrderFront:nil];
+    WKWebView *web = FirstWebView(PopupRoot);
+    if (web && PopupPanel.firstResponder != web) [PopupPanel makeFirstResponder:web];
+}
+
 int dp_show_popup(uintptr_t raw) {
     __block BOOL ok = NO;
     OnMain(^{
@@ -1128,11 +1166,15 @@ int dp_show_popup(uintptr_t raw) {
         // key. Buttons remain clickable while the user's typing focus stays put.
         BOOL restoreKey = PopupHadKeyBeforeDisplayReconfiguration && PopupAcceptsKeyboard
             && NSApp.active && !NSApp.keyWindow;
+        BOOL requestedInput = PendingPopupDisplayRestore == PopupDisplayRestoreWithInput;
+        PendingPopupDisplayRestore = PopupDisplayRestoreNone;
         PopupHadKeyBeforeDisplayReconfiguration = NO;
-        if (restoreKey) [PopupPanel makeKeyAndOrderFront:nil];
+        if (requestedInput) FocusPopupForInput();
+        else if (restoreKey) [PopupPanel makeKeyAndOrderFront:nil];
         else [PopupPanel orderFrontRegardless];
         PrepareWebViews(PopupRoot);
         StartPopupPointerPolling();
+        if (!PopupPanel.onActiveSpace) RefreshPopupAfterSpaceUpdate();
         ok = YES;
     });
     return ok;
@@ -1140,24 +1182,15 @@ int dp_show_popup(uintptr_t raw) {
 
 void dp_set_popup_focusable(int focusable) {
     OnMain(^{
-        if (focusable) {
-            if (!PopupPanel || !PopupPanel.visible) return;
-            NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-            BOOL isFrontmost = front.processIdentifier == NSRunningApplication.currentApplication.processIdentifier;
-            if (!PopupPreviousApp && front && !isFrontmost) {
-                PopupPreviousApp = front;
-            }
-            PopupAcceptsKeyboard = YES;
-            PopupPanel.becomesKeyOnlyIfNeeded = NO;
-            if (!NSApp.active || !isFrontmost) ActivateAppForPopover();
-            // Repeating an editing request shouldn't order the island over
-            // an input-method window that is already up.
-            if (!PopupPanel.keyWindow) [PopupPanel makeKeyAndOrderFront:nil];
-            WKWebView *web = FirstWebView(PopupRoot);
-            if (web && PopupPanel.firstResponder != web) [PopupPanel makeFirstResponder:web];
-        } else {
+        if (!focusable) {
             ReleasePopupFocus();
+            return;
         }
+        if (DisplayReconfiguring && PopupPanel.visible) SuspendPopupForDisplayReconfiguration();
+        if (PendingPopupDisplayRestore != PopupDisplayRestoreNone)
+            PendingPopupDisplayRestore = PopupDisplayRestoreWithInput;
+        else if (PopupPanel.visible)
+            FocusPopupForInput();
     });
 }
 

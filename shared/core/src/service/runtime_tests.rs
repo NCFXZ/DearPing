@@ -349,3 +349,185 @@ fn repeated_previews_resume_real_unread_messages_after_preview_ack_or_snooze() {
         assert_eq!(service.get_active_popup().unwrap().id, second);
     }
 }
+
+fn once_at(dt: chrono::NaiveDateTime) -> ScheduleRule {
+    ScheduleRule::Once { date: dt.format("%Y-%m-%d").to_string(), time: dt.format("%H:%M").to_string() }
+}
+
+fn create_self_reminder(service: &DearPingService, title: &str, schedule: ScheduleRule) -> String {
+    let snap = service.create_reminder(CreateReminderInput {
+        title: title.into(), target_contact_id: "self".into(), schedule,
+    }).unwrap();
+    snap.reminders.iter().find(|view| view.reminder.title == title).unwrap().reminder.id.clone()
+}
+
+fn set_dnd(service: &DearPingService, enabled: bool) {
+    service.patch_preferences(PreferencesPatch { dnd_enabled: Some(enabled), ..Default::default() }).unwrap();
+}
+
+#[test]
+fn reminder_queue_keeps_once_and_all_pings_overflowing_during_dnd_across_restart() {
+    let fx = RuntimeFixture::new();
+    set_dnd(&fx.service, true);
+    let due = Local::now() + chrono::Duration::hours(1);
+    let id = create_self_reminder(&fx.service, "one-time alarm", once_at(due.naive_local()));
+    fx.service.tick_scheduler_at(due);
+    for i in 0..MAX_PENDING_POPUPS { fx.ping(&format!("message {i}")); }
+    let state = fx.store.load().unwrap();
+    assert_eq!(state.pending_popups.len(), MAX_PENDING_POPUPS);
+    assert_eq!(pending_popup_count(&state), MAX_PENDING_POPUPS + 1);
+
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    set_dnd(&restarted, false);
+    let mut seen = HashSet::new();
+    while let Some(popup) = restarted.get_active_popup() {
+        assert!(seen.insert(popup.id.clone()), "duplicate {}", popup.message);
+        restarted.acknowledge_popup().unwrap();
+    }
+    assert!(seen.contains(&id));
+    assert_eq!(seen.len(), MAX_PENDING_POPUPS + 1);
+    restarted.tick_scheduler();
+    assert!(restarted.get_active_popup().is_none());
+}
+
+#[test]
+fn reminder_queue_restores_compact_once_occurrences_with_current_title_and_honors_receipts() {
+    let fx = RuntimeFixture::new();
+    set_dnd(&fx.service, true);
+    let due = Local::now() + chrono::Duration::hours(1);
+    let time = once_at(due.naive_local());
+    for i in 0..MAX_PENDING_POPUPS + 3 {
+        create_self_reminder(&fx.service, &format!("once {i}"), time.clone());
+    }
+    fx.service.tick_scheduler_at(due);
+    let state = fx.store.load().unwrap();
+    assert_eq!(state.pending_popups.len(), MAX_PENDING_POPUPS);
+    assert_eq!(state.deferred_once_reminders.len(), 3);
+    let edited = state.deferred_once_reminders[0].reminder_id.clone();
+    let cancelled = state.deferred_once_reminders[1].reminder_id.clone();
+    fx.service.patch_reminder(PatchReminderInput { id: edited.clone(), title: Some("new title".into()),
+        schedule: None, target_contact_id: None, expected_target_contact_id: None }).unwrap();
+    fx.service.toggle_reminder(&cancelled, false).unwrap();
+
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    set_dnd(&restarted, false);
+    let queued = fx.store.load().unwrap();
+    assert!(queued.pending_popups.iter().any(|popup| popup.id == edited));
+    let mut seen = HashSet::new();
+    while let Some(popup) = restarted.get_active_popup() {
+        assert_ne!(popup.id, cancelled);
+        if popup.id == edited { assert_eq!(popup.message, "new title"); }
+        assert!(seen.insert(popup.id));
+        restarted.acknowledge_popup().unwrap();
+    }
+    assert_eq!(seen.len(), MAX_PENDING_POPUPS + 2);
+    assert!(seen.contains(&edited));
+    assert!(fx.store.load().unwrap().deferred_once_reminders.is_empty());
+}
+
+#[test]
+fn reminder_queue_pausing_snoozed_once_cancels_its_receipt_through_restart_and_rescheduling() {
+    let fx = RuntimeFixture::new();
+    let due = Local::now() + chrono::Duration::hours(1);
+    let id = create_self_reminder(&fx.service, "one-time alarm", once_at(due.naive_local()));
+    fx.service.tick_scheduler_at(due);
+    let snoozed = fx.service.snooze_popup(Some(1)).unwrap();
+    let deadline = snoozed.reminders[0].reminder.snoozed_until_ms.unwrap();
+    let paused = fx.service.toggle_reminder(&id, false).unwrap();
+    assert!(!paused.reminders[0].reminder.enabled);
+    assert!(paused.reminders[0].reminder.snoozed_until_ms.is_none());
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    {
+        let inner = restarted.inner.lock().unwrap();
+        assert!(devices::due_reminder_snoozes(&inner, deadline + 1).is_empty());
+    }
+    restarted.tick_scheduler();
+    assert!(restarted.get_active_popup().is_none());
+    assert_eq!(restarted.toggle_reminder(&id, true).unwrap_err(), "once_time_in_past");
+
+    let future = once_at(due.naive_local() + chrono::Duration::days(1));
+    let changed = restarted.patch_reminder(PatchReminderInput { id, title: None, schedule: Some(future),
+        target_contact_id: None, expected_target_contact_id: None }).unwrap();
+    assert!(changed.reminders[0].reminder.enabled);
+    assert!(changed.reminders[0].next_trigger_label.is_some());
+}
+
+#[test]
+fn reminder_queue_completed_once_cannot_be_resumed_without_a_new_time() {
+    let fx = RuntimeFixture::new();
+    let due = Local::now() + chrono::Duration::hours(1);
+    let id = create_self_reminder(&fx.service, "done", once_at(due.naive_local()));
+    fx.service.tick_scheduler_at(due);
+    fx.service.acknowledge_popup().unwrap();
+    assert_eq!(fx.service.toggle_reminder(&id, true).unwrap_err(), "once_time_in_past");
+    assert!(!fx.service.get_snapshot().reminders[0].reminder.enabled);
+
+    // A prior release saved enabled=true when the user tried to resume this
+    // exact occurrence. It had no compact queue field.
+    let mut legacy = serde_json::to_value(fx.store.load().unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("deferred_once_reminders");
+    legacy["reminders"][0]["enabled"] = true.into();
+    fx.store.save(&serde_json::from_value(legacy).unwrap()).unwrap();
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    restarted.tick_scheduler();
+    assert!(!restarted.get_snapshot().reminders[0].reminder.enabled);
+    assert!(restarted.get_active_popup().is_none());
+}
+
+#[test]
+fn reminder_queue_edit_and_pause_apply_to_daily_popups_waiting_under_dnd() {
+    for pause in [true, false] {
+        let fx = RuntimeFixture::new();
+        set_dnd(&fx.service, true);
+        let now = Local::now();
+        let times = vec![now.format("%H:%M").to_string()];
+        let id = create_self_reminder(&fx.service, "old title", ScheduleRule::Daily { times });
+        fx.service.tick_scheduler_at(now);
+        assert_eq!(fx.store.load().unwrap().pending_popups.len(), 1);
+        fx.service.patch_reminder(PatchReminderInput { id: id.clone(), title: Some("current title".into()),
+            schedule: None, target_contact_id: None, expected_target_contact_id: None }).unwrap();
+        if pause { fx.service.toggle_reminder(&id, false).unwrap(); }
+        let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        set_dnd(&restarted, false);
+        assert_eq!(restarted.get_active_popup().map(|popup| popup.message), (!pause).then(|| "current title".to_owned()));
+    }
+}
+
+#[test]
+fn restored_queue_presents_an_elapsed_remote_snooze_as_a_followup() {
+    let fx = RuntimeFixture::new();
+    set_dnd(&fx.service, true);
+    let due = Local::now() + chrono::Duration::hours(1);
+    let id = create_self_reminder(&fx.service, "deferred once", once_at(due.naive_local()));
+    // Restore an ordinary persisted reminder that fell due during shutdown.
+    let mut before_due = fx.store.load().unwrap();
+    let earlier = Local::now() - chrono::Duration::minutes(10);
+    let reminder = &mut before_due.reminders[0];
+    reminder.schedule = once_at(earlier.naive_local());
+    reminder.created_at_ms = earlier.timestamp_millis() - 60_000;
+    reminder.updated_at_ms = reminder.created_at_ms;
+    fx.store.save(&before_due).unwrap();
+    let offline = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    offline.tick_scheduler();
+
+    // This computer kept the original popup queued. Another computer snoozed
+    // it, and the receipt arrived after the deadline.
+    let mut saved = fx.store.load().unwrap();
+    let occurrence = saved.pending_popups[0].occurrence_key.clone();
+    let now_ms = Utc::now().timestamp_millis();
+    saved.notification_receipts.push(device_sync::NotificationReceipt {
+        ref_id: id.clone(), source_kind: PopupSourceKind::ScheduledReminder, occurrence_key: occurrence.clone(),
+        status: ReceiptStatus::Snoozed, timestamp_ms: now_ms - 90_000, snoozed_until_ms: Some(now_ms - 30_000),
+    });
+    fx.store.save(&saved).unwrap();
+    let restarted = DearPingService::new(fx.store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+    set_dnd(&restarted, false);
+    let popup = restarted.get_active_popup().expect("the elapsed reminder should be delivered");
+    assert_eq!(popup.id, id);
+    assert_eq!(popup.occurrence_key, occurrence);
+    assert!(popup.is_snooze_followup);
+    assert_eq!(popup.header_label, "定时提醒 · 稍后提醒");
+    restarted.acknowledge_popup().unwrap();
+    restarted.tick_scheduler();
+    assert!(restarted.get_active_popup().is_none());
+}

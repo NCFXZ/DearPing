@@ -1,6 +1,6 @@
 # macOS 运行与打包
 
-心念 1.2.0 提供 Apple Silicon 的 DMG，最低系统版本为 macOS 13。菜单栏、窗口和系统集成使用 AppKit，核心和界面与 Windows 共用。[下载安装包](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.0)
+心念 1.2.2 提供 Apple Silicon 的 DMG，最低系统版本为 macOS 13。菜单栏、窗口和系统集成使用 AppKit，核心和界面与 Windows 共用。[下载安装包](https://github.com/NCFXZ/DearPing/releases/tag/v1.2.2)
 
 ## 应用内更新
 

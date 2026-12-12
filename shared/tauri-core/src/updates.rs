@@ -46,17 +46,23 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
-pub(crate) fn retry_due_update_reminder(service: &DearPingService, now_ms: i64, remind: impl FnOnce() -> bool) {
-    let Some(reminder) = service.due_update_reminder(now_ms) else { return; };
-    if remind() {
-        finish_reminder(service, &reminder);
-    }
-}
-
 fn finish_reminder(service: &DearPingService, reminder: &UpdateReminder) {
     if let Err(error) = service.finish_update_reminder(reminder) {
         tracing::warn!(%error, "Failed to clear the offered update reminder");
     }
+}
+
+pub(crate) fn start_native_update_reminders(service: Arc<DearPingService>, adapter: Arc<dyn PlatformAdapter>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if service.needs_native_update_reoffer(now_ms()) {
+                adapter.remind_native_update();
+            }
+            // A background check can fail immediately while offline. Space out
+            // retries and re-read the wall clock after sleep or a clock change.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
 }
 
 pub(crate) fn start_release_checks(service: Arc<DearPingService>, adapter: Arc<dyn PlatformAdapter>) {
@@ -357,6 +363,9 @@ pub(crate) fn handle_native_update_event(service: &DearPingService, event: Nativ
             service.set_update_status(with_state(UpdateState::Checking));
         }
         NativeUpdateEvent::UpToDate => {
+            if let Some(reminder) = service.due_update_reminder(now_ms) {
+                finish_reminder(service, &reminder);
+            }
             service.set_update_status(UpdateStatusInfo {
                 latest_version: None,
                 downloaded_bytes: 0,
@@ -447,19 +456,46 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_native_session_keeps_the_due_reminder_until_it_can_reoffer() {
+    fn native_reminder_survives_failure_and_restart_until_answer_or_no_update() {
         let directory = std::env::temp_dir().join(format!("dearping-update-reminder-{}-{}", std::process::id(), now_ms()));
         let store = Arc::new(JsonFileStore::new(directory.join("state.json")));
         let mut state = PersistedState::new_default();
         state.update_reminder = Some(UpdateReminder { version: "1.3.0".into(), remind_at_ms: 1_000 });
         store.save(&state).unwrap();
-        let service = DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
-        retry_due_update_reminder(&service, 999, || panic!("the reminder is not due"));
-        retry_due_update_reminder(&service, 1_000, || false);
+        let open = || DearPingService::new(store.clone(), Arc::new(NoopSyncTransport)).unwrap();
+        let service = open();
+        assert!(!service.needs_native_update_reoffer(999));
+        assert!(service.needs_native_update_reoffer(1_000));
+        handle_native_update_event(&service, NativeUpdateEvent::Checking);
+        handle_native_update_event(&service, NativeUpdateEvent::Failed("offline".into()));
+        handle_native_update_event(&service, NativeUpdateEvent::Ended);
         assert_eq!(store.load().unwrap().update_reminder, state.update_reminder);
-        retry_due_update_reminder(&service, 1_001, || true);
+        drop(service);
+
+        let service = open();
+        assert!(service.needs_native_update_reoffer(1_001));
+        service.set_runtime_suppressed(true);
+        let ready = || NativeUpdateEvent::ReadyToInstall { version: "1.3.0".into(), user_initiated: false };
+        assert!(handle_native_update_event(&service, ready()));
+        assert!(service.get_active_popup().is_none());
+        assert!(!service.needs_native_update_reoffer(1_001));
+        assert_eq!(store.load().unwrap().update_reminder, state.update_reminder);
+        service.set_runtime_suppressed(false);
+        let notice = service.get_active_popup().unwrap();
+        assert_eq!(notice.source_kind, PopupSourceKind::UpdateReady);
+        assert!(!service.needs_native_update_reoffer(1_001));
+        let expected = NotificationRef { id: notice.id, occurrence_key: notice.occurrence_key };
+        service.resolve_update_notice(&expected, Some(3)).unwrap().unwrap();
+        handle_native_update_event(&service, NativeUpdateEvent::UpToDate);
+        let rescheduled = store.load().unwrap().update_reminder.unwrap();
+        assert!(rescheduled.remind_at_ms > now_ms());
+        // A successful later check with no eligible release retires a due reminder.
+        drop(service);
+        store.save(&state).unwrap();
+        let service = open();
+        handle_native_update_event(&service, NativeUpdateEvent::UpToDate);
         assert!(store.load().unwrap().update_reminder.is_none());
-        retry_due_update_reminder(&service, 1_002, || panic!("the reminder was already offered"));
+        assert!(!service.needs_native_update_reoffer(1_002));
         std::fs::remove_dir_all(directory).unwrap();
     }
 

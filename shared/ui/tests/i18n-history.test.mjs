@@ -305,3 +305,15 @@ test("popup reply header replaces From X with Reply to original message across a
   assert.equal(i18n("zh-TW").localizeHistoryDetail("来自 老公 · 回复 记得喝水！"),"來自 老公 · 回覆 记得喝水！");
   assert.equal(i18n("en").localizeHistoryDetail("已暂存待补发 · 来自 老公 · 回复 记得喝水！"),"Held for later · From 老公 · Reply to 记得喝水！");
 });
+
+test("history localization keeps native-looking separators in the peer name and quoted user text", () => {
+  const peer = "Alex · 回复 Lin";
+  const quote = "今晚\n计划 · 回复 Sam · 稍后提醒";
+  const raw = `来自 ${peer} · 回复 ${quote}`;
+  for (const language of ["zh-CN", "zh-TW", "en"]) {
+    const { t, localizeHistoryDetail } = i18n(language);
+    assert.equal(localizeHistoryDetail(raw, peer), t.historyDetail.fromPeerReply(peer, quote));
+    assert.equal(localizeHistoryDetail(`已暂存待补发 · ${raw}`, peer), t.historyDetail.queued(t.historyDetail.fromPeerReply(peer, quote)));
+    assert.equal(localizeHistoryDetail(`来自 ${peer}`, peer), t.fromPeer(peer));
+  }
+});

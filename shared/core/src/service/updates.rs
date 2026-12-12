@@ -179,6 +179,15 @@ impl DearPingService {
             .filter(|reminder| reminder.remind_at_ms <= now_ms).cloned()
     }
 
+    /// The native driver holds the offer until the user answers. A restart
+    /// loses that in-memory offer, so keep the due reminder on disk meanwhile.
+    pub fn needs_native_update_reoffer(&self, now_ms: i64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.persisted.update_reminder.as_ref().is_some_and(|r| r.remind_at_ms <= now_ms)
+            && inner.update_notice.is_none()
+            && !inner.active_popup.as_ref().is_some_and(|p| p.source_kind.is_update_notice())
+    }
+
     /// Clear only the accepted reminder. An updater callback or user action
     /// may have stored a new reminder while the platform handled the old one.
     pub fn finish_update_reminder(&self, expected: &UpdateReminder) -> Result<(), String> {

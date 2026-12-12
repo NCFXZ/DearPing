@@ -182,7 +182,6 @@ static BOOL ReportUpdate(int kind, NSString *text, int flags, uint64_t received,
 - (void)showUpdateNotFoundWithError:(NSError *)error acknowledgement:(void (^)(void))acknowledgement {
     (void)error;
     self.acceptNextOffer = NO;
-    ReportUpdate(DPUpdateUpToDate, nil, 0, 0, 0);
     acknowledgement();
 }
 
@@ -264,6 +263,13 @@ static char AutomaticUpdatePreferenceContext;
 @end
 
 @implementation DearPingUpdateFeed
+- (void)updaterDidNotFindUpdate:(id)updater error:(NSError *)error {
+    (void)updater;
+    (void)error;
+    // Background checks do not show the user driver's "up to date" UI.
+    ReportUpdate(DPUpdateUpToDate, nil, 0, 0, 0);
+}
+
 - (NSString *)feedURLStringForUpdater:(id)updater {
     (void)updater;
     return self.url;
